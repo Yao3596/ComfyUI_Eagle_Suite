@@ -1,5 +1,6 @@
 """Execute the real node class without starting ComfyUI or loading models."""
 import ast
+import importlib.util
 import json
 import logging
 from pathlib import Path
@@ -20,6 +21,10 @@ def namespace():
             '_has_cjk':lambda text:bool(re.search(r'[\u3400-\u9fff]',str(text))),
             '_is_gacha_source':lambda item:str(item.get('source','')).startswith('gacha'),
             '_model_release_seen':[], '_run_library_port_fill':Mock(return_value={'status':'approved','applied':1})}
+    spec=importlib.util.spec_from_file_location('snapshot_tag_format',path.with_name('danbooru_tag_format.py'))
+    fmt=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fmt)
+    values.update({name: getattr(fmt, name) for name in ('readable_tag', 'tag_identity', 'format_prompt')})
     exec(compile(ast.Module(body=body,type_ignores=[]),str(path),'exec'),values)
     return values
 
@@ -59,6 +64,28 @@ class OutputSnapshotTests(unittest.TestCase):
             'selected_tag_enrichment_request':{'id':'one'}}))
         self.assertIn('selected_annotation_result',value['ui'])
         self.assertIn('danbooru_output',value['ui'])
+
+    def test_generic_keep_setting_and_each_model_have_independent_rendering(self):
+        ns=namespace()
+        ns['load_settings']=lambda:{'underscore_mode':'keep','include_selected_image_tags':True}
+        value=ns['DanbooruVueSearchNode']().execute(json.dumps({'selected_tags':[
+            {'tag':'aqua_(konosuba)','weight':1.2}, {'tag':'artist_name','category':'artist'}, {'tag':'o_o'}
+        ]}))
+        tags, sdxl, anima = value['result'][1:4]
+        self.assertIn('(aqua_(konosuba):1.2)', tags)
+        self.assertIn(r'(aqua \(konosuba\):1.2)', sdxl)
+        self.assertIn('@artist name', anima)
+        self.assertIn('o_o', tags)
+
+    def test_external_apostrophes_and_emoticons_do_not_swallow_following_tags(self):
+        ns=namespace()
+        node=ns['DanbooruVueSearchNode']()
+        self.assertEqual(node._split_external_tags("ninomae_ina'nis, >_<, <3, blue_eyes"),
+                         ["ninomae_ina'nis", ">_<", "<3", "blue_eyes"])
+        self.assertEqual(node._split_external_tags('<lora:my_model:0.7>, (blue_eyes, black_hair:1.2)'),
+                         ['<lora:my_model:0.7>', '(blue_eyes, black_hair:1.2)'])
+        self.assertEqual(node._split_external_tags(':(, :-(, :)), blue_eyes'),
+                         [':(', ':-(', ':))', 'blue_eyes'])
 
 
 if __name__=='__main__':unittest.main()

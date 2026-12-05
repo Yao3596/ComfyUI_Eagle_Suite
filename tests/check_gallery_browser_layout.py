@@ -124,7 +124,7 @@ def install_fixture(page, base_url, modern, installed, navigation, frontend):
                 return route.fulfill(json={'queue_running': [], 'queue_pending': []})
             if endpoint.startswith(('/userdata/', '/models/')):
                 return route.fulfill(status=404, json={})
-            if endpoint in ('/userdata', '/models', '/embeddings', '/subgraphs'):
+            if endpoint in ('/userdata', '/models', '/embeddings', '/subgraphs', '/experiment/models'):
                 return route.fulfill(json=[])
             return route.fulfill(json={})
         if request.method not in ("GET", "HEAD", "OPTIONS"):

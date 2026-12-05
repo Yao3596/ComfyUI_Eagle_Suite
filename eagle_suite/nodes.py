@@ -22,6 +22,7 @@ from .eagle_gallery import EagleGalleryNode
 from .lora_gallery import EagleLoraGalleryNode
 from .advanced_video_saver import EagleAdvancedVideoSaver
 from .danbooru_search import DanbooruVueSearchNode
+from .danbooru_background import EagleDanbooruAnnotationBatch
 from .text_switch_node import EagleTextSwitchMulti
 from .latent_switch_node import EagleLatentSwitchMulti
 from .unified_media_browser import UnifiedMediaBrowser
@@ -104,6 +105,7 @@ NODE_CLASS_MAPPINGS = {
 
     # Danbooru
     "DanbooruVueSearchNode": DanbooruVueSearchNode,
+    "EagleDanbooruAnnotationBatch": EagleDanbooruAnnotationBatch,
 
     # 文本
     "EagleTextSwitchMulti": EagleTextSwitchMulti,

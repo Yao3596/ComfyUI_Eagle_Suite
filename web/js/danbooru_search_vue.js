@@ -13,6 +13,8 @@ import { app } from "../../../scripts/app.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
 import { loadGalleryWhenVisible } from "./gallery_visibility.js";
 import { createLatestRequest, createSharedJsonReader, gridWindow } from "./danbooru_runtime.js";
+import { displayDanbooruTag } from "./danbooru_tag_format.js";
+import { observeAnnotationProgress, annotationProgressView, annotationProgressBadge, createAnnotationProgressClock } from "./danbooru_progress.js";
 import { createApp, h, ref, reactive, computed, onMounted, onBeforeUnmount, watch } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 
@@ -759,7 +761,7 @@ const TagSearchPanel = {
                       toggleSelect(r);
                     },
                   }),
-                  h("span", { class: "dbs-tag", title: r.tag }, r.tag),
+                  h("span", { class: "dbs-tag", title: r.tag }, displayDanbooruTag(r.tag)),
                   h("span", { class: "dbs-cn" }, r.cn_name || ""),
                   h("span", { class: "dbs-cat dbs-cat-" + (r.category || "").toLowerCase() }, r.category || ""),
                   h("span", { class: "dbs-count", title: "Danbooru 作品数" }, r.count ? Number(r.count).toLocaleString() : ""),
@@ -789,7 +791,7 @@ const TagSearchPanel = {
             ? [h("div", { class: "dbs-empty-small" }, "勾选标签后自动推荐")]
             : related.value.map(r => {
                 return h("div", { class: "dbs-related-row", onClick: () => addFromRelated(r) }, [
-                  h("span", { class: "dbs-tag", title: r.tag }, r.tag),
+                  h("span", { class: "dbs-tag", title: r.tag }, displayDanbooruTag(r.tag)),
                   h("span", { class: "dbs-cn" }, r.cn_name || ""),
                   h("span", { class: "dbs-score" }, r.cooc_score != null ? r.cooc_score.toFixed(2) : ""),
                 ]);
@@ -952,7 +954,7 @@ const PostEditDialog = {
     function copyTags() {
       const text = selectableTags()
         .filter(item => highlighted.has(item.tag))
-        .map(item => item.tag.replace(/_/g, " ")).join(", ");
+        .map(item => displayDanbooruTag(item.tag)).join(", ");
       if (!text) return;
       navigator.clipboard.writeText(text).catch(() => {});
     }
@@ -1675,16 +1677,16 @@ const TagEditor = {
         props.gachaName ? h("button", { class: "dbs-btn small", onClick: props.onClearGacha }, "清除抽卡") : null,
         selectedKeys.value.size ? h("span", { class: "dbte-selection-count" }, "已框选 " + selectedKeys.value.size) : null,
         selectedKeys.value.size ? h("button", { class: "dbs-btn small primary", disabled: props.enrichmentBusy,
-          title: "用已连接的 local_model 或 api_config 为框选标签补充中文注释；只自动添加译名，不覆盖已有人工注释或安全分类",
+          title: "用已连接的 local_model、生成型 CLIP（Qwen3-VL等）或 api_config 为框选标签补充中文注释；不覆盖已有人工注释或安全分类",
           onClick: () => props.onEnrichSelected?.((props.tags || []).filter(item => selectedKeys.value.has(itemKey(item)) && item.enabled !== false)) },
           props.enrichmentBusy ? "中文注释提交中…" : "一键添加中文注释") : null,
         (props.tags || []).length ? h("button", { class: "dbs-btn small",
           title: "从本地词库回读已采用的中文注释和用途；不会覆盖手动设置",
           onClick: props.onRefreshApproved }, "回读词库注释") : null,
         props.enrichmentStatus ? h("span", { class: "dbte-selection-count", title: props.enrichmentStatus }, props.enrichmentStatus) : null,
-        selectedKeys.value.size ? h("button", { class: "dbs-btn small", onClick: () => navigator.clipboard?.writeText((props.tags || []).filter(item => selectedKeys.value.has(itemKey(item)) && item.enabled !== false).map(item => item.tag.replace(/_/g, " ")).join(", ")).catch(() => {}) }, "复制框选") : null,
+        selectedKeys.value.size ? h("button", { class: "dbs-btn small", onClick: () => navigator.clipboard?.writeText((props.tags || []).filter(item => selectedKeys.value.has(itemKey(item)) && item.enabled !== false).map(item => displayDanbooruTag(item.tag)).join(", ")).catch(() => {}) }, "复制框选") : null,
         (props.tags || []).length ? h("button", { class: "dbs-btn small", onClick: () => navigator.clipboard?.writeText((props.tags || []).filter(item => item.enabled !== false).map(item => {
-          const tag = item.tag.replace(/_/g, " ");
+          const tag = displayDanbooruTag(item.tag);
           const weight = Number(item.weight == null ? 1 : item.weight);
           return Math.abs(weight - 1) < 0.0001 ? tag : "(" + tag + ":" + (Math.round(weight * 100) / 100) + ")";
         }).join(", ")).catch(() => {}) }, "复制全部") : null,
@@ -1749,7 +1751,7 @@ const TagEditor = {
         }, [
           h("span", { class: "dbte-drag-handle", title: "拖拽排序" }, "⠿"),
           h("span", { class: "dbte-text" }, [
-            danbooruUiSettings.tagDisplayLanguage !== "zh" || !cn ? h("span", { class: "dbte-name" }, item.tag.replace(/_/g, " ")) : h("span", { class: "dbte-name" }, cn),
+            danbooruUiSettings.tagDisplayLanguage !== "zh" || !cn ? h("span", { class: "dbte-name" }, displayDanbooruTag(item.tag)) : h("span", { class: "dbte-name" }, cn),
             danbooruUiSettings.tagDisplayLanguage === "bilingual" ? h("span", { class: "dbte-cn" }, cn || "未翻译") : null,
           ]),
           Math.abs(weight - 1) > 0.0001 ? h("span", { class: "dbte-weight-badge" }, weightText) : null,
@@ -1758,7 +1760,7 @@ const TagEditor = {
       ]),
       inspectorItem ? h("div", { class: ["dbte-inspector", editingIndex.value >= 0 ? "pinned" : ""] }, [
         h("div", { class: "dbte-pop-head" }, [
-          h("strong", {}, inspectorItem.tag),
+          h("strong", { title: inspectorItem.tag }, displayDanbooruTag(inspectorItem.tag)),
           h("span", { class: "dbte-source" }, "来源: " + (inspectorItem.source || "manual")),
           editingIndex.value >= 0 ? h("button", { class: "dbte-toggle", onClick: () => { editingIndex.value = -1; } }, "取消固定") : h("span", { class: "dbte-source" }, "右键标签可固定"),
         ]),
@@ -1785,7 +1787,7 @@ const TagEditor = {
         h("div", { class: "dbte-annotation-meta" }, annotationDescription(inspectorItem)),
         h("div", { class: "dbte-pop-row actions" }, [
           h("button", { class: "dbte-toggle", onClick: () => updateAt(inspectorIndex, { enabled: inspectorItem.enabled === false }) }, inspectorItem.enabled === false ? "恢复输出" : "屏蔽输出"),
-          h("button", { class: "dbte-toggle", onClick: () => navigator.clipboard?.writeText(inspectorItem.tag.replace(/_/g, " ")).catch(() => {}) }, "复制"),
+          h("button", { class: "dbte-toggle", onClick: () => navigator.clipboard?.writeText(displayDanbooruTag(inspectorItem.tag)).catch(() => {}) }, "复制"),
           h("button", { class: "dbte-toggle", onClick: () => updateAt(inspectorIndex, { weight: 1 }) }, "重置权重"),
           h("span", { class: "dbte-drag-note" }, "⠿ 直接拖动上方标签排序"),
           h("button", { class: "dbte-remove", onClick: () => { removeAt(inspectorIndex); editingIndex.value = -1; hoverIndex.value = -1; } }, "删除"),
@@ -1877,7 +1879,7 @@ const TagCategoryManager = {
         const cn = resolveTranslation(entry.item.tag, entry.item.translation);
         const text = danbooruUiSettings.tagDisplayLanguage === "zh" && cn
           ? cn
-          : entry.item.tag.replace(/_/g, " ") + (danbooruUiSettings.tagDisplayLanguage === "bilingual" && cn ? " · " + cn : "");
+          : displayDanbooruTag(entry.item.tag) + (danbooruUiSettings.tagDisplayLanguage === "bilingual" && cn ? " · " + cn : "");
         return h("button", {
           class: ["dbcm-tag", selected.has(entry.key) ? "selected" : "", "major-" + entry.major],
           title: (TAG_KIND_LABELS[entry.item.kind] || entry.item.kind || "通用") + " / " + (TAG_SUBGROUP_LABELS[entry.sub] || entry.sub) +
@@ -1936,6 +1938,70 @@ const SelectionBar = {
 // 子组件：设置弹窗
 // ════════════════════════════════════════════════════════════════════════════
 
+const LIBRARY_BACKGROUND_ACTIVE = new Set(["queued", "running", "pausing", "retrying"]);
+const libraryBatchSize = value => Math.min(50, Math.max(1, Math.round(Number(value) || 20)));
+function stopLibraryBackgroundPolling(node) {
+  clearTimeout(node._dbsLibraryBackgroundTimer);
+  node._dbsLibraryBackgroundTimer = null;
+  node._dbsLibraryBackgroundController?.abort();
+  node._dbsLibraryBackgroundController = null;
+  node._dbsLibraryBackgroundGeneration = (node._dbsLibraryBackgroundGeneration || 0) + 1;
+}
+function recordLibraryProgress(node, job, options = {}) {
+  node._dbsLibraryProgressObservation = observeAnnotationProgress(node._dbsLibraryProgressObservation, job, Date.now(), options);
+  node._dbsReceiveLibraryProgress?.(node._dbsLibraryProgressObservation);
+  node._dbsReceiveLibraryBadge?.(job);
+}
+function setLibraryBackground(node, job, options = {}) {
+  node._dbsLibraryBackground = job;
+  recordLibraryProgress(node, job, options);
+  node._dbsReceiveLibraryBackground?.(job);
+  clearTimeout(node._dbsLibraryBackgroundTimer);
+  node._dbsLibraryBackgroundTimer = null;
+  if (job && (job.running || LIBRARY_BACKGROUND_ACTIVE.has(job.status))) {
+    node._dbsLibraryBackgroundTimer = setTimeout(() => void refreshLibraryBackground(node), 2500);
+  }
+}
+async function refreshLibraryBackground(node) {
+  if (node._dbsLibraryBackgroundController) return;
+  const generation = node._dbsLibraryBackgroundGeneration || 0;
+  const controller = new AbortController();
+  node._dbsLibraryBackgroundController = controller;
+  clearTimeout(node._dbsLibraryBackgroundTimer);
+  node._dbsLibraryBackgroundTimer = null;
+  try {
+    const nodeId = node._dbsLibraryBackground?.node_id || String(node.id);
+    const response = await fetch(`/danbooru_search/library?background_only=1&node_id=${encodeURIComponent(nodeId)}`, {signal:controller.signal});
+    const data = await readJsonResponse(response, "后台注释状态接口");
+    if (!response.ok || !data.success) throw new Error(data.error || "读取后台注释状态失败");
+    if (!Object.hasOwn(data, "background")) throw new Error("后台接口尚未加载，请重启 ComfyUI 后重试");
+    const job = data.background;
+    if (controller.signal.aborted || generation !== (node._dbsLibraryBackgroundGeneration || 0)) return;
+    // A model-loading dependency may still be queued. Do not replace that
+    // explicit startup intent with an older finished server job.
+    if (node._dbsLibraryBackgroundExpected && job?.job_id !== node._dbsLibraryBackgroundExpected && job?.request_id !== node._dbsLibraryBackgroundExpected) {
+      recordLibraryProgress(node, node._dbsLibraryBackground, {confirmed:true});
+      node._dbsLibraryBackgroundTimer = setTimeout(() => void refreshLibraryBackground(node), 2500);
+      return;
+    }
+    node._dbsLibraryBackgroundExpected = null;
+    const previous = node._dbsLibraryBackground;
+    setLibraryBackground(node, job || null, {confirmed:true});
+    if (!node._dbsReceiveLibraryBackground && job && (!previous || previous.applied !== job.applied || previous.status !== job.status)) {
+      readSharedDanbooruJson("/danbooru_search/library", {fresh:true}).then(applyLibraryInfo).catch(() => {});
+    }
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    recordLibraryProgress(node, node._dbsLibraryBackground, {error:true});
+    node._dbsReceiveLibraryBackground?.(node._dbsLibraryBackground, `后台状态暂时不可用：${error.message}；任务可能仍在运行，可刷新重试。`);
+    if (node._dbsLibraryBackground && (node._dbsLibraryBackground.running || LIBRARY_BACKGROUND_ACTIVE.has(node._dbsLibraryBackground.status))) {
+      node._dbsLibraryBackgroundTimer = setTimeout(() => void refreshLibraryBackground(node), 5000);
+    }
+  } finally {
+    if (node._dbsLibraryBackgroundController === controller) node._dbsLibraryBackgroundController = null;
+  }
+}
+
 const TagLibraryPanel = {
   name: "TagLibraryPanel",
   props: {
@@ -1944,8 +2010,16 @@ const TagLibraryPanel = {
   setup(props) {
     const info = ref(null), error = ref(""), busy = ref(false);
     const pages = ref(10), batch = ref(20);
-    const enrichmentEnabled = ref(false);
-    let timer = null, alive = true;
+    const modelResult = ref(props.node._dbsLibraryAnnotationResult || null);
+    const backgroundJob = ref(props.node._dbsLibraryBackground || null);
+    const progressObservation = ref(props.node._dbsLibraryProgressObservation || null), progressNow = ref(Date.now());
+    const progressClock = createAnnotationProgressClock(now => {progressNow.value = now;});
+    const receiveProgress = observation => {progressObservation.value = observation;};
+    const backgroundError = ref("");
+    const annotationQuery = ref(""), annotationResults = ref([]), annotationSearching = ref(false);
+    const searchedQuery = ref(""), editingName = ref("");
+    const annotationEdits = reactive(Object.create(null)), notice = ref("");
+    let timer = null, alive = true, refreshGeneration = 0, searchGeneration = 0;
     function selectionWidget() {
       return (props.node.widgets || []).find(item => item.name === "selection_data");
     }
@@ -1953,139 +2027,298 @@ const TagLibraryPanel = {
       try { return JSON.parse(selectionWidget()?.value || "{}"); }
       catch (_) { return {}; }
     }
-    function saveEnrichmentState(enabled) {
+    function saveBatch() {
       const widget = selectionWidget();
       if (!widget) throw new Error("找不到 selection_data，刷新页面或重新创建节点后再试。");
       const payload = readSelectionPayload();
-      payload.library_enrichment_enabled = !!enabled;
-      payload.library_enrichment_batch = Math.min(50, Math.max(1, Number(batch.value) || 1));
-      delete payload.library_fill_request;
+      payload.library_enrichment_batch = libraryBatchSize(batch.value);
+      payload.library_background_auto_approve = true;
       widget.value = JSON.stringify(payload);
       if (typeof widget.callback === "function") widget.callback(widget.value, widget, props.node);
       props.node.graph?.change?.();
       props.node.graph?.setDirtyCanvas?.(true, true);
-      enrichmentEnabled.value = !!enabled;
     }
-    async function refresh() {
+    async function refresh(includeBackground = true) {
+      if (!alive) return;
+      const generation = ++refreshGeneration;
       clearTimeout(timer);
       try {
-        const data = await readSharedDanbooruJson("/danbooru_search/library", { fresh: true });
+        const data = await readSharedDanbooruJson("/danbooru_search/library?include_annotations=0", { fresh: true });
         if (!data.success) throw new Error(data.error || "读取词库状态失败");
-        if (!alive) return;
+        if (!alive || generation !== refreshGeneration) return;
         info.value = data;
         applyLibraryInfo(data);
-        if (data.job.running) timer = setTimeout(refresh, 2500);
-      } catch (e) { if (alive) error.value = e.message; }
+        if (data.job?.running) timer = setTimeout(() => refresh(), 2500);
+        if (includeBackground) void refreshLibraryBackground(props.node);
+      } catch (e) { if (alive && generation === refreshGeneration) error.value = e.message; }
+    }
+    function receiveLibraryAnnotation(result) {
+      modelResult.value = result;
+      refresh();
+    }
+    function receiveLibraryBackground(job, message) {
+      if (!alive) return;
+      const previous = backgroundJob.value;
+      backgroundJob.value = job;
+      backgroundError.value = message || "";
+      if (job && (job.running || LIBRARY_BACKGROUND_ACTIVE.has(job.status))) {
+        if (job.batch) batch.value = libraryBatchSize(job.batch);
+      }
+      if (job && (previous?.applied !== job.applied || previous?.status !== job.status)) void refresh(false);
     }
     async function run(action, extra = {}) {
-      busy.value = true; error.value = "";
+      busy.value = true; error.value = ""; notice.value = "";
       try {
         const res = await fetch("/danbooru_search/library", { method: "POST",
           headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, pages: pages.value, batch: batch.value, ...extra }) });
         const data = await readJsonResponse(res, "词库任务接口");
         if (!res.ok || !data.success) throw new Error(data.error || "任务失败");
         readSharedDanbooruJson.invalidate("/danbooru_search/library");
-        if (action === "review") {
-          for (const key of Object.keys(translationCache)) delete translationCache[key];
-          delete approvedMetadataCache[extra.name];
-          requestTranslations([extra.name], true);
+        if (action === "edit_annotation") {
+          const affected = [extra.name,extra.source_name,extra.tag].filter(Boolean).map(name => String(name).trim().toLowerCase().replace(/\s+/g,"_"));
+          invalidateAnnotations(affected);
+          delete annotationEdits[extra.source_name];
+          editingName.value = "";
+          notice.value = "修订已保存并立即生效；目标不存在时保存为本地自定义标签。";
         }
         await refresh();
+        if (action === "edit_annotation" && searchedQuery.value) await searchAnnotations();
       } catch (e) { error.value = e.message; }
       finally { busy.value = false; }
+    }
+    function invalidateAnnotations(names = []) {
+      for (const key of new Set([...Object.keys(translationCache), ...Object.keys(approvedMetadataCache), ...names])) {
+        delete translationCache[key]; delete approvedMetadataCache[key];
+        translationVersions.set(key, (translationVersions.get(key) || 0) + 1);
+        _pendingTranslate.delete(key);
+      }
+      const selected = (readSelectionPayload().selected_tags || []).map(item => item.tag).filter(Boolean);
+      requestTranslations([...new Set([...selected, ...names])], true);
+    }
+    async function applyPendingOnce() {
+      if (props.node._dbsAutomaticAnnotationsApplied || props.node._dbsAutomaticAnnotationsAttempted) return;
+      if (info.value?.capabilities?.automatic_annotations !== true) {
+        if (alive) notice.value = "自动注释接口尚未加载，请重启 ComfyUI 并强刷页面；当前不会提交迁移请求。";
+        return;
+      }
+      props.node._dbsAutomaticAnnotationsAttempted = true;
+      try {
+        const response = await fetch("/danbooru_search/library", {method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action:"apply_pending_annotations"})});
+        const data = await readJsonResponse(response, "自动注释接口");
+        if (!response.ok || !data.success) throw new Error(data.error || "历史注释生效失败");
+        props.node._dbsAutomaticAnnotationsApplied = true;
+        invalidateAnnotations();
+        readSharedDanbooruJson.invalidate("/danbooru_search/library");
+        if (!alive) return;
+        const result = data.result || {};
+        if (result.applied) notice.value = `已有 ${result.applied} 条注释已自动生效${result.invalid ? `，${result.invalid} 条格式异常已跳过` : ""}。`;
+        await refresh(false);
+        if (searchedQuery.value) await searchAnnotations();
+      } catch (e) { if (alive) error.value = `已有注释处理未完成：${e.message}；请重启 ComfyUI 后重试。`; }
+    }
+    async function searchAnnotations() {
+      const query = annotationQuery.value.trim();
+      const generation = ++searchGeneration;
+      annotationResults.value = []; searchedQuery.value = query; editingName.value = "";
+      if (!query) { annotationSearching.value = false; return; }
+      if (info.value?.capabilities?.annotation_search !== true) {
+        error.value = "注释查询接口尚未加载，请重启 ComfyUI 并强刷页面。";
+        return;
+      }
+      annotationSearching.value = true; error.value = "";
+      try {
+        const params = new URLSearchParams({include_annotations:"1",annotation_query:query,annotation_limit:"20"});
+        const data = await readSharedDanbooruJson(`/danbooru_search/library?${params}`, {fresh:true});
+        if (!data.success) throw new Error(data.error || "查询失败");
+        if (!alive || generation !== searchGeneration) return;
+        annotationResults.value = (data.annotations || []).slice(0,20);
+        for (const item of annotationResults.value) {
+          if (!annotationEdits[item.name]) annotationEdits[item.name] = {tag:item.tag || item.name,cn_name:item.cn_name || "",note:item.note || ""};
+        }
+      } catch (e) { if (alive && generation === searchGeneration) error.value = e.message; }
+      finally { if (alive && generation === searchGeneration) annotationSearching.value = false; }
     }
     function inputConnected(name) {
       const input = (props.node?.inputs || []).find(item => item?.name === name);
       return !!input && (input.link != null || (Array.isArray(input.links) && input.links.length > 0));
     }
-    async function togglePortFill() {
+    async function startBackground(action = "start") {
       pauseReviewAutoQueue(app);
       error.value = "";
-      if (enrichmentEnabled.value) {
-        try {
-          saveEnrichmentState(false);
-          error.value = "已关闭模型词库补全；正在执行的单批不会强制中断。";
-        } catch (e) { error.value = e.message; }
-        return;
-      }
-      if (!inputConnected("local_model") && !inputConnected("api_config")) {
-        error.value = "请先在节点左侧连接 local_model 或 api_config；本地模型端口优先。";
+      if (!inputConnected("local_model") && !inputConnected("clip") && !inputConnected("api_config")) {
+        error.value = "请先在节点左侧连接 local_model、生成型 CLIP（Qwen3-VL等）或 api_config；优先级为 local_model > clip > api_config。";
         return;
       }
       busy.value = true;
+      const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
       try {
-        saveEnrichmentState(true);
-        // First batch only needs this node and its connected model upstream;
-        // enabling dictionary work must not start unrelated H3 sampling nodes.
+        if (!info.value) await refresh(false);
+        // New JavaScript can load before Python is restarted. An older native
+        // node would ignore this action and execute its normal image workflow.
+        if (!Object.prototype.hasOwnProperty.call(info.value || {}, "background")) {
+          throw new Error("后台接口尚未加载，请重启 ComfyUI 并强刷页面。");
+        }
+        const widget = selectionWidget();
+        if (!widget) throw new Error("找不到 selection_data，请刷新节点后重试。");
+        const payload = readSelectionPayload();
+        batch.value = libraryBatchSize(batch.value);
+        const request = {id:requestId,node_id:String(props.node.id),action,batch:batch.value,scope:"all",auto_approve:true};
+        if (action === "resume" && backgroundJob.value?.job_id) request.job_id = backgroundJob.value.job_id;
+        payload.library_enrichment_enabled = false;
+        payload.library_enrichment_batch = batch.value;
+        payload.library_background_auto_approve = true;
+        payload.library_background_request = request;
+        delete payload.library_fill_request;
+        widget.value = JSON.stringify(payload);
+        widget.callback?.(widget.value, widget, props.node);
+        props.node.graph?.change?.();
+        stopLibraryBackgroundPolling(props.node);
+        props.node._dbsLibraryBackgroundExpected = requestId;
+        setLibraryBackground(props.node, {...(action === "resume" ? backgroundJob.value : {}),
+          job_id:request.job_id || requestId,request_id:requestId,node_id:String(props.node.id),scope:"all",batch:batch.value,auto_approve:true,status:"queued",running:true,
+          phase:"queued",phase_started_at:0,batch_started_at:0,batch_elapsed_seconds:0,updated_at:0,
+          message:"已提交模型任务，等待模型准备完成；后台启动后会连续处理全部剩余标签。"});
+        // Only attach the selected node's native model dependencies once. The
+        // backend owns the subsequent batches, including after this panel closes.
         await queueNodeTask(app, props.node);
-        error.value = "✅ 已启用并提交首批；以后每次正常执行工作流时只处理一批。";
-        setTimeout(refresh, 800);
       } catch (e) {
-        try { saveEnrichmentState(false); } catch (_) {}
+        const widget = selectionWidget(), payload = readSelectionPayload();
+        if (payload.library_background_request?.id === requestId) {
+          delete payload.library_background_request;
+          if (widget) widget.value = JSON.stringify(payload);
+        }
+        props.node._dbsLibraryBackgroundExpected = null;
+        stopLibraryBackgroundPolling(props.node);
         error.value = "提交模型填充失败：" + e.message;
+        setLibraryBackground(props.node, {...backgroundJob.value,status:"error",running:false,error:error.value,can_resume:!!backgroundJob.value?.job_id});
       } finally {
         busy.value = false;
       }
     }
+    async function pauseBackground() {
+      busy.value = true; error.value = "";
+      try {
+        const job = backgroundJob.value;
+        const response = await fetch("/danbooru_search/library", {method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action:"background_pause",job_id:job?.job_id,node_id:job?.node_id || String(props.node.id)})});
+        const data = await readJsonResponse(response, "后台注释控制接口");
+        if (!response.ok || !data.success) throw new Error(data.error || "暂停失败");
+        props.node._dbsLibraryBackgroundExpected = null;
+        stopLibraryBackgroundPolling(props.node);
+        setLibraryBackground(props.node, data.job || {...job,status:"pausing",running:true,message:"已请求暂停，等待当前批次结束。"}, {confirmed:true});
+        await refresh();
+      } catch (e) {error.value = e.message;}
+      finally {busy.value = false;}
+    }
     onMounted(() => {
+      props.node._dbsReceiveLibraryAnnotation = receiveLibraryAnnotation;
+      props.node._dbsReceiveLibraryBackground = receiveLibraryBackground;
+      props.node._dbsReceiveLibraryProgress = receiveProgress;
+      progressClock.start();
       const payload = readSelectionPayload();
-      enrichmentEnabled.value = !!payload.library_enrichment_enabled;
       if (Number(payload.library_enrichment_batch) > 0) {
-        batch.value = Math.min(50, Math.max(1, Number(payload.library_enrichment_batch)));
+        batch.value = libraryBatchSize(payload.library_enrichment_batch);
       }
-      refresh();
+      void refresh().then(() => { if (alive) return applyPendingOnce(); });
     });
-    onBeforeUnmount(() => { alive = false; clearTimeout(timer); });
+    onBeforeUnmount(() => {
+      alive = false; clearTimeout(timer);
+      progressClock.stop();
+      if (props.node._dbsReceiveLibraryProgress === receiveProgress) delete props.node._dbsReceiveLibraryProgress;
+      if (props.node._dbsReceiveLibraryAnnotation === receiveLibraryAnnotation) delete props.node._dbsReceiveLibraryAnnotation;
+      if (props.node._dbsReceiveLibraryBackground === receiveLibraryBackground) delete props.node._dbsReceiveLibraryBackground;
+    });
     return () => {
-      const data = info.value, running = busy.value || data?.job?.running;
-      const button = (label, action) => h("button", { class: "dbs-btn", disabled: running, onClick: () => run(action) }, label);
+      const data = info.value, background = backgroundJob.value;
+      const backgroundRunning = background && (background.running || LIBRARY_BACKGROUND_ACTIVE.has(background.status));
+      const running = busy.value || data?.job?.running || backgroundRunning;
+      const button = (label, action) => h("button", {class:"dbs-btn",disabled:running,onClick:()=>run(action)}, label);
       const bootstrap = data?.bootstrap || {};
       const progress = data?.job?.progress || {};
-      const progressLabel = progress.stage === "groups" ? "Wiki 标签组" : progress.stage === "tags" ? "官方标签" : progress.stage === "seed" ? "随附词表" : "准备中";
-      return h("section", { class: "dbs-setting-section" }, [
-        h("h4", {}, "本地词库 · 同步 / 翻译 / 审核"),
-        h("p", { class: "dbs-setting-desc" }, "首次初始化依次导入随附词表、续传 Wiki 分组和官方标签，只读取元数据、不抓图片。完成阶段不会重复执行；中断后从事务断点继续。"),
-        data ? h("p", {}, `本地 ${data.status.total} 条 · 原表译名 ${data.status.translated} 条 · API 更新 ${data.status.official} 条 · Wiki 组 ${data.status.groups} 个 · 已审核 ${data.status.annotations.approved || 0} 条 · 待审核 ${data.status.annotations.pending || 0} 条`) : null,
-        data?.status?.last_annotation_update ? h("p", { class: "dbs-setting-desc" }, `注释最近更新：${annotationDate(data.status.last_annotation_update)} · 人工修订优先保留`) : null,
-        data ? h("div", { class: ["dbs-bootstrap-card", bootstrap.ready ? "ready" : "pending"] }, [
-          h("strong", {}, bootstrap.ready ? "✅ 首次词库初始化已完成" : "⏳ 首次词库尚未完成"),
-          h("span", {}, bootstrap.ready
-            ? `官方标签与 Wiki 组均已抵达结束页；建议约 ${bootstrap.refresh_days || 30} 天后再手动刷新。`
-            : `当前阶段：${bootstrap.stage === "groups" ? "Wiki 标签组" : "官方标签"}；已保存官方记录 ${bootstrap.tag_records || 0} 条。`),
-          h("button", { class: "dbs-btn primary", disabled: running || bootstrap.ready, onClick: () => run("bootstrap") }, bootstrap.tag_records ? "继续首次初始化" : "开始首次初始化"),
+      const backgroundProgress = annotationProgressView(background || {}, progressObservation.value, progressNow.value);
+      return h("section", {class:"dbs-setting-section dbs-tag-library"}, [
+        h("h4", {}, "标签数据"),
+        h("p", {class:"dbs-setting-desc"}, data
+          ? `本地标签 ${data.status.total || 0} 条 · 中文译名 ${data.status.translated || 0} 条 · 已生效注释 ${data.status.annotations?.approved || 0} 条`
+          : "正在读取本地标签库…"),
+        h("p", {class:"dbs-setting-desc"}, "中文注释保存后自动生效，无需逐条审核。遇到不准确的内容，可在使用标签时修订，或在下方查找并纠正；人工修订优先保留。"),
+        h("div", {class:"dbs-setting-checks"}, [
+          h("label", {}, ["翻译单批 ",h("input", {type:"number",min:1,max:50,step:1,value:batch.value,disabled:!!backgroundRunning,
+            style:{width:"80px"},onInput:event=>{batch.value=libraryBatchSize(event.target.value);},
+            onChange:()=>{try {saveBatch();} catch(e) {error.value=e.message;}}})]),
+          backgroundRunning ? h("button", {class:"dbs-btn danger",disabled:busy.value || background.status==="pausing",onClick:pauseBackground},
+            background.status==="pausing" ? "等待当前批次结束后暂停" : "暂停后台补全") :
+            h("button", {class:"dbs-btn primary",disabled:busy.value || !!data?.job?.running,
+              onClick:()=>startBackground(background?.can_resume || background?.needs_reattach || ["paused","needs_resume","error"].includes(background?.status) && background?.job_id ? "resume" : "start")},
+              background?.can_resume || background?.needs_reattach || ["paused","needs_resume","error"].includes(background?.status) && background?.job_id ? "继续后台补全" : "开始后台连续补全"),
+          h("button", {class:"dbs-btn",onClick:()=>refresh()}, "刷新状态"),
+        ]),
+        background ? h("div", {class:"dbs-status-card","data-background-status":background.status,role:"status"}, [
+          h("strong", {}, `后台中文注释 · ${{idle:"尚未开始",queued:"等待模型",running:"运行中",retrying:"正在退避重试",pausing:"准备暂停",paused:"已暂停",needs_resume:"等待重新挂接模型",completed:"已完成",error:"已停止"}[background.status] || background.status}`),
+          h("strong", {class:"dbs-background-total"}, `整体进度 ${backgroundProgress.percentText} · 已处理 ${backgroundProgress.processed} / ${backgroundProgress.total || "统计中"} · 已保存 ${backgroundProgress.saved}`),
+          h("progress", {max:Math.max(1,Number(background.total)||1),value:Math.max(0,Number(background.processed)||0),"aria-label":"后台补全进度"}),
+          h("span", {class:"dbs-background-stage"}, `${backgroundProgress.batchText} · ${backgroundProgress.phaseText} · ${backgroundProgress.elapsedText}`),
+          backgroundProgress.active ? h("progress", {class:"dbs-background-activity","aria-label":"当前批次活动"}) : null,
+          backgroundProgress.active ? h("small", {}, "本批完成后计入整体进度；活动条不表示精确完成比例。") : null,
+          backgroundProgress.previousBatchText ? h("span", {}, backgroundProgress.previousBatchText) : null,
+          h("span", {class:"dbs-background-save"}, backgroundProgress.lastSavedText),
+          h("span", {class:backgroundProgress.stale ? "dbs-background-stale" : "dbs-background-refresh"}, `${backgroundProgress.refreshText}；状态连接不代表模型已返回。`),
+          backgroundProgress.diagnosticText ? h("span", {role:"alert"}, backgroundProgress.diagnosticText) : null,
+          h("span", {}, background.message || "后台状态待更新"),
+          background.error ? h("span", {role:"alert"}, `后台补全失败：${background.error}`) : null,
+          background.error_code ? h("span", {role:"alert"}, `后台状态：${background.error_code} · 错误 ${Number(background.errors)||0} 次`) : null,
         ]) : null,
-        h("div", { class: "dbs-setting-checks" }, [button("导入/补充随附词表", "seed"),
-          h("label", {}, ["每轮页数 ", h("input", { type: "number", min: 0, value: pages.value, style: { width: "80px" }, onInput: e => { pages.value = Math.max(0, Number(e.target.value) || 0); } })]),
-          button("手动同步/续传官方标签", "tags"), button("手动同步/续传 Wiki 组", "groups"),
-        ]),
-        h("p", { class: "dbs-setting-desc" }, "一键首次初始化会运行到结束；手动同步默认 10 页，每页至多 1000 条，0 表示运行到结束。请求节奏读取已保存的连接设置；429/5xx 退避，403、跳转或验证页立即停止。"),
-        h("div", { class: "dbs-setting-checks" }, [
-          h("label", {}, ["翻译单批 ", h("input", { type: "number", min: 1, max: 50, value: batch.value, style: { width: "80px" }, onInput: e => { batch.value = Math.min(50, Math.max(1, Number(e.target.value) || 1)); } })]),
-          button("④ 检索本批官方释义", "wiki"),
-          h("button", {
-            class: ["dbs-btn", enrichmentEnabled.value ? "danger" : "primary"],
-            disabled: busy.value,
-            onClick: togglePortFill,
-          }, enrichmentEnabled.value ? "模型补全：已启用 · 点击关闭" : "模型补全：已关闭 · 点击启用"),
-          button("导出 JSONL + 已审核 Markdown", "export"),
-          h("button", { class: "dbs-btn", disabled: !data?.job?.running, onClick: () => run("stop") }, "停止采集并保留断点"),
-          h("button", { class: "dbs-btn", onClick: refresh }, "刷新状态"),
-        ]),
-        h("p", { class: "dbs-setting-desc" }, "这不是首次连接或数据库校验。开关只控制“每次工作流执行时，用画布已连接模型翻译/细分类一批”；local_model 优先，未连接时才用 api_config。结果先进入待审核，不会自动采用，也不会自行循环排队。"),
-        h("p", { role: "status" }, data?.job?.message || "读取中…"),
-        data?.job?.running ? h("p", { class: "dbs-library-progress" }, `${progressLabel} · 本轮 ${progress.pages_this_run || 0} 页 · 已记录 ${progress.records || 0} 条 · 断点 ${progress.cursor || "准备中"}`) : null,
-        error.value ? h("p", { role: "alert" }, error.value) : null,
-        ...(data?.pending || []).map(item => h("div", { class: "dbs-status-card", key: item.name }, [
-          h("strong", {}, item.name + " → " + (item.cn_name || "译名不确定")),
-          h("span", {}, item.facets.map(key => libraryFacetLabels[key] || key).join("、") || "尚未分类"),
-          h("span", {}, `模型草稿 · 待审核 · 评级 ${item.rating} · 置信度 ${item.confidence} · ${item.model}`),
-          h("span", {}, `更新：${annotationDate(item.updated_at)}`),
-          h("span", {}, item.note),
-          h("div", { class: "dbs-setting-checks" }, [
-            h("button", { class: "dbs-btn", disabled: running, onClick: () => run("review", { name: item.name, approve: true }) }, "核对无误，采用"),
-            h("button", { class: "dbs-btn", disabled: running, onClick: () => run("review", { name: item.name, approve: false }) }, "拒绝"),
+        h("p", {class:"dbs-setting-desc"}, "后台连续处理所有类别的未废弃标签，包含稀有、零投稿标签；关闭设置或浏览器后仍会继续。暂停会完成当前批并保留断点。只有点击开始或继续才会调用模型。"),
+        h("p", {class:"dbs-setting-desc"}, "模型优先级：local_model > clip > api_config。clip 需使用生成型 CLIP（Qwen3-VL等）；普通 SDXL、T5 或旧 Qwen-Image 编码器不支持生成，失败不会静默切换模型。"),
+        modelResult.value ? h("p", {role:modelResult.value.status==="error" ? "alert" : "status"},
+          modelResult.value.status==="error" ? `中文注释失败：${modelResult.value.error || "模型未返回有效结果"}` :
+            `本批已保存 ${modelResult.value.applied || 0} 条中文注释，后续使用时会自动读取。`) : null,
+        error.value ? h("p", {role:"alert"}, error.value) : null,
+        backgroundError.value ? h("p", {role:"alert"}, backgroundError.value) : null,
+        notice.value ? h("p", {role:"status",class:"dbs-setting-desc"}, notice.value) : null,
+        h("div", {class:"dbs-annotation-search"}, [
+          h("h4", {}, "查找并修正注释"),
+          h("form", {class:"dbs-setting-checks",onSubmit:event=>{event.preventDefault();void searchAnnotations();}}, [
+            h("input", {class:"dbs-input-line","aria-label":"查找英文标签或中文注释",placeholder:"输入英文标签或中文注释",value:annotationQuery.value,
+              onInput:event=>{annotationQuery.value=event.target.value;}}),
+            h("button", {class:"dbs-btn",type:"submit",disabled:annotationSearching.value}, annotationSearching.value ? "查询中…" : "查询注释"),
           ]),
-        ])),
+          !searchedQuery.value ? h("p", {class:"dbs-setting-desc"}, "输入后点击查询，最多显示 20 条匹配注释。") :
+            !annotationSearching.value && !annotationResults.value.length ? h("p", {class:"dbs-setting-desc",role:"status"}, "没有找到匹配的注释。") : null,
+          ...annotationResults.value.map(item=>h("div", {class:"dbs-annotation-row",key:item.name,"data-annotation-name":item.name}, [
+            h("div", {class:"dbs-annotation-line"}, [
+              h("strong", {title:item.name}, displayDanbooruTag(item.name)+" → "+(item.cn_name || "译名不确定")),
+              h("button", {class:"dbs-btn small",disabled:busy.value,onClick:()=>{editingName.value=editingName.value===item.name ? "" : item.name;}}, editingName.value===item.name ? "收起" : "编辑"),
+            ]),
+            editingName.value===item.name ? h("div", {class:"dbs-annotation-editor"}, [
+              h("div", {style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:"8px"}}, [
+                h("label", {}, ["英文标签",h("input", {class:"dbs-input-line",value:annotationEdits[item.name]?.tag || "",disabled:busy.value,
+                  onInput:event=>{annotationEdits[item.name].tag=event.target.value;}})]),
+                h("label", {}, ["中文注释",h("input", {class:"dbs-input-line",value:annotationEdits[item.name]?.cn_name || "",disabled:busy.value,
+                  onInput:event=>{annotationEdits[item.name].cn_name=event.target.value;}})]),
+                h("label", {style:{gridColumn:"1/-1"}}, ["注释说明",h("textarea", {class:"dbs-input-line",rows:2,value:annotationEdits[item.name]?.note || "",disabled:busy.value,
+                  onInput:event=>{annotationEdits[item.name].note=event.target.value;}})]),
+              ]),
+              h("p", {class:"dbs-setting-desc"}, "保存后立即生效；目标不存在时保存为本地自定义标签，不会重命名官方标签。"),
+              h("button", {class:"dbs-btn primary",disabled:busy.value,onClick:()=>run("edit_annotation",{source_name:item.name,...annotationEdits[item.name]})}, "保存修订"),
+            ]) : null,
+          ])),
+        ]),
+        h("details", {class:"dbs-library-tools"}, [
+          h("summary", {}, "数据同步与导出"),
+          h("p", {class:"dbs-setting-desc"}, bootstrap.ready ? "首次词库初始化已完成；需要更新元数据时再手动同步。" : "本地词库尚未完成初始化，可从已保存断点继续；同步只读标签元数据，不抓图片。"),
+          h("div", {class:"dbs-setting-checks"}, [
+            h("button", {class:"dbs-btn",disabled:running || bootstrap.ready,onClick:()=>run("bootstrap")}, bootstrap.tag_records ? "继续首次初始化" : "开始首次初始化"),
+            button("导入/补充随附词表","seed"),
+            h("label", {}, ["每轮页数 ",h("input", {type:"number",min:0,value:pages.value,style:{width:"70px"},onInput:event=>{pages.value=Math.max(0,Number(event.target.value)||0);}})]),
+            button("手动同步/续传官方标签","tags"),button("手动同步/续传 Wiki 组","groups"),button("检索下一批官方释义","wiki"),
+            button("导出 JSONL + 注释 Markdown","export"),
+            h("button", {class:"dbs-btn",disabled:!data?.job?.running,onClick:()=>run("stop")}, "停止采集并保留断点"),
+          ]),
+          data?.job?.running ? h("p", {class:"dbs-library-progress",role:"status"}, `${data.job.message || "正在同步"} · 本轮 ${progress.pages_this_run || 0} 页 · 已记录 ${progress.records || 0} 条`) : null,
+          h("p", {class:"dbs-setting-desc"}, "手动同步默认每轮 10 页，0 表示持续到结束；请求限流与重试沿用连接设置。"),
+        ]),
       ]);
     };
   },
@@ -2551,7 +2784,7 @@ const SettingsDialog = {
               ]);
             })),
           ]) : null,
-          gachaAllocationMode.value === "smart" ? row("生成式模型参与规划", h("input", { type: "checkbox", checked: gachaModelPlanning.value, onChange: e => { gachaModelPlanning.value = e.target.checked; } }), "仅在总开关、enable_language_model 与左侧 local_model/api_config 同时启用时使用；语义向量模型仍只负责检索") : null,
+          gachaAllocationMode.value === "smart" ? row("生成式模型参与规划", h("input", { type: "checkbox", checked: gachaModelPlanning.value, onChange: e => { gachaModelPlanning.value = e.target.checked; } }), "仅在总开关、enable_language_model 与左侧模型端口同时启用时使用；优先级 local_model > clip > api_config，clip 需生成型 CLIP（Qwen3-VL等）；语义向量模型仍只负责检索") : null,
         ], "规则规划器会根据人物描述、画面密度、必选/禁用类别计算动态范围；生成式模型可进一步处理服装、动作、场景和镜头之间的兼容性。"),
         gachaAllocationMode.value === "smart" ? section("细分类偏好", [
           h("div", { class: "dbs-gacha-facet-tabs" }, GACHA_FACET_GROUPS.map(group => h("button", {
@@ -2627,7 +2860,7 @@ const SettingsDialog = {
           row("服务模型名", h("input", { class: "dbs-input-line", value: gachaLocalModel.value, onInput: e => { gachaLocalModel.value = e.target.value; } })),
           row("ComfyUI 模型", select(gachaComfyModel.value, v => { gachaComfyModel.value = v; }, [["", "请选择本地生成模型"], ...localModels.value.filter(model => model.generative).map(model => [model.name, model.name])])),
           h("div", { class: "dbs-inline-settings" }, [row("设备", select(gachaComfyDevice.value, v => { gachaComfyDevice.value = v; }, [["auto", "auto"], ["cuda", "cuda"], ["cpu", "cpu"]])), row("精度", select(gachaComfyDtype.value, v => { gachaComfyDtype.value = v; }, [["bf16", "bf16"], ["fp16", "fp16"], ["fp32", "fp32"]]))]),
-        ], "本节只保留给自动 AI 抽卡等旧设置流程。词库翻译/细分类改用 Danbooru 节点左侧 local_model 或 api_config 端口；Ollama 可在 API 配置加载器中使用 http://127.0.0.1:11434/v1，API Key 可留空。"),
+        ], "本节只保留给自动 AI 抽卡等旧设置流程。词库翻译/细分类使用左侧 local_model、生成型 CLIP（Qwen3-VL等）或 api_config，优先级 local_model > clip > api_config；Ollama 可在 API 配置加载器中使用 http://127.0.0.1:11434/v1，API Key 可留空。"),
       ];
       else panel = [
         section("工作区", [
@@ -2683,6 +2916,9 @@ const DanbooruSearchApp = {
     const selectedPosts = ref([]);
     const selectedOutputTags = ref([]);
     const settingsOpen = ref(false);
+    const backgroundBadge = ref(annotationProgressBadge(props.node._dbsLibraryBackground));
+    const receiveLibraryBadge = job => {backgroundBadge.value = annotationProgressBadge(job);};
+    props.node._dbsReceiveLibraryBadge = receiveLibraryBadge;
     const settingsTab = ref("general");
     const libraryBootstrap = ref(null);
     const taskMode = ref(props.node.properties?.eagle_danbooru_task || "tags");
@@ -2751,9 +2987,12 @@ const DanbooruSearchApp = {
       readSharedDanbooruJson("/danbooru_search/library").then(applyLibraryInfo).catch(() => {});
       if (result?.status === "error") {
         enrichmentStatus.value = `中文注释失败：${result.error || "模型未返回有效结果"}`;
-      } else if (result?.status === "approved") {
-        enrichmentStatus.value = `已添加 ${result.applied || 0} 条中文注释；跳过 ${result.skipped || 0} 条`;
-        if (result.applied_names?.length) refreshAppliedTranslations(result.applied_names);
+      } else if (result?.status === "approved" || result?.status === "cached") {
+        enrichmentStatus.value = result.status === "cached"
+          ? `已回读 ${result.cached || result.readback_names?.length || 0} 条本地中文注释，无需重复调用模型`
+          : `已添加 ${result.applied || 0} 条中文注释；已回读 ${result.cached || 0} 条；跳过 ${result.skipped || 0} 条`;
+        const names = result.readback_names || result.applied_names || result.reused_names || [];
+        if (names.length) void refreshAppliedTranslations(names);
       } else if (result?.status === "empty") {
         enrichmentStatus.value = "所选标签已有注释或不在本地词库中";
       }
@@ -2954,25 +3193,47 @@ const DanbooruSearchApp = {
       requestTranslations(tags, true);
     }
 
+    async function readbackSelectedAnnotations(tags) {
+      const versions = new Map();
+      for (const tag of tags) {
+        // Invalidate both displayed values and in-flight memoized translations:
+        // an older response must not undo a freshly adopted local annotation.
+        delete translationCache[tag];
+        delete approvedMetadataCache[tag];
+        _pendingTranslate.delete(tag);
+        const version = (translationVersions.get(tag) || 0) + 1;
+        translationVersions.set(tag, version);
+        versions.set(tag, version);
+      }
+      const response = await fetch("/danbooru_search/translate_tags_batch", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tags }),
+      });
+      const data = await readJsonResponse(response, "中文注释回读接口");
+      if (!response.ok || !data.success) throw new Error(data.error || "回读失败");
+      const fresh = new Set();
+      for (const tag of tags) {
+        if (versions.get(tag) !== translationVersions.get(tag)) continue;
+        fresh.add(tag);
+        translationCache[tag] = typeof data.translations?.[tag] === "string" ? data.translations[tag] : "";
+        if (data.metadata?.[tag] && typeof data.metadata[tag] === "object") approvedMetadataCache[tag] = data.metadata[tag];
+      }
+      selectedOutputTags.value = selectedOutputTags.value.map(item => {
+        const label = fresh.has(item.tag) && data.translations?.[item.tag];
+        return label && !item.translation_manual ? { ...item, translation: label } : item;
+      });
+      syncSelection();
+      const missing = tags.filter(tag => !String(data.translations?.[tag] || "").trim());
+      return { missing, read: tags.length - missing.length };
+    }
+
     async function refreshAppliedTranslations(names) {
       const applied = new Set(names.map(name => String(name).toLowerCase()));
       const tags = selectedOutputTags.value.map(item => item.tag)
         .filter(tag => applied.has(String(tag).trim().toLowerCase().replace(/\s+/g, "_")));
       if (!tags.length) return;
       try {
-        const response = await fetch("/danbooru_search/translate_tags_batch", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tags }),
-        });
-        const data = await readJsonResponse(response, "中文注释回读接口");
-        if (!response.ok || !data.success) throw new Error(data.error || "回读失败");
-        Object.assign(translationCache, data.translations || {});
-        Object.assign(approvedMetadataCache, data.metadata || {});
-        selectedOutputTags.value = selectedOutputTags.value.map(item => {
-          const label = data.translations?.[item.tag];
-          return label && !item.translation_manual ? { ...item, translation: label } : item;
-        });
-        syncSelection();
+        await readbackSelectedAnnotations(tags);
       } catch (error) {
         enrichmentStatus.value += `；回读失败：${error.message}`;
       }
@@ -3056,7 +3317,7 @@ const DanbooruSearchApp = {
 
     async function requestModelRelease() {
       if (!inputConnected("local_model")) {
-        gachaStatus.value = "未连接 local_model；API 服务模型由服务端管理，Danbooru 节点不能远程卸载。";
+        gachaStatus.value = "此按钮仅卸载已连接的 local_model；CLIP 和 API 模型不在此处卸载。";
         return;
       }
       pauseReviewAutoQueue(app);
@@ -3073,22 +3334,40 @@ const DanbooruSearchApp = {
     }
 
     async function enrichSelectedTags(items) {
+      if (enrichmentBusy.value) return;
       const tags = [...new Set((items || []).filter(item => item.enabled !== false)
         .map(item => String(item.tag || "").trim()).filter(Boolean))].slice(0, 50);
       if (!tags.length) { enrichmentStatus.value = "先框选有效标签"; return; }
-      if (!inputConnected("local_model") && !inputConnected("api_config")) {
-        enrichmentStatus.value = "先连接 local_model 或 api_config";
+      enrichmentBusy.value = true;
+      enrichmentStatus.value = `回读 ${tags.length} 个标签的本地中文注释…`;
+      let readback;
+      try {
+        readback = await readbackSelectedAnnotations(tags);
+      } catch (error) {
+        enrichmentStatus.value = `词库注释回读失败：${error.message}`;
+        enrichmentBusy.value = false;
+        return;
+      }
+      const missing = readback.missing;
+      if (!missing.length) {
+        enrichmentStatus.value = `已回读 ${readback.read} 条本地中文注释，无需重复调用模型`;
+        enrichmentBusy.value = false;
+        return;
+      }
+      if (!inputConnected("local_model") && !inputConnected("clip") && !inputConnected("api_config")) {
+        enrichmentStatus.value = `已回读 ${readback.read} 条；其余 ${missing.length} 个标签需先连接 local_model、生成型 CLIP（Qwen3-VL等）或 api_config`;
+        enrichmentBusy.value = false;
         return;
       }
       const widget = (props.node.widgets || []).find(item => item.name === "selection_data");
-      if (!widget) { enrichmentStatus.value = "找不到节点状态，请刷新页面"; return; }
+      if (!widget) { enrichmentStatus.value = "找不到节点状态，请刷新页面"; enrichmentBusy.value = false; return; }
       let payload;
       try { payload = JSON.parse(widget.value || "{}"); } catch (_) { payload = {}; }
       const request = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         node_id: String(props.node.id),
-        batch: Math.min(50, tags.length),
-        tags,
+        batch: missing.length,
+        tags: missing,
         auto_apply_translations: true,
       };
       pauseReviewAutoQueue(app);
@@ -3096,8 +3375,8 @@ const DanbooruSearchApp = {
       widget.value = JSON.stringify(payload);
       widget.callback?.(widget.value, widget, props.node);
       props.node.graph?.change?.();
-      enrichmentBusy.value = true;
-      enrichmentStatus.value = `提交 ${tags.length} 个标签…`;
+      const submittedStatus = `已回读 ${readback.read} 条；提交其余 ${missing.length} 个标签…`;
+      enrichmentStatus.value = submittedStatus;
       try {
         // Queue only this node and its required upstream inputs. Running the
         // whole graph here could unintentionally start an H3 sampler merely
@@ -3116,8 +3395,8 @@ const DanbooruSearchApp = {
             props.node.graph?.change?.();
           }
         } catch (_) {}
-        if (!enrichmentStatus.value.startsWith("已添加 ") && !enrichmentStatus.value.startsWith("中文注释失败")) {
-          enrichmentStatus.value = `已提交 ${tags.length} 个标签；等待模型生成中文注释`;
+        if (enrichmentStatus.value === submittedStatus) {
+          enrichmentStatus.value = `已回读 ${readback.read} 条；已提交 ${missing.length} 个标签，等待模型生成中文注释`;
         }
       } catch (error) {
         // A failed queue submission must not leave a stale one-shot request.
@@ -3189,11 +3468,14 @@ const DanbooruSearchApp = {
           // Settings-panel workflow controls live in the same hidden widget.
           // Preserve them when the editor changes tags or image selections.
           library_enrichment_enabled: !!controls.library_enrichment_enabled,
-          library_enrichment_batch: Math.min(50, Math.max(1, Number(controls.library_enrichment_batch) || 20)),
+          library_enrichment_batch: libraryBatchSize(controls.library_enrichment_batch),
+          library_background_auto_approve: true,
           ...(controls.selected_tag_enrichment_request && typeof controls.selected_tag_enrichment_request === "object"
             ? { selected_tag_enrichment_request: controls.selected_tag_enrichment_request } : {}),
           ...(controls.library_fill_request && typeof controls.library_fill_request === "object"
             ? { library_fill_request: controls.library_fill_request } : {}),
+          ...(controls.library_background_request && typeof controls.library_background_request === "object"
+            ? { library_background_request: controls.library_background_request } : {}),
         });
         if (typeof widget.callback === "function") widget.callback(widget.value, widget, props.node);
         if (props.node.graph) {
@@ -3308,6 +3590,9 @@ const DanbooruSearchApp = {
           if (!("gacha_excluded_tags" in saved)) gachaExcludedTags.value = data.settings.gacha_excluded_tags || "";
         }
         applyLibraryInfo(libraryData);
+        if (libraryData.success && Object.hasOwn(libraryData, "background") && !props.node._dbsLibraryBackgroundExpected) {
+          setLibraryBackground(props.node, libraryData.background, {confirmed:true});
+        }
         if (libraryData.success) libraryBootstrap.value = libraryData.bootstrap || null;
       } catch (_) {
         // 设置读取失败不阻断节点加载，使用模块内默认值。
@@ -3321,6 +3606,7 @@ const DanbooruSearchApp = {
 
     onBeforeUnmount(() => {
       appAlive = false;
+      if (props.node._dbsReceiveLibraryBadge === receiveLibraryBadge) delete props.node._dbsReceiveLibraryBadge;
       stopSplitDrag();
       stopVisibleInit?.();
       clearTimeout(restoreSelectionTimer);
@@ -3349,8 +3635,8 @@ const DanbooruSearchApp = {
           h("span", { class: ["dbs-task-state", reverseEnabled.value ? "enabled" : ""] }, `反推：${reverseEnabled.value ? "已启用" : "关闭"}`),
           h("span", { class: ["dbs-task-state", autoGacha.value ? "enabled" : ""] }, `自动换卡：${autoGacha.value ? "已启用" : "关闭"}`),
           h("button", { class: "dbs-btn small dbs-annotation-status", onClick: () => { settingsTab.value = "data"; settingsOpen.value = true; },
-            title: `已采用 ${librarySummary.approved} 条 · 更新 ${annotationDate(librarySummary.updatedAt)}` },
-            librarySummary.pending == null ? "中文注释" : `中文注释 · 待审核 ${librarySummary.pending}`),
+            title: `已生效 ${librarySummary.approved} 条注释 · 更新 ${annotationDate(librarySummary.updatedAt)}` },
+            backgroundBadge.value ? `中文注释 · ${backgroundBadge.value}` : "中文注释 · 管理"),
         ]),
         h("div", { class: ["dbs-preview-bar", galleryCollapsed.value ? "collapsed" : ""] }, [
           h(TagEditor, {
@@ -3431,8 +3717,8 @@ const DanbooruSearchApp = {
             ])),
           ]),
           h("div", { class: "dbs-reverse-hint" }, inputConnected("reference_image")
-            ? "执行时读取参考图；需连接有图像能力的 local_model 或 api_config。"
-            : "未连接参考图：只转换 character_tags 中的中文描述；需连接 local_model 或 api_config。"),
+            ? "执行时读取参考图；需连接有图像能力的 local_model、生成型 CLIP（Qwen3-VL等）或 api_config。优先级 local_model > clip > api_config。"
+            : "未连接参考图：只转换 character_tags 中的中文描述；需连接 local_model、生成型 CLIP（Qwen3-VL等）或 api_config。优先级 local_model > clip > api_config。"),
           h("div", { class: "dbs-reverse-hint" }, "英文 tag 中文注释：将标签加入上方列表并框选，点“一键添加中文注释”；译名可在标签详情里修订并保存到词库。"),
           reverseResult.value ? h("div", { class: ["dbs-reverse-result", reverseResult.value.ok ? "" : "error"] }, [
             h("span", {}, reverseResult.value.ok
@@ -3442,7 +3728,7 @@ const DanbooruSearchApp = {
               ? h("button", { class: "dbs-btn small", onClick: () => addOutputTags(reverseResult.value.tags, { source: "reverse" }) }, "加入上方标签") : null,
             reverseResult.value.ok && (reverseResult.value.tags || []).length
               ? h("span", { title: (reverseResult.value.tags || []).map(item => item.tag).join(", ") },
-                  (reverseResult.value.tags || []).slice(0, 12).map(item => item.tag).join(", ") + ((reverseResult.value.tags || []).length > 12 ? "…" : "")) : null,
+                  (reverseResult.value.tags || []).slice(0, 12).map(item => displayDanbooruTag(item.tag)).join(", ") + ((reverseResult.value.tags || []).length > 12 ? "…" : "")) : null,
             (reverseResult.value.unresolved || []).length
               ? h("span", { title: reverseResult.value.unresolved.join("；") }, `未映射：${reverseResult.value.unresolved.slice(0, 3).join("；")}`) : null,
           ]) : null,
@@ -4425,6 +4711,17 @@ const CSS = `
 .dbs-setting-checks label { display:flex; align-items:center; gap:4px; margin:0; }
 .dbs-status-card { margin:10px 12px; padding:9px; border:1px solid #344b42; border-radius:6px; background:#1c2b25; display:flex; flex-direction:column; gap:4px; }
 .dbs-status-card code { color:#778397; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dbs-status-card progress { width:100%; height:9px; accent-color:#68b6f5; }
+.dbs-background-total { color:#d2eaff; font-variant-numeric:tabular-nums; }
+.dbs-background-stale { color:#eabf78; }
+.dbs-library-tools { margin:12px; border-top:1px solid #343640; padding-top:10px; }
+.dbs-library-tools summary { cursor:pointer; color:#a9c6ef; padding:4px 0; }
+.dbs-annotation-search { border-top:1px solid #343640; margin-top:10px; }
+.dbs-annotation-search form .dbs-input-line { flex:1; min-width:140px; }
+.dbs-annotation-row { margin:0 12px; border-bottom:1px solid #30343e; padding:6px 0; }
+.dbs-annotation-line { display:flex; align-items:center; gap:8px; min-width:0; }
+.dbs-annotation-line strong { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.dbs-annotation-editor { padding:10px 0 4px; }
 .dbs-setting-section > .dbs-btn,.dbs-setting-section > .dbs-setting-actions { margin:0 12px 10px; }
 .dbs-gacha-counts { display:grid; grid-template-columns:repeat(4,minmax(110px,1fr)); gap:8px; padding:10px 12px; }
 .dbs-gacha-counts label { display:flex; align-items:center; gap:6px; margin:0; color:#bbb; }
@@ -4851,10 +5148,39 @@ app.registerExtension({
         try { this._dbsReceiveAnnotation?.(JSON.parse(annotation)); }
         catch (error) { console.warn("[Eagle Suite] Danbooru annotation result invalid:", error); }
       }
+      const libraryAnnotation = Array.isArray(data?.library_annotation_result) ? data.library_annotation_result[0] : null;
+      if (typeof libraryAnnotation === "string") {
+        try {
+          const result = JSON.parse(libraryAnnotation);
+          this._dbsLibraryAnnotationResult = result;
+          readSharedDanbooruJson.invalidate("/danbooru_search/library");
+          if (this._dbsReceiveLibraryAnnotation) this._dbsReceiveLibraryAnnotation(result);
+          else readSharedDanbooruJson("/danbooru_search/library").then(applyLibraryInfo).catch(() => {});
+        } catch (error) { console.warn("[Eagle Suite] Danbooru library result invalid:", error); }
+      }
+      const rawBackground = Array.isArray(data?.danbooru_library_background) ? data.danbooru_library_background[0] : null;
+      if (rawBackground && (typeof rawBackground === "string" || typeof rawBackground === "object")) {
+        try {
+          const job = typeof rawBackground === "string" ? JSON.parse(rawBackground) : rawBackground;
+          if (!job || typeof job.status !== "string") throw new Error("后台任务状态无效");
+          const widget = (this.widgets || []).find(item => item.name === "selection_data");
+          let payload = {}; try { payload = JSON.parse(widget?.value || "{}"); } catch (_) {}
+          const request = payload.library_background_request;
+          if (request && (request.id === job.request_id || request.id === job.job_id)) {
+            delete payload.library_background_request;
+            if (widget) widget.value = JSON.stringify(payload);
+          }
+          this._dbsLibraryBackgroundExpected = null;
+          stopLibraryBackgroundPolling(this);
+          setLibraryBackground(this, job, {confirmed:true});
+          readSharedDanbooruJson("/danbooru_search/library", {fresh:true}).then(applyLibraryInfo).catch(() => {});
+        } catch (error) {console.warn("[Eagle Suite] Danbooru background result invalid:", error);}
+      }
     };
 
     const onRemoved = nodeType.prototype.onRemoved;
     nodeType.prototype.onRemoved = function () {
+      stopLibraryBackgroundPolling(this);
       this._dbsStopSplitDrag?.();
       this._dbsStopSplitDrag = null;
       if (this._vueApp) {

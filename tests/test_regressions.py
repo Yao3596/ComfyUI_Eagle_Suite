@@ -380,7 +380,10 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual("https://example.invalid/v1/chat/completions", post.call_args.args[0])
         self.assertEqual("Bearer decoded-key", post.call_args.kwargs["headers"]["Authorization"])
         self.assertEqual("paid-model", post.call_args.kwargs["json"]["model"])
-        self.assertEqual(rows[0]["name"], json.loads(post.call_args.kwargs["json"]["messages"][1]["content"])[0]["name"])
+        user_task = post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertIn("不要总结", user_task)
+        data = user_task.split("DATA_JSON_BEGIN\n", 1)[1].split("\nDATA_JSON_END", 1)[0]
+        self.assertEqual(rows[0]["name"], json.loads(data)[0]["name"])
 
     def test_danbooru_library_canvas_fill_is_one_shot(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
@@ -405,10 +408,38 @@ class RegressionTests(unittest.TestCase):
                 search._run_library_port_fill(request, "42", local_model=local)
                 search._run_library_port_fill(request, "42", local_model=local)
             self.assertEqual(1, generate.call_count)
-            self.assertEqual(1, library.status()["annotations"]["pending"])
+            self.assertEqual(1, library.status()["annotations"]["approved"])
             self.assertEqual("request-1", library.checkpoint("port_fill:42")["request_id"])
 
-    def test_danbooru_selected_tags_fill_is_targeted_pending_and_one_shot(self):
+    def test_danbooru_clip_port_priority_generation_and_json_annotation(self):
+        import types
+        import sys
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        clip = object()
+        api = {"base_url": "https://must-not-call.invalid/v1", "model": "paid", "api_key": "SECRET"}
+        self.assertEqual("local", search._select_library_port_transport(api, {"path": "local.gguf"}, clip)[0])
+        self.assertEqual("clip", search._select_library_port_transport(api, None, clip)[0])
+        with self.assertRaises(ValueError):
+            search._select_library_port_transport(api, {}, clip)
+        payload = [{"name": "black_hair", "cn_name": "黑发"}]
+        adapter = mock.Mock(return_value=(json.dumps(payload), "native:Qwen3VL"))
+        module = types.SimpleNamespace(generate_with_clip=adapter)
+        with mock.patch.dict(sys.modules, {"eagle_suite_test_package.eagle_suite.danbooru_clip": module}), \
+             mock.patch("requests.post", side_effect=AssertionError("CLIP must not fall back to API")):
+            parsed, model = search._library_model_from_ports([{"name": "black_hair"}], api_config=api, clip=clip)
+            self.assertEqual(payload, parsed)
+            self.assertEqual("native:Qwen3VL", model)
+            self.assertIs(clip, adapter.call_args.args[0])
+            reference = torch.zeros((1, 2, 3, 3))
+            search._generate_text_from_ports("system", "prompt", api_config=api, clip=clip,
+                                             max_tokens=512, temperature=.2, images=[reference], require_vision=True)
+            self.assertTrue(adapter.call_args.kwargs["require_vision"])
+            self.assertIs(reference, adapter.call_args.kwargs["images"][0])
+            adapter.side_effect = ValueError("CLIP不支持生成")
+            with self.assertRaisesRegex(ValueError, "不支持"):
+                search._library_model_from_ports([{"name": "black_hair"}], api_config=api, clip=clip)
+
+    def test_danbooru_selected_tags_fill_is_targeted_automatic_and_one_shot(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
         from eagle_suite_test_package.eagle_suite.danbooru_library import Library
 
@@ -433,17 +464,28 @@ class RegressionTests(unittest.TestCase):
                  mock.patch.object(search, "_tag_catalog", catalog), \
                  mock.patch.object(search, "_library_model_from_ports", side_effect=model):
                 request = {"id": "target-1", "node_id": "42", "selected_only": True,
-                    "batch": 10, "tags": ["blue_eyes", "sitting"]}
+                    "batch": 10, "tags": ["blue_eyes", "sitting"], "auto_approve": False}
                 search._run_library_port_fill(request, "42", api_config={"model": "mock"}, selected_tags=selected)
                 search._run_library_port_fill(request, "42", api_config={"model": "mock"}, selected_tags=selected)
             self.assertEqual(generated, [["blue_eyes"]])
-            self.assertEqual(library.status()["annotations"], {"pending": 1})
+            self.assertEqual(library.status()["annotations"], {"approved": 1})
             self.assertEqual(library.lookup(["blue_eyes"])["blue_eyes"]["source"], "selected_catalog")
             self.assertEqual(library.checkpoint("selected_tag_fill:42")["request_id"], "target-1")
             self.assertNotIn("not_a_real_tag", library.lookup(["not_a_real_tag"]))
             self.assertNotIn("sitting", library.approved())
             with self.assertRaisesRegex(ValueError, "显式发起"):
                 search._run_library_port_fill({"id": "bad", "selected_only": True, "continuous": True}, "42", selected_tags=selected)
+
+    def test_danbooru_selected_clip_planner_failure_is_explicit(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        settings = {**search.DEFAULT_SETTINGS, "enable_model_calls": True}
+        with mock.patch.object(search, "load_settings", return_value=settings), \
+             mock.patch.object(search, "_connected_model_gacha", side_effect=ValueError("Native CLIP unsupported")), \
+             mock.patch.object(search, "_database_gacha") as fallback:
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                search.DanbooruVueSearchNode().execute(json.dumps({"auto_gacha": True, "selected_tags": []}),
+                                                     enable_language_model=True, clip=object())
+            fallback.assert_not_called()
 
     def test_danbooru_selected_fill_model_failure_keeps_drafts_and_checkpoint_empty(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
@@ -469,6 +511,36 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual({}, library.checkpoint("selected_tag_fill:42"))
             self.assertEqual("unknown", library.lookup(["blue_eyes"])["blue_eyes"]["rating"])
 
+    def test_danbooru_selected_translation_accepts_known_punctuation_and_zero_count_tags(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        from eagle_suite_test_package.eagle_suite.danbooru_library import Library
+
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(pathlib.Path(directory) / "tags.sqlite3")
+            library = Library(db_path)
+            library.save_page("tags", [
+                {"id": 2, "name": ":d", "category": 0, "post_count": 10000},
+                {"id": 1, "name": "legacy_phrase", "category": 0, "post_count": 0},
+            ], {})
+            self.assertEqual([row["name"] for row in library.candidates(5)], [":d"])
+            self.assertEqual([row["name"] for row in library.candidates(5, names=["legacy_phrase"])], ["legacy_phrase"])
+            with search._library_job_lock:
+                search._library_job.update(running=False, message="test")
+            with mock.patch.object(search, "LIBRARY_PATH", db_path), \
+                 mock.patch.object(search, "_load_tag_catalog") as load_catalog, \
+                 mock.patch.object(search, "_library_translations_from_ports", return_value=([
+                     {"name": ":d", "cn_name": "大笑"},
+                     {"name": "legacy_phrase", "cn_name": "旧短语"},
+                 ], "local:test")) as translate:
+                result = search._run_library_port_fill({
+                    "id": "target-known", "node_id": "42", "selected_only": True,
+                    "auto_apply_translations": True, "tags": [":d", "legacy_phrase"], "batch": 2,
+                }, "42", selected_tags=[{"tag": ":d"}, "legacy   phrase"])
+            load_catalog.assert_not_called()
+            self.assertEqual([row["name"] for row in translate.call_args.args[0]], [":d", "legacy_phrase"])
+            self.assertEqual(result["applied_names"], [":d", "legacy_phrase"])
+            self.assertEqual(library.lookup([":d"])[":d"]["cn_name"], "大笑")
+
     def test_danbooru_metadata_route_returns_only_approved_purpose(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
         from eagle_suite_test_package.eagle_suite.danbooru_library import Library
@@ -491,6 +563,73 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(approved["metadata"]["blue_eyes"]["kind"], "face")
             self.assertEqual(approved["metadata"]["blue_eyes"]["rating"], "safe")
             self.assertEqual(approved["metadata"]["blue_eyes"]["nsfw"], 0)
+
+    def test_danbooru_selected_translation_reuses_local_labels_and_only_models_missing_tags(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        from eagle_suite_test_package.eagle_suite.danbooru_library import Library
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(pathlib.Path(directory) / "tags.sqlite3")
+            library = Library(db_path)
+            library.save_page("tags", [{"id": 1, "name": "blue_eyes", "category": 0, "post_count": 0},
+                                       {"id": 2, "name": "black_hair", "category": 0, "post_count": 0}], {})
+            library.edit_translation("blue_eyes", "蓝眼睛（人工）")
+            with search._library_job_lock:
+                search._library_job.update(running=False)
+            with mock.patch.object(search, "LIBRARY_PATH", db_path), \
+                 mock.patch.object(search, "_library_translations_from_ports", return_value=([
+                     {"name": "black_hair", "cn_name": "黑发"}], "fixture")) as infer:
+                request = {"id": "first-cn", "node_id": "42", "selected_only": True,
+                           "auto_apply_translations": True, "batch": 2, "tags": ["blue_eyes", "black_hair"]}
+                selected = [{"tag": "blue eyes"}, {"tag": "black hair"}]
+                first = search._run_library_port_fill(request, "42", selected_tags=selected)
+                self.assertEqual(["black_hair"], [row["name"] for row in infer.call_args.args[0]])
+                self.assertEqual(1, first["cached"])
+                self.assertEqual("蓝眼睛（人工）", first["translations"]["blue_eyes"])
+                second = search._run_library_port_fill({**request, "id": "second-cn"}, "42", selected_tags=selected)
+                self.assertEqual(("cached", 0, 2), (second["status"], second["applied"], second["cached"]))
+                self.assertEqual(1, infer.call_count)
+            self.assertEqual({"blue_eyes": "蓝眼睛（人工）", "black_hair": "黑发"}, Library(db_path).translation_map())
+
+    def test_danbooru_annotation_routes_page_edit_and_poll_without_catalog_scan(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        from eagle_suite_test_package.eagle_suite import danbooru_background as runtime
+        from eagle_suite_test_package.eagle_suite.danbooru_library import Library
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = str(pathlib.Path(directory) / "tags.sqlite3")
+            library = Library(db_path)
+            rows = [{"id": index + 1, "name": name, "category": 0, "post_count": 1}
+                    for index, name in enumerate(["black_hair", "blue_eyes"])]
+            library.save_page("tags", rows, {})
+            library.save_drafts([{"name": row["name"], "cn_name": "注释", "note": "", "facets": [],
+                                 "kind": "appearance", "confidence": .9, "rating": "safe"} for row in rows], rows, "fixture", auto_approve=True)
+            owner = mock.Mock(status=mock.Mock(return_value={"status": "idle"}))
+            with mock.patch.object(search, "LIBRARY_PATH", db_path), \
+                 mock.patch.object(search, "load_settings", return_value=search.DEFAULT_SETTINGS), \
+                 mock.patch.object(runtime, "_controller_instance", owner):
+                with mock.patch.object(Library, "annotations", side_effect=AssertionError("overview must not fetch annotation cards")), \
+                     mock.patch.object(Library, "pending", side_effect=AssertionError("overview must not fetch pending cards")):
+                    for query in ({}, {"include_annotations": "1", "annotation_query": " "}, {"annotation_query": "blue"}):
+                        with self.subTest(query=query):
+                            overview = json.loads(asyncio.run(search.route_library_status(mock.Mock(query=query))).text)
+                            self.assertEqual([], overview["annotations"])
+                            self.assertEqual([], overview["pending"])
+                            self.assertEqual({"automatic_annotations": True, "annotation_search": True}, overview["capabilities"])
+                request = mock.Mock(query={"include_annotations": "1", "annotation_query": "注释", "annotation_status": "approved",
+                                           "annotation_limit": "1", "annotation_after": "black_hair"})
+                response = asyncio.run(search.route_library_status(request))
+                payload = json.loads(response.text)
+                self.assertEqual(["blue_eyes"], [item["name"] for item in payload["annotations"]])
+                bad = asyncio.run(search.route_library_status(mock.Mock(query={"annotation_limit": "0"})))
+                self.assertEqual(400, bad.status)
+                with mock.patch.object(search, "Library", side_effect=AssertionError("poll must not scan full catalog")):
+                    poll = asyncio.run(search.route_library_status(mock.Mock(query={"background_only": "1"})))
+                self.assertEqual("idle", json.loads(poll.text)["background"]["status"])
+                edit_request = mock.Mock(json=mock.AsyncMock(return_value={"action": "edit_annotation", "source_name": "blue_eyes",
+                    "tag": "new local tag", "cn_name": "本地新标签", "note": "人工"}))
+                edited = json.loads(asyncio.run(search.route_library_action(edit_request)).text)
+                self.assertTrue(edited["success"])
+                self.assertEqual("new_local_tag", edited["result"]["name"])
+                self.assertTrue(edited["result"]["custom_tag"])
 
     def test_danbooru_catalog_unknown_safety_is_not_sfw(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
@@ -535,11 +674,56 @@ class RegressionTests(unittest.TestCase):
                 search._run_library_port_fill({"continuous": True, "batch": 1}, "42", local_model={"path": "x"})
                 search._run_library_port_fill({"continuous": True, "batch": 1}, "42", local_model={"path": "x"})
             self.assertEqual(2, generate.call_count)
-            self.assertEqual(2, library.status()["annotations"]["pending"])
+            self.assertEqual(2, library.status()["annotations"]["approved"])
             self.assertEqual({}, library.checkpoint("port_fill:42"))
             self.assertTrue(np.isnan(search.DanbooruVueSearchNode.IS_CHANGED(
                 json.dumps({"library_enrichment_enabled": True})
             )))
+
+    def test_danbooru_node_reports_broad_fill_and_runs_selected_fill_separately(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+
+        node = search.DanbooruVueSearchNode()
+        broad_settings = {"library_enrichment_enabled": True}
+        success = {"status": "pending", "applied": 1, "skipped": 0, "message": "一条注释待审核"}
+        with mock.patch.object(search, "load_settings", return_value=search.DEFAULT_SETTINGS), \
+             mock.patch.object(search, "_run_library_port_fill", return_value=success) as fill:
+            execution = node.execute(json.dumps(broad_settings), node_id="42")
+            self.assertEqual(json.loads(execution["ui"]["library_annotation_result"][0]), success)
+            fill.reset_mock()
+            execution = node.execute(json.dumps({**broad_settings,
+                "selected_tag_enrichment_request": {"id": "selection"},
+            }), node_id="42")
+            fill.assert_called_once()
+            self.assertTrue(fill.call_args.args[0]["selected_only"])
+            self.assertIn("selected_annotation_result", execution["ui"])
+            self.assertNotIn("library_annotation_result", execution["ui"])
+            fill.side_effect = ValueError("请先连接模型")
+            execution = node.execute(json.dumps(broad_settings), node_id="42")
+            failure = json.loads(execution["ui"]["library_annotation_result"][0])
+            self.assertEqual(failure["status"], "error")
+            self.assertEqual(failure["error"], "请先连接模型")
+
+    def test_danbooru_selected_annotation_skips_auto_gacha_and_preserves_selected_outputs(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+
+        result = {"status": "approved", "applied": 1, "skipped": 0}
+        selection_data = {"auto_gacha": True, "reverse_enabled": True, "library_enrichment_enabled": True,
+                          "selected_tag_enrichment_request": {"id": "selection"},
+                          "selected_tags": [{"tag": "blue_eyes"}]}
+        settings = {**search.DEFAULT_SETTINGS, "enable_model_calls": True}
+        reference = torch.zeros((1, 8, 8, 3))
+        with mock.patch.object(search, "load_settings", return_value=settings), \
+             mock.patch.object(search, "_run_library_port_fill", return_value=result) as fill, \
+             mock.patch.object(search, "_run_reverse_inference") as reverse, \
+             mock.patch.object(search, "_connected_model_gacha", return_value={"tags": [{"tag": "smile"}]}) as gacha:
+            execution = search.DanbooruVueSearchNode().execute(json.dumps(selection_data),
+                node_id="42", enable_language_model=True, api_config={"model": "mock"}, reference_image=reference)
+        fill.assert_called_once()
+        reverse.assert_not_called()
+        gacha.assert_not_called()
+        self.assertEqual(execution["result"][1], "blue eyes")
+        self.assertIs(execution["result"][4], reference)
 
     def test_danbooru_library_model_payload_parser_handles_wrappers_and_empty_output(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search
@@ -551,6 +735,13 @@ class RegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "空内容") as caught:
             search._parse_library_model_payload("")
         self.assertNotIn("Expecting value", str(caught.exception))
+
+    def test_danbooru_payload_preserves_literal_think_markup_in_notes(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+        rows = [{"name": "smile", "note": "literal <think>keep me</think> text"}]
+        raw = json.dumps(rows)
+        for response in (raw, '```json\n' + raw + '\n```', '<think>example []</think>\n```json\n' + raw + '\n```'):
+            self.assertEqual(rows, search._parse_library_model_payload(response))
 
     def test_danbooru_gallery_popularity_filters_use_official_metatags(self):
         from eagle_suite_test_package.eagle_suite import danbooru_search as search

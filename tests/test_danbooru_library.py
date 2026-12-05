@@ -253,6 +253,20 @@ class LibraryTests(unittest.TestCase):
         _, prompt = mod.translation_prompt(self.lib.candidates(1))
         self.assertIn("释义" * 6000, prompt)
 
+    def test_wiki_repeated_batches_advance_and_distinguish_absent_pages(self):
+        self.lib.save_page("tags", [tag("standing", 9, post_count=9000), tag("walking", 8, post_count=8000)], {})
+        self.lib.cache_wiki("sitting", {"title": "sitting", "body": "Sitting"})
+        client = Mock(get=Mock(side_effect=[[], [{"title": "walking", "body": "Walking"}]]))
+
+        self.assertEqual(self.lib.fetch_candidate_wikis(client, 1), {"stage": "wiki", "wiki_checked": 1, "wiki_found": 0, "wiki_missing": 1})
+        self.assertEqual(self.lib.fetch_candidate_wikis(client, 1), {"stage": "wiki", "wiki_checked": 1, "wiki_found": 1, "wiki_missing": 0})
+        self.assertEqual(self.lib.fetch_candidate_wikis(client, 1)["wiki_checked"], 0)
+        self.assertEqual([call.args[1]["search[title]"] for call in client.get.call_args_list], ["standing", "walking"])
+        rows = self.lib.candidates(3)
+        self.assertEqual([r["official_wiki"] for r in rows], [
+            {"title": "sitting", "body": "Sitting"}, {}, {"title": "walking", "body": "Walking"},
+        ])
+
     def test_export_includes_pending_and_escapes_markdown(self):
         self.lib.save_drafts([draft(note="<script>|hello\nworld")], [tag()], "test")
         path = pathlib.Path(self.tmp.name) / "export.jsonl"

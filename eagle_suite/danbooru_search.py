@@ -37,6 +37,8 @@ from aiohttp import web
 
 from .route_registry import route
 from .logger import logger
+from .danbooru_background import AnnotationError
+from .danbooru_tag_format import readable_tag, tag_identity, format_prompt
 from .danbooru_library import (
     Library, FACETS, CATEGORIES, PoliteClient, bootstrap as bootstrap_library,
     sync as sync_library, translation_prompt,
@@ -64,6 +66,7 @@ COOCCURRENCE_PATH = os.path.join(ENGINE_DIR, "origin_database", "cooccurrence_cl
 LIBRARY_DIR = os.path.join(ENGINE_DIR, "library")
 LIBRARY_PATH = os.path.join(LIBRARY_DIR, "tags.sqlite3")
 _library_job_lock = threading.Lock()
+_library_apply_lock = threading.Lock()
 _library_stop = threading.Event()
 _library_job = {"running": False, "message": "尚未运行"}
 
@@ -1573,7 +1576,7 @@ def _library_model(rows, settings):
     return json.loads(content), f"{provider}:{model}"
 
 
-def _select_library_port_transport(api_config=None, local_model=None):
+def _select_library_port_transport(api_config=None, local_model=None, clip=None):
     """Choose an explicitly connected model for one-shot library enrichment.
 
     A connected local model always wins. An invalid connected local handle is
@@ -1588,6 +1591,11 @@ def _select_library_port_transport(api_config=None, local_model=None):
             "path": str(local_model["path"]).strip(),
             "handle": local_model,
         }
+
+    if clip is not None:
+        # Compatibility is checked by the native adapter. Never fall through
+        # to a paid API when an explicitly wired CLIP cannot generate text.
+        return "clip", {"clip": clip}
 
     if api_config is not None:
         key = base = model = ""
@@ -1608,7 +1616,7 @@ def _select_library_port_transport(api_config=None, local_model=None):
         return "api", {"key": str(key or ""), "base": base, "model": model,
                        "supports_vision": supports_vision}
 
-    raise ValueError("请连接 local_model（本地模型）或 api_config（API / Ollama）后再填充词库")
+    raise ValueError("请连接 local_model、支持原生生成的 clip 或 api_config 后再填充词库")
 
 
 def _parse_library_model_payload(content):
@@ -1621,16 +1629,8 @@ def _parse_library_model_payload(content):
     """
     text = str(content or "").strip()
     if not text:
-        raise ValueError(
-            "模型返回了空内容；请检查本地模型的聊天模板/"
-            "思考输出设置，或 API 模型名与连通性，本批未写入"
-        )
+        raise AnnotationError("model_output_empty")
 
-    # Prefer fenced payloads, but also scan the full response. Removing a
-    # completed think block avoids parsing an example array from reasoning.
-    without_think = re.sub(r"<think\b[^>]*>[\s\S]*?</think>", "", text, flags=re.I).strip()
-    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)```", without_think or text, flags=re.I)
-    candidates = [*fenced, without_think, text]
     decoder = json.JSONDecoder()
 
     def annotation_array(value):
@@ -1643,6 +1643,18 @@ def _parse_library_model_payload(content):
         if isinstance(value, list) and all(isinstance(item, dict) for item in value):
             return value
         return None
+
+    # A valid payload may contain literal markup in its annotation strings.
+    # Decode it before touching external model wrappers or reasoning blocks.
+    try:
+        accepted = annotation_array(json.loads(text))
+        if accepted is not None:
+            return accepted
+    except (json.JSONDecodeError, TypeError):
+        pass
+    without_think = re.sub(r"^<think\b[^>]*>[\s\S]*?</think>\s*", "", text, flags=re.I).strip()
+    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)```", without_think, flags=re.I)
+    candidates = [*fenced, without_think]
 
     for candidate in candidates:
         candidate = str(candidate or "").strip()
@@ -1664,16 +1676,17 @@ def _parse_library_model_payload(content):
             accepted = annotation_array(value)
             if accepted is not None:
                 return accepted
-    raise ValueError(
-        "模型未返回可用的 JSON 标签数组；请缩小单批数量或检查模型聊天模板，本批未写入"
-    )
+    raise AnnotationError("annotation_json_invalid", details={"output_chars": len(text)})
 
 
-def _library_model_from_ports(rows, api_config=None, local_model=None):
+def _library_model_from_ports(rows, api_config=None, local_model=None, clip=None):
     """Translate/classify exactly one candidate batch through canvas ports."""
-    kind, transport = _select_library_port_transport(api_config, local_model)
+    kind, transport = _select_library_port_transport(api_config, local_model, clip)
     system, prompt = translation_prompt(rows)
-    if kind == "local":
+    if kind == "clip":
+        from .danbooru_clip import generate_with_clip
+        content, label = generate_with_clip(transport["clip"], system, prompt, max_tokens=4096, temperature=.1)
+    elif kind == "local":
         from .local_llm_node import (
             generate_local_text, _run_llamacpp_inference, ensure_local_model_handle,
         )
@@ -1717,17 +1730,17 @@ def _library_model_from_ports(rows, api_config=None, local_model=None):
             "max_tokens": 4096,
         })
         if response.status_code != 200:
-            raise ValueError(f"模型服务 HTTP {response.status_code}；本批未写入")
+            raise requests.HTTPError(f"模型服务 HTTP {response.status_code}；本批未写入", response=response)
         try:
             response_payload = response.json()
         except (ValueError, TypeError):
-            raise ValueError("模型服务返回空内容或非 JSON 响应；请检查 Base URL 和模型名，本批未写入") from None
+            raise AnnotationError("api_non_json") from None
         choices = response_payload.get("choices") if isinstance(response_payload, dict) else None
         if not isinstance(choices, list) or not choices:
-            raise ValueError("模型服务响应缺少 choices；请检查 OpenAI 兼容接口，本批未写入")
+            raise AnnotationError("api_envelope_invalid")
         choice = choices[0] if isinstance(choices[0], dict) else {}
         if choice.get("finish_reason") == "length":
-            raise ValueError("模型输出被截断，请缩小单批数量；本批未写入")
+            raise AnnotationError("model_output_truncated")
         message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         content = message.get("content") or message.get("reasoning_content") or ""
         label = "api:" + transport["model"]
@@ -1735,7 +1748,7 @@ def _library_model_from_ports(rows, api_config=None, local_model=None):
     return _parse_library_model_payload(content), label
 
 
-def _library_translations_from_ports(rows, api_config=None, local_model=None):
+def _library_translations_from_ports(rows, api_config=None, local_model=None, clip=None):
     """Ask for concise Chinese labels without requesting taxonomy or safety guesses."""
     system = (
         "Translate each Danbooru tag name into a concise Simplified Chinese label. "
@@ -1757,6 +1770,7 @@ def _library_translations_from_ports(rows, api_config=None, local_model=None):
     content, model = _generate_text_from_ports(
         system, json.dumps(inputs, ensure_ascii=False),
         api_config=api_config, local_model=local_model,
+        **({"clip": clip} if clip is not None else {}),
         max_tokens=4096, temperature=0.1,
     )
     return _parse_library_model_payload(content), model
@@ -1764,10 +1778,14 @@ def _library_translations_from_ports(rows, api_config=None, local_model=None):
 
 def _generate_text_from_ports(system, prompt, api_config=None, local_model=None,
                               max_tokens=1000, temperature=0.25, images=None,
-                              require_vision=False):
+                              require_vision=False, clip=None):
     """Run a bounded generative request through the model explicitly wired to this node."""
-    kind, transport = _select_library_port_transport(api_config, local_model)
+    kind, transport = _select_library_port_transport(api_config, local_model, clip)
     image_inputs = [image for image in (images or []) if isinstance(image, torch.Tensor)]
+    if kind == "clip":
+        from .danbooru_clip import generate_with_clip
+        return generate_with_clip(transport["clip"], system, prompt, max_tokens=int(max_tokens),
+                                  temperature=float(temperature), images=image_inputs, require_vision=require_vision)
     if kind == "local":
         from .local_llm_node import (
             generate_local_text, _run_llamacpp_inference, ensure_local_model_handle,
@@ -1858,33 +1876,43 @@ def _generate_text_from_ports(system, prompt, api_config=None, local_model=None,
     return content, "api:" + transport["model"]
 
 
-def _selected_library_rows(library, selected_tags, batch, requested_tags):
-    """Resolve an explicit small user selection against known local catalog tags."""
-    allowed = {
-        str(tag).strip().lower().replace(" ", "_") for tag in requested_tags[:50]
-        if isinstance(tag, str)
-    } if isinstance(requested_tags, list) else set()
+def _selected_library_names(selected_tags, batch, requested_tags):
+    def tag_name(value):
+        return "_".join(value.lower().split()) if isinstance(value, str) else ""
+
+    allowed = {tag_name(tag) for tag in requested_tags[:50]} if isinstance(requested_tags, list) else set()
+    allowed.discard("")
     if not allowed:
         return []
     names = []
     for item in selected_tags if isinstance(selected_tags, list) else []:
-        if not isinstance(item, dict) or not item.get("enabled", True):
-            continue
-        name = str(item.get("tag") or "").strip().lower().replace(" ", "_")
-        if not re.fullmatch(r"[a-z0-9_()'\-]{1,128}", name) or name not in allowed or name in names:
+        if isinstance(item, dict):
+            if not item.get("enabled", True):
+                continue
+            item = item.get("tag")
+        name = tag_name(item)
+        if name not in allowed or name in names:
             continue
         names.append(name)
         if len(names) >= batch:
             break
     if not names:
         return []
-    wanted = set(names)
-    catalog_rows = [item for item in _load_tag_catalog() if str(item.get("tag") or "").lower() in wanted]
-    library.seed_selected(catalog_rows)
+    return names
+
+
+def _selected_library_rows(library, selected_tags, batch, requested_tags):
+    """Resolve an explicit small user selection against known local catalog tags."""
+    names = _selected_library_names(selected_tags, batch, requested_tags)
+    if not names:
+        return []
+    missing = set(names).difference(library.lookup(names))
+    if missing:
+        library.seed_selected(item for item in _load_tag_catalog() if "_".join(str(item.get("tag") or "").lower().split()) in missing)
     return library.candidates(batch, names=names)
 
 
-def _run_library_port_fill(request, node_id, api_config=None, local_model=None, selected_tags=None):
+def _run_library_port_fill(request, node_id, api_config=None, local_model=None, selected_tags=None, clip=None):
     """Run one enrichment batch, either legacy one-shot or opt-in per queue."""
     global _tag_translations, _gacha_buckets, _gacha_catalog_source, _semantic_catalog_dirty
     request = request if isinstance(request, dict) else {}
@@ -1900,47 +1928,72 @@ def _run_library_port_fill(request, node_id, api_config=None, local_model=None, 
     if request_node_id and request_node_id != str(node_id or ""):
         # A duplicated node inherits widget JSON; never let that stale action
         # run on the copy without an explicit click from its own settings UI.
-        return {"applied": 0, "skipped": 0, "status": "ignored"}
+        return {"applied": 0, "skipped": 0, "status": "ignored", "message": "此请求属于另一个节点"}
     batch = max(1, min(50, int(request.get("batch") or 20)))
     resource = ("selected_tag_fill:" if selected_only else "port_fill:") + re.sub(
         r"[^A-Za-z0-9_.-]+", "_", str(node_id or "node"))
     library = Library(LIBRARY_PATH)
+    prepared_rows = None
+    cached_translations = {}
+    selected_names = []
+    if auto_apply_translations:
+        selected_names = _selected_library_names(selected_tags, batch, request.get("tags"))
+        prepared_rows = _selected_library_rows(library, selected_tags, batch, request.get("tags"))
+        cached_translations = {name: str(row.get("cn_name") or "").strip()
+            for name, row in library.lookup(selected_names).items()
+            if re.search(r"[\u3400-\u9fff]", str(row.get("cn_name") or ""))}
+        prepared_rows = [row for row in prepared_rows if row["name"] not in cached_translations]
+        if not prepared_rows and cached_translations:
+            library.save_checkpoint(resource, {"request_id": request_id, "completed_at": time.time(), "batch": 0})
+            return {"applied": 0, "skipped": 0, "cached": len(cached_translations), "translations": cached_translations,
+                    "readback_names": list(cached_translations), "reused_names": list(cached_translations),
+                    "status": "cached", "message": f"已复用 {len(cached_translations)} 条本地中文注释，无需再次调用模型"}
     if not continuous and str(library.checkpoint(resource).get("request_id") or "") == request_id:
-        return {"applied": 0, "skipped": 0, "status": "already_completed"}
+        return {"applied": 0, "skipped": 0, "status": "already_completed", "message": "本次模型请求已处理"}
 
     with _library_job_lock:
         if _library_job.get("running"):
             raise ValueError("词库已有同步或模型任务正在运行，请完成后再试")
         _library_job.update(
             running=True,
+            action="model",
             message="正在使用画布连接的模型翻译并细分类…",
             progress={"stage": "model", "batch": batch},
         )
     message = ""
     try:
-        rows = _selected_library_rows(library, selected_tags, batch, request.get("tags")) if selected_only else library.candidates(batch)
+        rows = prepared_rows if prepared_rows is not None else (_selected_library_rows(library, selected_tags, batch, request.get("tags")) if selected_only else library.candidates(batch))
         checkpoint = {"request_id": request_id, "completed_at": time.time(), "batch": len(rows)}
         if not rows:
             if not continuous:
                 library.save_checkpoint(resource, checkpoint)
-            message = "所选标签未在本地词表中或已有审核记录" if selected_only else "没有尚未处理的候选标签"
+            message = "所选标签未收录、已停用或已有标注记录" if selected_only else "没有尚未处理的候选标签"
             result = {"applied": 0, "skipped": 0, "status": "empty"}
         else:
-            payload, model = (_library_translations_from_ports(rows, api_config, local_model)
-                if auto_apply_translations else _library_model_from_ports(rows, api_config, local_model))
+            transport_options = {"clip": clip} if clip is not None else {}
+            payload, model = (_library_translations_from_ports(rows, api_config, local_model, **transport_options)
+                if auto_apply_translations else _library_model_from_ports(rows, api_config, local_model, **transport_options))
             save = library.save_translations if auto_apply_translations else library.save_drafts
-            result = save(payload, rows, model,
-                action_checkpoint=None if continuous else (resource, checkpoint))
+            options = {"action_checkpoint": None if continuous else (resource, checkpoint)}
+            if not auto_apply_translations:
+                options["auto_approve"] = True
+            result = save(payload, rows, model, **options)
             if auto_apply_translations:
-                message = f"已添加 {result['applied']} 条中文注释；跳过 {result['skipped']} 条无效或已有注释的标签"
+                message = f"已添加 {result['applied']} 条中文注释；复用 {len(cached_translations)} 条本地注释；跳过 {result['skipped']} 条无效或已有注释的标签"
+                translations = {name: str(row.get("cn_name") or "").strip()
+                                for name, row in library.lookup(selected_names).items() if row.get("cn_name")}
+                result.update(cached=len(cached_translations), translations=translations,
+                              readback_names=list(translations), reused_names=list(cached_translations))
                 if result["applied"]:
                     _semantic_catalog_dirty = True
             else:
-                message = f"{len(rows)} 条翻译/细分类进入待审核；确认后才用于安全抽卡"
+                message = f"{result['applied']} 条翻译/细分类已入库并生效"
+                if result["applied"] and options.get("auto_approve"):
+                    _semantic_catalog_dirty = True
         _tag_translations = None
         _gacha_buckets = None
         _gacha_catalog_source = None
-        return result
+        return {**result, "message": message}
     except Exception as error:
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else f"模型填充失败（{type(error).__name__}）；本批未写入"
         raise
@@ -1985,8 +2038,13 @@ def _run_library_job(action, pages, batch, settings):
                     else:
                         message = "初始化已保存断点；下次点击继续初始化"
                 elif action == "wiki":
-                    library.fetch_candidate_wikis(client, batch, progress)
-                    message = "本批标签的官方释义已缓存；可以开始模型翻译"
+                    counts = library.fetch_candidate_wikis(client, batch, progress)
+                    progress(counts)
+                    checked = counts["wiki_checked"]
+                    if checked:
+                        message = f"本批核对 {checked} 个标签，缓存 {counts['wiki_found']} 条官方释义，{counts['wiki_missing']} 个暂无释义。"
+                    else:
+                        message = "当前没有尚未检索官方释义的候选标签。"
                 else:
                     state = sync_library(library, client, action, pages, progress)
                     message = "本轮全表扫描完成" if state["complete"] else "已保存分页断点，可继续同步"
@@ -1996,8 +2054,8 @@ def _run_library_job(action, pages, batch, settings):
                 message = "没有尚未处理的候选标签"
             else:
                 payload, model = _library_model(rows, settings)
-                library.save_drafts(payload, rows, model)
-                message = f"{len(rows)} 条翻译/细分类进入待审核；尚未用于抽卡"
+                library.save_drafts(payload, rows, model, auto_approve=True)
+                message = f"{len(rows)} 条翻译/细分类已入库并生效"
         elif action == "export":
             target = library.export(os.path.join(LIBRARY_DIR, "exports", "tag_dictionary.jsonl"))
             message = "完整词典已导出：" + target
@@ -2006,7 +2064,7 @@ def _run_library_job(action, pages, batch, settings):
         _tag_translations = None
         _gacha_buckets = None
         _gacha_catalog_source = None
-        if action in {"seed", "bootstrap", "tags"}:
+        if action in {"seed", "bootstrap", "tags", "translate"}:
             _semantic_catalog_dirty = True
     except InterruptedError:
         message = "已停止，已提交的数据和断点保留"
@@ -2018,8 +2076,96 @@ def _run_library_job(action, pages, batch, settings):
             _library_job.update(running=False, message=message)
 
 
+def _background_infer(rows, api_config=None, local_model=None, clip=None):
+    with _library_job_lock:
+        if _library_job.get("running"):
+            raise ValueError("另一个词库任务正在运行，请稍后继续后台补全。")
+        _library_job.update(running=True, action="background", message="后台补全正在处理一批标签")
+    try:
+        return _library_model_from_ports(rows, api_config=api_config, local_model=local_model,
+                                         **({"clip": clip} if clip is not None else {}))
+    finally:
+        with _library_job_lock:
+            _library_job.update(running=False, message="后台批次已结束")
+
+
+def _background_annotations_saved():
+    global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_catalog_source
+    _semantic_catalog_dirty = True
+    _tag_translations = None
+    _gacha_buckets = None
+    _gacha_catalog_source = None
+
+
+def _apply_pending_library_annotations():
+    """Activate previously translated records without another model call."""
+    totals = {"applied": 0, "skipped": 0, "invalid": 0, "batches": 0}
+    try:
+        with _library_apply_lock:
+            library = Library(LIBRARY_PATH)
+            after = ""
+            while True:
+                result = library.apply_pending_annotations(limit=500, after=after)
+                for key in ("applied", "skipped", "invalid"):
+                    totals[key] += result[key]
+                totals["batches"] += 1
+                if not result["has_more"]:
+                    break
+                next_after = result["next_after"]
+                if next_after <= after:
+                    raise RuntimeError("整理注释的游标未推进，请刷新词库状态。")
+                after = next_after
+    finally:
+        if totals["applied"]:
+            _background_annotations_saved()
+    return totals
+
+
+def _run_library_background(request, node_id, prompt, api_config=None, local_model=None, clip=None):
+    from .danbooru_background import capture_model_graph, controller
+    kind, _transport = _select_library_port_transport(api_config, local_model, clip)
+    port = {"local": "local_model", "clip": "clip", "api": "api_config"}[kind]
+    graph, port, link = capture_model_graph(prompt, str(node_id or ""), port)
+    return controller().start(request, str(node_id or ""), graph, port, link)
+
+
+@route("GET", "/danbooru_search/library/background")
+async def route_library_background_status(request):
+    from .danbooru_background import controller
+    return web.json_response({"success": True, "job": controller().status()})
+
+
+@route("POST", "/danbooru_search/library/background")
+async def route_library_background_action(request):
+    from .danbooru_background import controller
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or data.get("action") != "pause":
+            raise ValueError("启动或继续需要从画布节点显式连接模型后执行。")
+        return web.json_response({"success": True, "job": controller().pause(data.get("job_id"))})
+    except (TypeError, ValueError) as error:
+        return web.json_response({"success": False, "error": str(error)}, status=400)
+
+
 @route("GET", "/danbooru_search/library")
 async def route_library_status(request):
+    from .danbooru_background import controller
+    background = controller().status()
+    if request.query.get("background_only") == "1":
+        return web.json_response({"success": True, "background": background,
+            "capabilities": {"automatic_annotations": True, "annotation_search": True}})
+    try:
+        annotation_status = request.query.get("annotation_status", "all")
+        annotation_limit = int(request.query.get("annotation_limit", "20"))
+        annotation_after = request.query.get("annotation_after", "")
+        annotation_query = request.query.get("annotation_query", "").strip()
+        include_annotations = request.query.get("include_annotations") == "1"
+        if annotation_status not in {"all", "pending", "approved", "rejected"} or not 1 <= annotation_limit <= 200:
+            raise ValueError("注释筛选或分页参数无效。")
+        if len(annotation_query) > 255:
+            raise ValueError("注释查询最多支持 255 个字符。")
+    except (TypeError, ValueError) as error:
+        return web.json_response({"success": False, "error": str(error)}, status=400)
     library = await asyncio.to_thread(Library, LIBRARY_PATH)
     status = await asyncio.to_thread(library.status)
     tag_checkpoint = status.get("checkpoints", {}).get("tags", {})
@@ -2037,11 +2183,14 @@ async def route_library_status(request):
         "next_refresh_at": next_refresh_at,
         "refresh_due": bool(ready and next_refresh_at and time.time() >= next_refresh_at),
     }
-    pending = await asyncio.to_thread(library.pending)
+    annotations = await asyncio.to_thread(
+        library.annotations, annotation_status, annotation_limit, annotation_after, query=annotation_query,
+    ) if include_annotations and annotation_query else []
     with _library_job_lock:
         job = dict(_library_job)
     return web.json_response({"success": True, "status": status, "bootstrap": bootstrap_status,
-        "job": job, "pending": pending,
+        "job": job, "pending": [], "annotations": annotations, "background": background,
+        "capabilities": {"automatic_annotations": True, "annotation_search": True},
         "facets": {key: value[0] for key, value in FACETS.items()}})
 
 
@@ -2064,8 +2213,25 @@ async def route_library_action(request):
     global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_catalog_source
     try:
         data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("词库操作需要使用对象格式。")
         action = data.get("action")
-        if action == "stop":
+        if action == "apply_pending_annotations":
+            result = await asyncio.to_thread(_apply_pending_library_annotations)
+            return web.json_response({"success": True, "result": result,
+                "message": f"{result['applied']} 条已有注释已入库并生效"})
+        elif action == "background_pause":
+            from .danbooru_background import controller
+            return web.json_response({"success": True, "job": controller().pause(data.get("job_id"))})
+        elif action == "edit_annotation":
+            result = await asyncio.to_thread(Library(LIBRARY_PATH).edit_annotation, data.get("source_name"),
+                                    {key: data[key] for key in ("tag", "cn_name", "note") if key in data})
+            _semantic_catalog_dirty = True
+            _tag_translations = None
+            _gacha_buckets = None
+            _gacha_catalog_source = None
+            return web.json_response({"success": True, "result": result, "annotation": result})
+        elif action == "stop":
             _library_stop.set()
         elif action == "review":
             if not isinstance(data.get("approve"), bool):
@@ -2092,6 +2258,10 @@ async def route_library_action(request):
             settings = load_settings()
             if action == "translate" and not settings.get("enable_model_calls"):
                 raise ValueError("请先开启模型调用并保存配置")
+            if action == "translate":
+                from .danbooru_background import controller
+                if controller().status().get("running"):
+                    raise ValueError("请先暂停画布后台补全，再启动另一项模型翻译任务。")
             with _library_job_lock:
                 if _library_job["running"]:
                     return web.json_response({"success": False, "error": "已有词库任务运行中"}, status=409)
@@ -3122,13 +3292,14 @@ def _gacha_prompts(character_tags, settings=None):
 
 
 def _connected_model_gacha(character_tags, api_config=None, local_model=None,
-                           settings_override=None, images=None):
+                           settings_override=None, images=None, clip=None):
     """Plan one coherent card with the explicitly connected canvas model."""
     settings = _gacha_runtime_settings(settings_override)
     system, prompt = _gacha_prompts(character_tags, settings)
     content, label = _generate_text_from_ports(
         system, prompt, api_config=api_config, local_model=local_model,
         max_tokens=1000, temperature=0.3, images=images,
+        **({"clip": clip} if clip is not None else {}),
     )
     result = _normalize_llm_card(_extract_llm_json(content), settings)
     result["provider"] = "connected_model"
@@ -3381,30 +3552,13 @@ def _download_image_as_tensor(url):
     return torch.from_numpy(arr)
 
 
-def _format_prompt_variant(tags, variant="sdxl", content_level=0):
+def _format_prompt_variant(tags, variant="sdxl", content_level=0, *, phrases=(), categories=None):
     """Render stable prompt strings without changing the generic tag output."""
-    values = [str(tag or "").strip() for tag in tags if str(tag or "").strip()]
-    identities = {re.sub(r"\s+", " ", value.replace("_", " ").lower()) for value in values}
-    if variant == "anima":
-        try:
-            level = max(0, min(3, int(content_level or 0)))
-        except (TypeError, ValueError):
-            level = 0
-        rating = ("safe", "sensitive", "questionable", "explicit")[level]
-        prefix = ["masterpiece", "best quality", "score_7", rating]
-        # Anima uses readable spaces for ordinary tags. score_N remains the
-        # documented exception and weighted expressions stay intact.
-        body = [re.sub(r"(?<!score)_", " ", value.lower()) for value in values]
-    else:
-        prefix = ["masterpiece", "best quality", "highres"]
-        body = values
-    result = [value for value in prefix if value.replace("_", " ") not in identities]
-    result.extend(body)
-    return ", ".join(result)
+    return format_prompt(tags, variant, content_level, phrases=phrases, categories=categories)
 
 
 def _run_reverse_inference(character_tags, reference_image, scopes, content_level,
-                           api_config=None, local_model=None):
+                           api_config=None, local_model=None, clip=None):
     """Use only the explicitly connected model, then validate against SQLite."""
     scopes = _normalize_reverse_scopes(scopes)
     if not scopes:
@@ -3420,6 +3574,7 @@ def _run_reverse_inference(character_tags, reference_image, scopes, content_leve
         max_tokens=1600, temperature=0.1,
         images=[image] if image is not None else None,
         require_vision=image is not None,
+        **({"clip": clip} if clip is not None else {}),
     )
     proposed = _parse_reverse_response(response)
     validated = _validate_reverse_response(
@@ -3448,17 +3603,18 @@ class DanbooruVueSearchNode:
             },
             "optional": {
                 # 外部角色特征始终优先合并，不参与前端抽卡。
-                "character_tags": ("STRING", {"forceInput": True}),
+                "character_tags": ("STRING", {"forceInput": True, "lazy": True}),
                 # 必须由工作流显式开启；与设置总开关同时为真才允许加载 LLM/API。
-                "enable_language_model": ("BOOLEAN", {"forceInput": True}),
+                "enable_language_model": ("BOOLEAN", {"forceInput": True, "lazy": True}),
                 # 词库翻译/细分类只使用画布显式连接的模型；本地端口优先。
-                "api_config": ("API_CONFIG", {"forceInput": True}),
-                "local_model": ("EAGLE_LOCAL_LLM_MODEL", {"forceInput": True}),
+                "api_config": ("API_CONFIG", {"forceInput": True, "lazy": True}),
+                "local_model": ("EAGLE_LOCAL_LLM_MODEL", {"forceInput": True, "lazy": True}),
                 # Separate from gallery images: this can guide a connected VLM
                 # and is returned unchanged on image_passthrough.
-                "reference_image": ("IMAGE", {"forceInput": True}),
+                "reference_image": ("IMAGE", {"forceInput": True, "lazy": True}),
+                "clip": ("CLIP", {"forceInput": True, "lazy": True}),
             },
-            "hidden": {"node_id": "UNIQUE_ID"},
+            "hidden": {"node_id": "UNIQUE_ID", "prompt": "PROMPT"},
         }
 
     RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING", "IMAGE")
@@ -3468,13 +3624,43 @@ class DanbooruVueSearchNode:
     # 设置面板可显式请求一次词库写入，因此即使没有下游也应执行。
     OUTPUT_NODE = True
 
+    def check_lazy_status(self, selection_data, node_id=None, prompt=None, **values):
+        """A control action requests one provider; ordinary runs keep all ports."""
+        inputs = prompt.get(str(node_id), {}).get("inputs", {}) if isinstance(prompt, dict) else {}
+        provider = ("local_model" if "local_model" in inputs else "clip" if "clip" in inputs else
+                    "api_config" if "api_config" in inputs else None)
+        names = ["character_tags", "enable_language_model", "reference_image"]
+        try:
+            controls = json.loads(selection_data) if selection_data else {}
+        except (TypeError, ValueError, RecursionError):
+            controls = {}
+        if isinstance(controls, dict) and "library_background_request" in controls:
+            names = [provider] if provider else []
+        elif provider == "clip":
+            controls = controls if isinstance(controls, dict) else {}
+            needs_clip = (bool(controls.get("reverse_enabled"))
+                          or isinstance(controls.get("selected_tag_enrichment_request"), dict)
+                          or isinstance(controls.get("library_fill_request"), dict)
+                          or bool(controls.get("library_enrichment_enabled")))
+            if controls.get("auto_gacha") and values.get("enable_language_model"):
+                settings = _gacha_runtime_settings(controls)
+                needs_clip |= (bool(settings.get("enable_model_calls"))
+                               and bool(settings.get("gacha_model_planning", True))
+                               and str(settings.get("gacha_allocation_mode") or "smart") == "smart")
+            if needs_clip:
+                names.append("clip")
+        elif provider:
+            names.append(provider)
+        return [name for name in names if name in inputs and values.get(name) is None]
+
     @classmethod
     def IS_CHANGED(cls, selection_data, character_tags="", enable_language_model=False, **kwargs):
         try:
             controls = json.loads(selection_data) if selection_data else {}
             if (bool(controls.get("auto_gacha", False))
                     or bool(controls.get("reverse_enabled", False))
-                    or bool(controls.get("library_enrichment_enabled", False))):
+                    or bool(controls.get("library_enrichment_enabled", False))
+                    or isinstance(controls.get("library_background_request"), dict)):
                 # 自动抽卡、显式反推与已启用的词库补全都需要每次队列执行。
                 return float("nan")
         except Exception:
@@ -3487,20 +3673,35 @@ class DanbooruVueSearchNode:
             return []
         # 只在括号外按逗号/分号/换行拆分，保留
         # ``(white hair, blue eyes:1.2)`` 这类组合权重表达式。
-        parts, current, depth, quote = [], [], 0, None
-        for char in str(value):
+        parts, current, depth, quote, angle = [], [], 0, None, False
+        text = str(value)
+        emoticon_positions = {index for match in re.finditer(
+            r"(?<!\w)[:;=8xX][-^]?[()]+(?=$|[\s,;，；、])", text,
+        ) for index in range(match.start(), match.end())}
+        for index, char in enumerate(text):
             if quote:
                 current.append(char)
                 if char == quote:
                     quote = None
                 continue
-            if char in {'"', "'"}:
+            if index in emoticon_positions:
+                current.append(char)
+                continue
+            if char == '"' or (char == "'" and not ''.join(current).strip()):
                 quote = char
                 current.append(char)
-            elif char in "([{<":
+            elif char == "<" and re.match(r"<[A-Za-z][^<>\r\n]*>", text[index:]):
+                angle = True
                 depth += 1
                 current.append(char)
-            elif char in ")]}>":
+            elif char == ">" and angle:
+                angle = False
+                depth = max(0, depth - 1)
+                current.append(char)
+            elif char in "([{":
+                depth += 1
+                current.append(char)
+            elif char in ")]}":
                 depth = max(0, depth - 1)
                 current.append(char)
             elif depth == 0 and char in {',', ';', '，', '；', '、', '\n', '\r'}:
@@ -3518,11 +3719,7 @@ class DanbooruVueSearchNode:
     @staticmethod
     def _tag_identity(value):
         """忽略常见权重包装后比较标签，避免前置标签与编辑器标签重复。"""
-        text = str(value or "").strip()
-        weighted = re.fullmatch(r"\((.*):\s*-?\d+(?:\.\d+)?\)", text)
-        if weighted:
-            text = weighted.group(1)
-        return re.sub(r"\s+", " ", text.replace("_", " ").strip().lower())
+        return tag_identity(value)
 
     @staticmethod
     def _format_selected_tag(item, underscore_mode="space"):
@@ -3541,13 +3738,13 @@ class DanbooruVueSearchNode:
             return ""
         if not tag or not enabled:
             return ""
-        rendered = tag if underscore_mode == "keep" else tag.replace("_", " ")
+        rendered = readable_tag(tag, underscore_mode)
         if abs(weight - 1.0) < 1e-6:
             return rendered
         return f"({rendered}:{weight:g})"
 
     def execute(self, selection_data, character_tags="", enable_language_model=False,
-                api_config=None, local_model=None, reference_image=None, node_id=None):
+                api_config=None, local_model=None, reference_image=None, node_id=None, prompt=None, clip=None):
         # 解析前端写入的选中数据
         selections = []
         selected_tags = None
@@ -3561,51 +3758,61 @@ class DanbooruVueSearchNode:
         except Exception:
             pass
 
+        background_request = parsed.get("library_background_request")
+        if "library_background_request" in parsed:
+            from comfy_execution.graph_utils import ExecutionBlocker
+            background_request = background_request if isinstance(background_request, dict) else {}
+            try:
+                job = _run_library_background(background_request, node_id, prompt,
+                                               api_config=api_config, local_model=local_model,
+                                               **({"clip": clip} if clip is not None else {}))
+            except Exception as error:
+                # Model responses/credentials never enter durable job status.
+                job = {"status": "error", "running": False, "message": str(error) if isinstance(error, ValueError)
+                       else "后台补全未能启动，请检查已连接的模型。", "request_id": background_request.get("id", "")}
+            return {"ui": {"danbooru_library_background": [job]},
+                    "result": tuple(ExecutionBlocker(None) for _ in range(5))}
+
         library_fill_request = parsed.get("library_fill_request")
         selected_fill_request = parsed.get("selected_tag_enrichment_request")
+        selected_fill_only = isinstance(selected_fill_request, dict)
         selected_fill_result = None
-        if isinstance(selected_fill_request, dict):
+        library_fill_result = None
+        if selected_fill_only:
             try:
                 selected_fill_result = _run_library_port_fill(
                     {**selected_fill_request, "selected_only": True}, node_id,
                     api_config=api_config, local_model=local_model, selected_tags=selected_tags,
+                    **({"clip": clip} if clip is not None else {}),
                 )
             except Exception as error:
                 logger.warning(f"[DanbooruSearch] 已选标签模型填充未完成: {error}")
                 selected_fill_result = {"status": "error", "error": str(error),
                                         "applied": 0, "skipped": 0}
-        if isinstance(library_fill_request, dict):
-            try:
-                _run_library_port_fill(
-                    library_fill_request, node_id,
-                    api_config=api_config, local_model=local_model,
-                )
-            except Exception as error:
-                # Image/tag output stays usable; the settings panel exposes the
-                # exact one-shot job error and the same request can be retried.
-                logger.warning(f"[DanbooruSearch] 词库模型填充未完成: {error}")
-        elif bool(parsed.get("library_enrichment_enabled", False)):
-            try:
-                _run_library_port_fill(
-                    {
-                        "continuous": True,
-                        "batch": parsed.get("library_enrichment_batch", 20),
-                    },
-                    node_id, api_config=api_config, local_model=local_model,
-                )
-            except Exception as error:
-                # One bounded batch per normal queue; this never starts a
-                # self-running loop. A failed batch remains the next candidate.
-                logger.warning(f"[DanbooruSearch] 已启用的词库模型补全未完成: {error}")
+        else:
+            if not isinstance(library_fill_request, dict) and parsed.get("library_enrichment_enabled", False):
+                library_fill_request = {"continuous": True, "batch": parsed.get("library_enrichment_batch", 20)}
+            if isinstance(library_fill_request, dict):
+                try:
+                    library_fill_result = _run_library_port_fill(
+                        library_fill_request, node_id, api_config=api_config, local_model=local_model,
+                        **({"clip": clip} if clip is not None else {}),
+                    )
+                except Exception as error:
+                    message = str(error) if isinstance(error, (ValueError, RuntimeError)) else f"模型填充失败（{type(error).__name__}）；本批未写入"
+                    logger.warning(f"[DanbooruSearch] 词库模型填充未完成: {message}")
+                    library_fill_result = {"status": "error", "error": message, "message": message,
+                                           "applied": 0, "skipped": 0}
 
         reverse_enabled = bool(parsed.get("reverse_enabled", False))
         reverse_report = None
-        if reverse_enabled and not isinstance(selected_fill_request, dict):
+        if reverse_enabled and not selected_fill_only:
             try:
                 reverse_report = _run_reverse_inference(
                     character_tags, reference_image, parsed.get("reverse_scopes"),
                     parsed.get("gacha_content_level", load_settings().get("gacha_content_level", 0)),
                     api_config=api_config, local_model=local_model,
+                    **({"clip": clip} if clip is not None else {}),
                 )
             except Exception as error:
                 # A text-only model must never look like a successful image read.
@@ -3613,7 +3820,8 @@ class DanbooruVueSearchNode:
                                   "phrases": [], "rejected": [], "unresolved": []}
                 logger.warning(f"[DanbooruSearch] 反推未完成: {error}")
 
-        if bool(parsed.get("auto_gacha", False)):
+        if bool(parsed.get("auto_gacha", False)) and not selected_fill_only:
+            clip_planner_attempted = False
             settings = _gacha_runtime_settings(parsed)
             provider = str(settings.get("gacha_provider") or "database")
             context = ", ".join(filter(None, [
@@ -3631,15 +3839,19 @@ class DanbooruVueSearchNode:
                     and bool(settings.get("gacha_model_planning", True))
                     and bool(enable_language_model)
                     and bool(settings.get("enable_model_calls", False))
-                    and (local_model is not None or api_config is not None)
+                    and (local_model is not None or clip is not None or api_config is not None)
                 )
                 if connected_planner:
+                    clip_planner_attempted = clip is not None and local_model is None
                     try:
                         card = _connected_model_gacha(
                             context, api_config=api_config, local_model=local_model,
+                            **({"clip": clip} if clip is not None else {}),
                             settings_override=parsed, images=[reference_image] if reference_image is not None else None,
                         )
                     except Exception as error:
+                        if clip_planner_attempted:
+                            raise
                         logger.warning(f"[DanbooruSearch] 连接模型规划失败，回退本地智能规则: {error}")
                         card = _database_gacha(context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), constraints=parsed)
                         card["warning"] = f"连接模型规划不可用，已回退本地智能规则: {error}"
@@ -3678,6 +3890,8 @@ class DanbooruVueSearchNode:
                 selected_tags = [item for item in (selected_tags or []) if not _is_gacha_source(item)]
                 selected_tags.extend(card.get("tags", []))
             except Exception as error:
+                if clip_planner_attempted:
+                    raise
                 logger.warning(f"[DanbooruSearch] 自动抽卡失败，保留当前标签: {error}")
 
         output_settings = load_settings()
@@ -3687,6 +3901,7 @@ class DanbooruVueSearchNode:
         # 提交 selected_tags 后意外跳过图片标签的问题。
         all_tags = []
         tag_origins = {}
+        tag_categories = {}
         def append_tags(values, source):
             for value in values:
                 value = str(value or "").strip()
@@ -3705,6 +3920,8 @@ class DanbooruVueSearchNode:
         if selected_tags is not None:
             for item in selected_tags:
                 source = str(item.get("source") or "manual") if isinstance(item, dict) else "manual"
+                if isinstance(item, dict) and item.get("category") is not None:
+                    tag_categories[self._tag_identity(item.get("tag"))] = item["category"]
                 append_tags([self._format_selected_tag(item, output_settings.get("underscore_mode", "space"))], source)
         include_image_tags = bool(output_settings.get("include_selected_image_tags", True))
         target_size = None
@@ -3715,14 +3932,12 @@ class DanbooruVueSearchNode:
                 # tag_groups 是完整分类数据；即使旧工作流里的扁平 tags 缺少 meta，
                 # 也要合并全部分组，最终统一去重。
                 if isinstance(sel.get("tag_groups"), dict):
-                    for values in sel["tag_groups"].values():
+                    for category, values in sel["tag_groups"].items():
                         if isinstance(values, list):
                             tags.extend(values)
-                underscore_mode = output_settings.get("underscore_mode", "space")
-                append_tags((
-                    str(tag).strip() if underscore_mode == "keep" else str(tag).strip().replace("_", " ")
-                    for tag in tags if str(tag).strip()
-                ), "image")
+                            for tag in values:
+                                tag_categories.setdefault(self._tag_identity(tag), category)
+                append_tags(tags, "image")
 
             url = sel.get("large_file_url") or sel.get("file_url") or sel.get("preview_file_url")
             if not url:
@@ -3763,7 +3978,7 @@ class DanbooruVueSearchNode:
             key = self._tag_identity(tag)
             if not key:
                 continue
-            rendered = tag.strip().replace("_", " ")
+            rendered = readable_tag(tag, output_settings.get("underscore_mode", "space"))
             weighted = bool(re.fullmatch(r"\(.*:\s*-?\d+(?:\.\d+)?\)", rendered))
             if key not in positions:
                 positions[key] = len(unique_tags)
@@ -3777,8 +3992,10 @@ class DanbooruVueSearchNode:
         except (TypeError, ValueError):
             content_level = 0
         sdxl_prompt = _format_prompt_variant(unique_tags, "sdxl", content_level)
-        anima_values = unique_tags + (reverse_report or {}).get("phrases", [])
-        anima_prompt = _format_prompt_variant(anima_values, "anima", content_level)
+        anima_prompt = _format_prompt_variant(
+            unique_tags, "anima", content_level,
+            phrases=(reverse_report or {}).get("phrases", []), categories=tag_categories,
+        )
         passthrough = reference_image if isinstance(reference_image, torch.Tensor) else torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
         release_request = str(parsed.get("model_release_request") or "").strip()
@@ -3808,6 +4025,8 @@ class DanbooruVueSearchNode:
             ui["reverse_result"] = [json.dumps(reverse_report, ensure_ascii=False)]
         if selected_fill_result is not None:
             ui["selected_annotation_result"] = [json.dumps(selected_fill_result, ensure_ascii=False)]
+        if library_fill_result is not None:
+            ui["library_annotation_result"] = [json.dumps(library_fill_result, ensure_ascii=False)]
         return {"ui": ui, "result": result}
 
 

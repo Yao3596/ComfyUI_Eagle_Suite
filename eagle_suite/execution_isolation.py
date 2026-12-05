@@ -81,6 +81,19 @@ def _has_editor_request(entry):
             and bool(request["id"].strip()) and request.get("action") in ("preview", "segment"))
 
 
+def _danbooru_background_control(entry):
+    if entry.get("class_type") != "DanbooruVueSearchNode":
+        return None
+    try:
+        controls = json.loads(entry.get("inputs", {}).get("selection_data", ""))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(controls, dict) or "library_background_request" not in controls:
+        return None
+    request = controls["library_background_request"]
+    return request if isinstance(request, dict) else {}
+
+
 def make_prompt_filter(eagle_nodes, all_nodes=None):
     registry = all_nodes if all_nodes is not None else eagle_nodes
 
@@ -108,6 +121,24 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
         if not isinstance(prompt, dict) or not prompt:
             return payload
         requested = payload.get("partial_execution_targets")
+        background_ids = [key for key, entry in prompt.items() if _danbooru_background_control(entry) is not None] \
+            if "DanbooruVueSearchNode" in eagle_nodes else []
+        if background_ids:
+            prompt = dict(prompt)
+            for key in background_ids:
+                entry = prompt[key]
+                inputs = entry.get("inputs", {})
+                request = _danbooru_background_control(entry)
+                valid = (isinstance(request.get("id"), str) and bool(request["id"])
+                         and request.get("action", "start") in {"start", "resume"}
+                         and str(request.get("node_id") or key) == str(key))
+                port = ("local_model" if _link(inputs.get("local_model")) else
+                        "clip" if _link(inputs.get("clip")) else
+                        "api_config" if _link(inputs.get("api_config")) else None) if valid else None
+                kept = {"selection_data": json.dumps({"library_background_request": request}, ensure_ascii=False)}
+                if port:
+                    kept[port] = inputs[port]
+                prompt[key] = {**entry, "inputs": kept}
         editor_ids = [key for key, entry in prompt.items() if _has_editor_request(entry)] \
             if "EagleImageMaskEditor" in eagle_nodes else []
         director_ids = [
@@ -117,7 +148,7 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             and isinstance(request := entry.get("inputs", {}).get("skill_request"), str)
             and request.strip()
         ]
-        tool_ids = editor_ids or director_ids
+        tool_ids = background_ids or editor_ids or director_ids
         if tool_ids:
             # Keep node tools isolated even when a frontend drops partial targets.
             requested = [key for key in tool_ids if key in (requested or [])] or tool_ids
