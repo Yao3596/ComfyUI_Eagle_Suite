@@ -71,3 +71,9 @@ input/
 # ── Local browser diagnostics / deploy backups ──
 .tmp_edge_*/
 deployment_backups/
+
+# User-supplied pose models are local assets, outside the distributed white models.
+prototypes/eagle-pose-studio/assets/local-models/*.glb
+prototypes/eagle-pose-studio/assets/local-models/*.blend
+prototypes/eagle-pose-studio/assets/modular-female.glb
+prototypes/eagle-pose-studio/assets/modular-male.glb

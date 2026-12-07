@@ -45,6 +45,10 @@ from .svelte_character_interaction import EagleSvelteCharacterInteractionNode
 from .svelte_character_pv import EagleSvelteCharacterPVNode
 from .director_skill_node import EagleDirectorSkillNode
 from .memory_node import EagleMemoryReleaseNode
+from .moss_layout_node import EagleMossLayoutDirector
+from .pose_studio_node import EaglePoseStudio
+from .pose_model_node import EagleHunyuan3DGenerate, EaglePosePreviewMesh
+from . import moss_layout_routes  # noqa: F401
 
 # ── 工具节点 ─────────────────────────────────────────────
 from ..nodes.audio_browser import EagleAudioList
@@ -102,6 +106,10 @@ NODE_CLASS_MAPPINGS = {
     "EagleSvelteCharacterPVNode": EagleSvelteCharacterPVNode,
     "EagleDirectorSkillNode": EagleDirectorSkillNode,
     "EagleMemoryReleaseNode": EagleMemoryReleaseNode,
+    "EagleMossLayoutDirector": EagleMossLayoutDirector,
+    "EaglePoseStudio": EaglePoseStudio,
+    "EagleHunyuan3DGenerate": EagleHunyuan3DGenerate,
+    "EaglePosePreviewMesh": EaglePosePreviewMesh,
 
     # Danbooru
     "DanbooruVueSearchNode": DanbooruVueSearchNode,
@@ -142,7 +150,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleSaver":    "🦅 Eagle 图片保存",
     "EagleReviewGate": "🦅 预览确认",
     "LocalImageLoader": "🦅 本地图片加载",
-    "EagleImageMaskEditor": "🦅 图像与遮罩编辑器",
+    "EagleImageMaskEditor": "🦅 遮罩编辑器&放大",
 
     # 批量视频处理
     "EagleBatchVideoLoader":    "🦅 批量视频加载",
@@ -174,6 +182,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleSvelteCharacterPVNode": "🦅 Svelte · 角色 PV 动效规划器",
     "EagleDirectorSkillNode": "🦅 导演技能库",
     "EagleMemoryReleaseNode": "🦅 模型显存释放",
+    "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
+    "EaglePoseStudio": "🦅 角色姿势工作台",
+    "EagleHunyuan3DGenerate": "🦅 混元 3D 角色网格生成",
+    "EaglePosePreviewMesh": "Eagle Pose Mesh Preview",
     # Danbooru
     "DanbooruVueSearchNode": "🦅 Danbooru 标签搜索",
 
@@ -200,10 +212,14 @@ NODE_DISPLAY_NAME_MAPPINGS.update(NODE_DISPLAY_NAME_MAPPINGS_H3_REVIEW_SVELTE)
 MENU_ROOT = "🦅 Eagle Suite"
 
 _CATEGORY_GROUPS = {
-    f"{MENU_ROOT}/Eagle": (
+    f"{MENU_ROOT}/图像": (
         EagleLoader,
         EagleSaver,
         EagleReviewGate,
+        EagleImageMaskEditor,
+        EagleMossLayoutDirector,
+        EaglePoseStudio,
+        EagleHunyuan3DGenerate,
     ),
     f"{MENU_ROOT}/画廊": (
         EagleGalleryNode,
@@ -213,7 +229,6 @@ _CATEGORY_GROUPS = {
     ),
     f"{MENU_ROOT}/媒体": (
         LocalImageLoader,
-        EagleImageMaskEditor,
         UnifiedMediaBrowser,
     ),
     f"{MENU_ROOT}/视频": (

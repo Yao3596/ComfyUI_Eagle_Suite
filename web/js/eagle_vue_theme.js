@@ -9,6 +9,8 @@ import { app } from "../../../scripts/app.js";
 const ROOT_SELECTOR = [
   ".h3d-root",
   ".h3c-root",
+  ".eagle-moss-node-root",
+  ".eagle-pose-node-root",
   ".eagle-director-skill-root",
   ".eagle-prompt-presets-root",
   ".lg-root",
@@ -71,7 +73,18 @@ export function isComfyDefaultTheme() {
   return true;
 }
 
+// Eagle Gallery and LoRA Gallery use these base colors with non-default palettes.
+const GALLERY_PALETTE = {
+  bg: '#0e0e12', panel: '#1a1a22', surface: '#16161e', 'surface-alt': '#1c1c26',
+  input: '#0e0e12', border: '#333', text: '#c8c8cc', muted: '#999', primary: '#4a7de0',
+  'primary-hover': '#3a5a9a', 'primary-deep': '#2a4a8a', 'primary-text': '#fff',
+  hover: '#2a2a36', selected: '#2a3a5a',
+};
+
 const THEME_CSS = `
+.eagle-pose-node-root {
+  ${Object.entries(GALLERY_PALETTE).map(([token, value]) => `--eagle-gallery-${token}:${value};`).join('')}
+}
 .eagle-vue-default-blue{
   /* Original Eagle deep-blue palette: neutral dark space, restrained navy
      surfaces and a bright accent only where interaction needs attention. */
@@ -79,6 +92,7 @@ const THEME_CSS = `
   --eagle-vue-surface-alt:#20232d;--eagle-vue-input:#0c0e13;--eagle-vue-border:#303441;
   --eagle-vue-text:#e4e7ee;--eagle-vue-muted:#9299aa;--eagle-vue-primary:#2f82db;
   --eagle-vue-primary-hover:#4c9bea;--eagle-vue-primary-deep:#294f8f;
+  --eagle-vue-primary-text:#fff;
   --eagle-vue-hover:#252a36;--eagle-vue-selected:#243451;
   color-scheme:dark;background:var(--eagle-vue-bg)!important;
   color:var(--eagle-vue-text)!important;
@@ -174,6 +188,38 @@ const THEME_CSS = `
 .whg-root.eagle-vue-default-blue :is(.whg-btn.primary,.whg-btn.active){background:var(--eagle-vue-primary)!important;border-color:var(--eagle-vue-primary)!important;color:#fff!important}
 `;
 
+const frameThemeBindings = new WeakMap();
+
+export function bindEagleVueFrameTheme(surface, frame) {
+  function syncTheme() {
+    const target = frame.contentDocument?.documentElement?.style;
+    if (!target) return;
+    const source = getComputedStyle(surface);
+    for (const token of Object.keys(GALLERY_PALETTE)) {
+      const property = `--eagle-vue-${token}`;
+      const value = source.getPropertyValue(property).trim() || source.getPropertyValue(`--eagle-gallery-${token}`).trim();
+      if (value) {
+        if (target.getPropertyValue(property) !== value) target.setProperty(property, value);
+      } else {
+        target.removeProperty(property);
+      }
+    }
+    if (source.colorScheme && source.colorScheme !== "normal") {
+      target.colorScheme = source.colorScheme;
+    } else {
+      target.removeProperty("color-scheme");
+    }
+  }
+
+  frameThemeBindings.set(surface, syncTheme);
+  frame.addEventListener("load", syncTheme);
+  syncTheme();
+  return () => {
+    frame.removeEventListener("load", syncTheme);
+    frameThemeBindings.delete(surface);
+  };
+}
+
 function injectThemeStyle() {
   let style = document.getElementById("eagle-vue-default-theme-style");
   if (!style) {
@@ -192,6 +238,7 @@ export function refreshEagleVueTheme() {
   const useBlue = isComfyDefaultTheme();
   document.querySelectorAll(ROOT_SELECTOR).forEach((root) => {
     root.classList.toggle("eagle-vue-default-blue", useBlue);
+    frameThemeBindings.get(root)?.();
   });
   lastDefault = useBlue;
 }

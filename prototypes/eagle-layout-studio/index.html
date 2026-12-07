@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eagle · 布局控图</title>
+  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="library.css">
+  <script src="studio.js" type="module"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" data-icon="eagle"></span>
+      <div class="brand-copy"><small>EAGLE SUITE</small><strong>布局控图</strong></div>
+    </div>
+    <div class="header-actions">
+      <details class="menu" id="project-menu"><summary class="button">项目</summary><div>
+        <button data-action="new-project">新建画布</button><button data-action="demo">载入示例</button>
+        <button id="import-layout">导入布局文本</button><button id="upload-original">导入原图 PNG</button>
+        <button data-action="import-project">打开 Eagle 项目</button><button data-action="save-project">下载 Eagle 项目</button>
+      </div></details>
+      <input id="original-file" type="file" accept="image/png,.png" hidden>
+      <input id="project-file" type="file" accept=".json,application/json" hidden>
+      <button class="button" id="presets"><span data-icon="folder"></span>预设</button>
+      <button class="button" id="prompt-library"><span data-icon="type"></span>提示词库</button>
+      <button class="button primary" id="export-layout"><span data-icon="code"></span>导出</button>
+      <button class="button primary" id="apply-node" hidden>应用到节点</button>
+    </div>
+  </header>
+  <main class="workspace">
+    <aside class="library" id="layers-panel" aria-label="参考图和区域">
+      <div class="panel-heading"><h2>图层</h2><span class="muted" id="layer-count"></span></div>
+      <div class="stack-heading"><div class="section-label">布局框</div><button class="button compact icon-button" id="add-region" aria-label="添加物体框" title="添加物体框"><span data-icon="plus"></span></button></div>
+      <div class="stack-actions"><button data-action="all-regions">全选框</button><button data-action="invert-regions">反选框</button></div>
+      <div class="layer-list" id="layer-list"></div>
+      <section id="reference-stack" aria-label="参考图">
+        <div class="stack-heading"><div class="section-label">参考图</div><button class="button compact icon-button" id="upload-reference" aria-label="添加背景图" title="添加背景图"><span data-icon="plus"></span></button></div>
+        <input id="reference-file" type="file" accept="image/*" multiple hidden>
+        <div class="stack-actions">
+          <button data-action="all-images">全选图</button><button data-action="invert-images">反选图</button>
+          <button id="read-upstream-references" type="button" aria-label="读取上游图像" title="从 reference_images 复制图像并添加到参考图" hidden>读取上游</button>
+        </div>
+        <div class="layer-list" id="image-list"></div>
+      </section>
+      <div id="origins" hidden><div class="section-label">原图</div><div id="original-list"></div></div>
+      <div class="library-footer"><span data-icon="info"></span><span id="storage-status">正在载入项目…</span></div>
+    </aside>
+    <div class="workspace-divider" id="divider-layers" hidden>
+      <div class="workspace-splitter" id="resize-layers" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整图层栏宽度" aria-controls="layers-panel" title="拖动调整图层栏宽度"></div>
+      <button class="button workspace-panel-toggle" id="toggle-layers" type="button" aria-controls="layers-panel"><span aria-hidden="true">‹</span></button>
+    </div>
+    <section class="editor" aria-labelledby="editor-title">
+      <div class="editor-header">
+        <div><h1 id="editor-title">布局画布</h1><div class="editor-subtitle" id="editor-size"></div></div>
+        <div class="button-group">
+          <button class="button icon-button" id="undo" aria-label="撤销" title="撤销 Ctrl+Z"><span data-icon="undo"></span></button>
+          <button class="button icon-button" id="redo" aria-label="重做" title="重做 Ctrl+Shift+Z"><span data-icon="redo"></span></button>
+        </div>
+      </div>
+      <div class="toolbar" aria-label="画布工具">
+        <div class="toolbar-group" id="drawing-tools">
+          <button class="tool-btn" data-tool="select" aria-pressed="true" title="选择任意图层 · V"><span data-icon="cursor"></span><span>选择</span></button>
+          <button class="tool-btn" data-tool="object" aria-pressed="false" title="绘制物体框，仅选物体框 · 1"><span data-icon="square"></span><span>物体</span></button>
+          <button class="tool-btn" data-tool="text" aria-pressed="false" title="绘制文字框，仅选文字框 · 2"><span data-icon="type"></span><span>文字</span></button>
+          <button class="tool-btn" data-tool="character" aria-pressed="false" title="绘制角色框，仅选角色框 · 3"><span data-icon="person"></span><span>角色</span></button>
+        </div>
+        <div class="toolbar-separator"></div>
+        <div class="toolbar-group">
+          <button class="tool-btn" id="toggle-grid" aria-pressed="false" title="显示网格"><span data-icon="grid"></span><span>网格</span></button>
+          <button class="tool-btn" id="toggle-snap" aria-pressed="false" title="16 像素网格吸附"><span data-icon="magnet"></span><span>吸附</span></button>
+        </div>
+        <details class="menu guides-menu"><summary class="tool-btn">辅助线</summary><div class="guide-options">
+          <label><input type="checkbox" data-guide="thirds">三分线</label>
+          <label><input type="checkbox" data-guide="diagonals">对角线</label>
+          <label><input type="checkbox" data-guide="golden">黄金分割</label>
+          <label><input type="checkbox" data-guide="perspective">一点透视</label>
+          <div class="guide-vanishing" id="guide-vanishing" hidden>
+            <label>消失点 X (%)<input type="number" min="0" max="100" step="1" value="50" data-guide="vanishingX" title="从画布左边起算的百分比"></label>
+            <label>消失点 Y (%)<input type="number" min="0" max="100" step="1" value="45" data-guide="vanishingY" title="从画布上边起算的百分比"></label>
+          </div>
+          <label>坐标<select data-guide="coordinates"><option value="off">关闭</option><option value="top">左上原点</option><option value="bottom">左下原点</option></select></label>
+          <label>横等分<input type="number" min="0" max="20" data-guide="columns"></label>
+          <label>竖等分<input type="number" min="0" max="20" data-guide="rows"></label>
+          <label>颜色<input type="color" data-guide="color"></label>
+        </div></details>
+        <button class="tool-btn" id="toggle-only" aria-pressed="false" title="在已有框内也能画框">只画框</button>
+        <button class="tool-btn" id="toggle-multi" aria-pressed="false" title="单击追加到选择">多选</button>
+        <div class="toolbar-spacer"></div>
+        <button class="tool-btn" id="toggle-preview" aria-pressed="false" title="仅查看参考图"><span data-icon="eye"></span><span>净览</span></button>
+      </div>
+      <div class="viewport" id="viewport" role="region" aria-label="布局画布视图" tabindex="0">
+        <div class="stage-surface" id="stage-surface">
+          <div class="artboard" id="artboard" aria-label="布局画布">
+            <div id="background-overlay"></div>
+            <div class="poster-copy" id="sample-typography" aria-hidden="true">
+              <div class="poster-kicker">FIELD NOTES <span>／</span> 01</div>
+              <div class="poster-title">山野之间</div>
+              <div class="poster-deck">BETWEEN THE MOUNTAINS</div>
+              <div class="poster-foot"><strong>在风起之前</strong><span>01 / ALPINE EXPLORATION</span></div>
+            </div>
+            <div id="grid-overlay" hidden></div>
+            <svg id="guide-overlay" aria-hidden="true"></svg>
+            <div id="region-overlay"></div>
+          </div>
+        </div>
+      </div>
+      <div class="viewport-footer">
+        <span class="canvas-status"><span class="status-dot"></span><span id="canvas-status">选择框可移动或缩放</span></span>
+        <div class="zoom-controls">
+          <button class="button compact icon-button" id="zoom-out" aria-label="缩小"><span data-icon="minus"></span></button>
+          <button class="button compact" id="zoom-fit" title="适应画布" aria-label="适应画布">适应</button>
+          <button class="button compact icon-button" id="zoom-in" aria-label="放大"><span data-icon="plus"></span></button>
+          <span id="zoom-label" class="muted"></span>
+        </div>
+      </div>
+    </section>
+    <div class="workspace-divider" id="divider-inspector" hidden>
+      <div class="workspace-splitter" id="resize-inspector" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整属性栏宽度" aria-controls="properties-panel" title="拖动调整属性栏宽度"></div>
+      <button class="button workspace-panel-toggle" id="toggle-inspector" type="button" aria-controls="properties-panel"><span aria-hidden="true">›</span></button>
+    </div>
+    <aside class="inspector" id="properties-panel" aria-label="属性和提示词">
+      <div class="inspector-top">
+        <div class="panel-heading"><h2>属性面板</h2></div>
+        <div class="mode-tabs" id="inspector-tabs">
+          <button class="tab-btn" data-panel="region" aria-pressed="true">区域属性</button>
+          <button class="tab-btn" data-panel="size" aria-pressed="false">画布</button>
+          <button class="tab-btn" data-panel="global" aria-pressed="false">全局提示</button>
+        </div>
+      </div>
+      <div class="inspector-body">
+        <div id="region-panel">
+          <div class="inspector-section" id="no-selection" hidden><p class="muted">选择一个区域，或使用工具栏在画布上拖出新区域。</p></div>
+          <div id="image-fields" hidden></div>
+          <div id="batch-fields" hidden></div>
+          <div id="region-fields">
+            <div class="inspector-section">
+              <div class="region-heading"><span id="region-chip" class="type-chip"></span><button class="button compact icon-button" id="delete-region" aria-label="删除区域" title="删除区域"><span data-icon="trash"></span></button></div>
+              <label class="field"><span>区域名称</span><input id="region-name" data-region="name" maxlength="80"></label>
+              <div class="form-grid">
+                <label class="field"><span>编号</span><input type="number" min="1" max="999" data-region="number"></label>
+                <div class="field">
+                  <span>框颜色</span>
+                  <div class="region-color-controls">
+                    <input type="color" data-region="color" aria-label="拾取框颜色" title="拾取框颜色">
+                    <input id="region-color-code" aria-label="框颜色色号" title="输入六位 HEX 色号，按回车确认" placeholder="#RRGGBB" autocomplete="off" spellcheck="false">
+                  </div>
+                </div>
+              </div>
+              <label class="field"><span>类型</span><select id="region-type" data-region="type"><option value="object">物体</option><option value="text">文字</option><option value="character">角色</option></select></label>
+              <label class="field" title="区域内容的配色提示，可填最多 5 个 #RRGGBB 色号"><span>模型配色</span><input data-region="palette" placeholder="#ABCDEF, #112233"></label>
+            </div>
+            <div class="inspector-section">
+              <h3>位置与尺寸</h3>
+              <div class="form-grid">
+                <label class="field"><span>X</span><input type="number" min="0" data-region="x"></label>
+                <label class="field"><span>Y</span><input type="number" min="0" data-region="y"></label>
+              </div>
+              <div class="dimensions-fields">
+                <label class="field"><span>宽</span><input type="number" min="1" data-region="width"></label>
+                <button type="button" class="aspect-ratio-toggle" data-action="aspect-ratio" aria-label="等比例缩放" aria-pressed="false">🔗︎</button>
+                <label class="field"><span>高</span><input type="number" min="1" data-region="height"></label>
+              </div>
+              <label class="field"><span>旋转角度 (°)</span><input type="number" step="0.1" data-region="rotation" title="按顺时针输入角度"></label>
+              <div class="field-note">以左上角为原点 · 单位 px</div>
+            </div>
+            <div class="inspector-section">
+              <h3>区域提示词</h3>
+              <label class="field"><span>视觉描述</span><textarea id="region-caption" data-region="caption" rows="4" placeholder="描述外观、构图或文字样式"></textarea></label>
+              <label class="field" id="region-literal-field"><span>画面文字</span><textarea id="region-literal" data-region="text" rows="2" placeholder="填写需要原样出现在图中的文字"></textarea></label>
+            </div>
+          </div>
+        </div>
+        <div id="size-panel" hidden>
+          <div class="inspector-section">
+            <h3>画布尺寸</h3>
+            <label class="field"><span>尺寸来源</span><select id="size-mode" data-size="mode"><option value="manual">自定义</option><option value="rules">缩放规则</option><option value="original">原图尺寸</option><option value="background">背景图尺寸</option></select></label>
+            <div class="form-grid" id="size-manual">
+              <label class="field"><span>宽 (px)</span><input type="number" min="1" data-size="manualWidth" id="canvas-width"></label>
+              <label class="field"><span>高 (px)</span><input type="number" min="1" data-size="manualHeight" id="canvas-height"></label>
+            </div>
+            <label class="field" id="size-bg"><span>选择背景图</span><select data-size="backgroundId"></select></label>
+            <label class="field" id="size-image-long-edge" hidden><span>长边目标 (px)</span><input type="number" min="1" max="16384" step="1" data-size="imageLongEdge" placeholder="留空使用图像尺寸" title="按图像原始比例缩放画布"></label>
+            <div class="form-grid" id="size-rules">
+              <label class="field wide"><span>比例</span><select data-size="ratio"></select></label>
+              <label class="field custom-ratio"><span>比例宽</span><input type="number" min="1" data-size="ratioWidth"></label>
+              <label class="field custom-ratio"><span>比例高</span><input type="number" min="1" data-size="ratioHeight"></label>
+              <label class="field"><span>缩放基准</span><select data-size="basis"><option value="long">长边</option><option value="short">短边</option><option value="width">宽度</option><option value="height">高度</option><option value="pixels">总像素 (kpx)</option><option value="none">不缩放</option></select></label>
+              <label class="field"><span>目标值</span><input type="number" min="1" data-size="length"></label>
+            </div>
+            <div class="form-grid">
+              <label class="field"><span>宽高取整</span><select data-size="multiple"><option value="16">16</option><option value="8">8</option><option value="32">32</option><option value="64">64</option><option value="128">128</option><option value="256">256</option><option value="1">无</option></select></label>
+              <label class="field"><span>图像放置</span><select data-size="fit"><option value="lock">锁比例</option><option value="stretch">填充</option><option value="contain">留白</option><option value="cover">裁切</option></select></label>
+            </div>
+            <p id="size-readout" class="field-note"></p>
+          </div>
+          <div class="inspector-section">
+            <h3>画布显示</h3>
+            <label class="canvas-display-option"><input id="canvas-text-shadow" type="checkbox">文字阴影</label>
+          </div>
+          <details class="inspector-section"><summary>模拟上游输入</summary>
+            <label class="field"><span>分辨率或宽高 JSON</span><input id="upstream-size" placeholder="2048x1024"></label>
+            <label class="field"><span>布局文本</span><textarea id="upstream-prompt" rows="4"></textarea></label>
+            <div class="field-note" id="upstream-status">有变化时自动应用</div>
+          </details>
+        </div>
+        <div id="global-panel" hidden>
+          <div class="inspector-section">
+            <h3>画面描述</h3>
+            <label class="field"><span>整体描述</span><textarea id="summary" data-global="summary" rows="5" placeholder="描述整张图的风格、主体与构图"></textarea></label>
+          </div>
+          <div class="inspector-section">
+            <label class="field"><span>前置提示词</span><textarea id="prefix" data-global="prefix" rows="2" placeholder="可选，放在 JSON 前"></textarea></label>
+            <label class="field"><span>后置提示词</span><textarea id="suffix" data-global="suffix" rows="2" placeholder="可选，放在 JSON 后"></textarea></label>
+          </div>
+        </div>
+      </div>
+      <div class="inspector-footer"><span data-icon="code"></span><span>MOSS-Image</span><span class="muted" id="export-count"></span></div>
+    </aside>
+  </main>
+  <dialog id="layout-dialog">
+    <div class="dialog-header"><h2 id="dialog-title">导出提示词</h2><button class="button compact icon-button" id="close-dialog" aria-label="关闭"><span data-icon="close"></span></button></div>
+    <div class="dialog-body">
+      <div class="mode-tabs" id="export-tabs">
+        <button class="tab-btn" data-format="compiled" aria-pressed="true">MOSS 提示词</button>
+        <button class="tab-btn" data-format="moss" aria-pressed="false">MOSS JSON</button>
+        <button class="tab-btn" data-format="generic" aria-pressed="false">通用 JSON</button>
+        <button class="tab-btn" data-format="preview" aria-pressed="false">预览图</button>
+        <button class="tab-btn" data-format="bounds" aria-pressed="false">边界框</button>
+        <button class="tab-btn" data-format="items" aria-pressed="false">元素列表</button>
+        <button class="tab-btn" data-format="width" aria-pressed="false">宽</button>
+        <button class="tab-btn" data-format="height" aria-pressed="false">高</button>
+        <button class="tab-btn" data-format="draft" aria-pressed="false">草稿</button>
+      </div>
+      <p class="muted" id="dialog-hint"></p>
+      <textarea id="dialog-content" rows="14" aria-label="布局内容" spellcheck="false"></textarea>
+      <img id="preview-result" hidden alt="构图预览">
+      <section id="import-review" hidden>
+        <svg id="import-review-canvas" role="img" aria-label="恢复排版预览"></svg>
+        <p id="import-review-detail"></p>
+        <div class="form-grid" id="import-review-size" hidden>
+          <label class="field"><span>原画布宽 (px)</span><input id="import-review-width" type="number" min="1" max="16384"></label>
+          <label class="field"><span>原画布高 (px)</span><input id="import-review-height" type="number" min="1" max="16384"></label>
+        </div>
+      </section>
+      <p id="dialog-error" role="alert" hidden></p>
+    </div>
+    <div class="dialog-footer">
+      <button class="button" id="import-file-button"><span data-icon="folder"></span>打开文件</button>
+      <input id="layout-file" type="file" accept=".txt,.json,text/plain,application/json" hidden>
+      <button class="button" id="download-layout"><span data-icon="download"></span>下载</button>
+      <button class="button" id="download-draft-json" hidden>下载纯 JSON</button>
+      <button class="button primary" id="apply-dialog"></button>
+    </div>
+  </dialog>
+  <div class="context-menu" id="context-menu" role="menu" hidden></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>
