@@ -3,13 +3,20 @@
  * 高性能 LoRA 视觉加载器：文件夹树、搜索、分页、多选、权重、触发词、Civitai 链接
  */
 import { app } from "../../../scripts/app.js";
-import { createApp, h, ref, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
+import { createApp, h, ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import { loadGalleryWhenVisible, fetchGalleryReadJson } from "./gallery_visibility.js";
 import { createLoraAutoEnrichScheduler } from "./lora_auto_enrich.js";
 import { redactSecretWidgetFromWorkflow } from "./workflow_secret_redaction.js";
-import { moveKey } from "./reorder_utils.js";
+import { dropAfterMidpoint, moveKey, startRowDrag } from "./reorder_utils.js";
 import { bindNodeWidgetScroll } from "./node_scroll.js";
+import { createLoraModelManager, LORA_MODEL_MANAGER_CSS } from "./lora_model_manager.js";
 import "./eagle_vue_theme.js";
+
+var removedModelIds = new Set();
+var modelsDeletedEvent = "eagle-lora-models-deleted";
+function availableModels(list) {
+  return (list || []).filter(function(item) { return item && !removedModelIds.has(String(item.id)); });
+}
 
 // Several LoRA galleries often show the same models. Share automatic cover and
 // metadata requests so each model is fetched once and large hashes run serially.
@@ -19,6 +26,7 @@ function queueAutoPreviewRequest(id, apiKey) {
   var existing = autoPreviewRequests.get(id);
   if (existing) return existing;
   var request = autoPreviewTail.then(function() {
+    if (removedModelIds.has(String(id))) return { success: false, error: "模型已移除" };
     return fetch("/lora_gallery/download_preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -47,11 +55,43 @@ var autoEnrichment = createLoraAutoEnrichScheduler({
 // ============================================================
 // 文件夹树（复用 Eagle Gallery 逻辑）
 // ============================================================
+var galleryIconPaths = {
+  tree: "M5 4v14m0-10h6m-6 7h6m0-9h7v4h-7zm0 7h7v4h-7z",
+  duplicates: "M10 4H5a1 1 0 0 0-1 1v11m4-10h9a1 1 0 0 1 1 1v3m-9 0v8h4m2-4a3 3 0 1 0 6 0 3 3 0 1 0-6 0m5.2 2.2L22 18",
+  collapse: "M3 5h18v14H3zM3 9h18m-12 7 3-3 3 3",
+  expand: "M3 5h18v14H3zM3 9h18m-12 4 3 3 3-3",
+  refresh: "M20 8V3m0 5h-5m5-1a8 8 0 1 0 .1 10",
+  clearSelection: "M9 5H5v14h14v-4M12 6l6 6m0-6-6 6",
+  cover: "M12 4H4v16h16v-9M4 16l5-5 4 4 2-2 5 5m-4-13h6m-3-3v6",
+  settings: "M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4",
+  clear: "m6 6 12 12M18 6 6 18",
+  ascending: "m5 8 4-4 4 4M9 4v16m6-13h3m-3 5h5m-5 5h7",
+  descending: "m5 16 4 4 4-4M9 4v16m6-13h7m-7 5h5m-5 5h3",
+  folder: "M3 6h7l2 2h9v10H3z",
+};
+
+function galleryIcon(name) {
+  return h("svg", {
+    class: "lg-icon", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.65,
+    "stroke-linejoin": "round", "stroke-linecap": "round", "aria-hidden": "true", focusable: "false",
+  }, [h("path", { d: galleryIconPaths[name] })]);
+}
+
+function galleryIconButton(icon, label, attrs) {
+  return h("button", {
+    ...attrs, class: ["lg-btn", "lg-icon-btn", attrs.class],
+    type: "button", title: attrs.title || label, "aria-label": label,
+  }, [galleryIcon(icon)]);
+}
+
 var FolderTree = {
   name: "FolderTree",
-  props: { folders: Array, selectedId: String, onSelect: Function, query: String },
+  props: { folders: Array, selectedId: String, onSelect: Function, query: String, revealParents: Array },
   setup: function(props) {
     var expanded = ref({});
+    watch(function() { return props.revealParents; }, function(parents) {
+      parents.forEach(function(folder) { expanded.value[folder.id] = true; });
+    });
     function toggle(f) { expanded.value[f.id] = !expanded.value[f.id]; }
     function matchQuery(name) {
       var q = (props.query || "").trim().toLowerCase();
@@ -114,14 +154,36 @@ var LoraGallery = {
     var folders = ref([]);
     var folderId = ref("_all");
     var folderQuery = ref("");
+    var revealParents = ref([]);
+    var folderTrails = computed(function() {
+      var trails = new Map();
+      function addFolders(list, parents) {
+        for (var folder of list) {
+          var trail = parents.concat(folder);
+          trails.set(folder.id, trail);
+          if (folder.children?.length) addFolders(folder.children, trail);
+        }
+      }
+      addFolders(folders.value, []);
+      return trails;
+    });
 
     var query = ref("");
+    var searchKeyword = "";
+    var searchTimer = null;
+    var searchComposing = false;
     var items = ref([]);
     var page = ref(1);
     var pageSize = ref(32);
     var total = ref(0);
     var hasMore = ref(true);
     var loading = ref(false);
+    var listRequestGeneration = 0;
+    var selectedOnly = ref(false);
+    var browseScrollTop = 0;
+    // Keep observed cover geometry when cards are remounted so restoring a
+    // deep browse position is not clamped before lazy images load again.
+    var previewAspects = Object.create(null);
 
     var selectedIds = ref([]);
     var selectedDrop = ref(null);
@@ -149,6 +211,7 @@ var LoraGallery = {
     var selectedWidth = ref(200);
     var sideRatio = ref(0.17);
     var selectedRatio = ref(0.22);
+    var previewScale = ref(100);
     var collapseStorageKey = "eagle_lora_gallery_collapsed_" + String(props.node.id);
     var galleryCollapsed = ref(localStorage.getItem(collapseStorageKey) === "1");
     var showQuickPicker = ref(false);
@@ -169,9 +232,58 @@ var LoraGallery = {
     var galleryVisible = false;
     var autoProgress = ref({ done: 0, total: 0, running: false });
     var destroyed = false;
+    var managerPaused = false;
+    var modelManager = createLoraModelManager({
+      formatSize: formatSize,
+      thumbnailUrl: thumbUrl,
+      isRemoved: function(id) { return removedModelIds.has(String(id)); },
+      onManagingChange: function(value) {
+        managerPaused = value;
+        updateAutoEnrichmentRegistration();
+      },
+      onDeleted: function(ids) {
+        ids.forEach(function(id) { removedModelIds.add(String(id)); });
+        window.dispatchEvent(new CustomEvent(modelsDeletedEvent, { detail: { deleted_ids: ids } }));
+      }
+    });
+
+    function onModelsDeleted(event) {
+      var ids = event.detail?.deleted_ids;
+      if (destroyed || !Array.isArray(ids) || !ids.length) return;
+      ids.forEach(function(id) { removedModelIds.add(String(id)); });
+      var nextSelected = selectedIds.value.filter(function(id) { return !removedModelIds.has(String(id)); });
+      var selectionChanged = nextSelected.length !== selectedIds.value.length || ids.some(function(id) {
+        return id in weights.value || id in enabledMap.value;
+      });
+      selectedIds.value = nextSelected;
+      items.value = availableModels(items.value);
+      quickItems.value = availableModels(quickItems.value);
+      ids.forEach(function(id) {
+        delete weights.value[id];
+        delete enabledMap.value[id];
+        delete selectedItems.value[id];
+        delete civitaiWords.value[id];
+        delete thumbRevision.value[id];
+        delete previewAspects[id];
+        autoPreviewRequests.delete(id);
+      });
+      if (quickHoverItem.value && removedModelIds.has(String(quickHoverItem.value.id))) quickHoverItem.value = null;
+      if (detailsTarget.value && removedModelIds.has(String(detailsTarget.value.id))) closeDetails();
+      if (triggerEditorTarget.value && removedModelIds.has(String(triggerEditorTarget.value.id))) closeTriggerEditor();
+      modelManager.removeDeleted(ids);
+      if (selectionChanged) syncSelection();
+      // Invalidate earlier reads as well as filtering stale server catalog data.
+      invalidateListRequest();
+      page.value = 1;
+      hasMore.value = true;
+      quickLoaded = false;
+      loadFolders();
+      if (showQuickPicker.value) loadQuickItems(true);
+      if (!galleryCollapsed.value) loadItems(1, false);
+    }
 
     function onAutoEnrichmentResult(id, result) {
-      if (destroyed || !result?.success) return;
+      if (destroyed || removedModelIds.has(String(id)) || !result?.success) return;
       var item = items.value.find(function(entry) { return entry.id === id; });
       var quickItem = quickItems.value.find(function(entry) { return entry.id === id; });
       var selectedItem = selectedItems.value[id];
@@ -190,7 +302,7 @@ var LoraGallery = {
     }
 
     function updateAutoEnrichmentRegistration() {
-      var shouldRegister = galleryVisible && !galleryCollapsed.value && autoPreviewEnabled.value && !destroyed;
+      var shouldRegister = galleryVisible && !galleryCollapsed.value && autoPreviewEnabled.value && !managerPaused && !destroyed;
       if (shouldRegister && !stopAutoEnrichment) {
         stopAutoEnrichment = autoEnrichment.register({
           getApiKey: function() { return apiKey.value; },
@@ -239,7 +351,11 @@ var LoraGallery = {
     }
 
     function loadQuickItems(force) {
-      if (quickLoading.value || (quickLoaded && !force)) return;
+      if (quickLoading.value) return;
+      if (quickLoaded && !force) {
+        cacheSelectedQuickItems();
+        return;
+      }
       quickLoading.value = true;
       quickError.value = "";
       fetchJson("/lora_gallery/quick_list").then(function(d) {
@@ -248,15 +364,32 @@ var LoraGallery = {
           quickError.value = d.error || "模型树加载失败";
           return;
         }
-        quickItems.value = Array.isArray(d.items) ? d.items : [];
+        quickItems.value = availableModels(Array.isArray(d.items) ? d.items : []);
         if (force) quickPath.value = [];
         quickLoaded = true;
-        quickItems.value.forEach(function(item) {
-          if (selectedIds.value.indexOf(item.id) >= 0) selectedItems.value[item.id] = item;
-        });
+        cacheSelectedQuickItems();
       }).catch(function(e) {
         quickLoading.value = false;
         quickError.value = e && e.message ? e.message : "模型树加载失败";
+      });
+    }
+
+    function cacheSelectedQuickItems() {
+      quickItems.value.forEach(function(item) {
+        if (selectedIds.value.indexOf(item.id) >= 0) selectedItems.value[item.id] = item;
+      });
+    }
+
+    function setSelectedOnly(value) {
+      var grid = rootElRef?.querySelector(".lg-grid");
+      if (value && !selectedOnly.value) browseScrollTop = grid ? grid.scrollTop : 0;
+      selectedOnly.value = !!value;
+      // Saved selections may contain only names. Resolve their card metadata
+      // across all folders without changing selection, weights or browse state.
+      if (selectedOnly.value) loadQuickItems(false);
+      nextTick(function() {
+        var currentGrid = rootElRef?.querySelector(".lg-grid");
+        if (currentGrid) currentGrid.scrollTop = selectedOnly.value ? 0 : browseScrollTop;
       });
     }
 
@@ -290,7 +423,7 @@ var LoraGallery = {
     }
 
     function addQuickItem(item) {
-      if (!item || selectedIds.value.indexOf(item.id) >= 0) return;
+      if (!item || removedModelIds.has(String(item.id)) || selectedIds.value.indexOf(item.id) >= 0) return;
       selectedIds.value.push(item.id);
       if (!(item.id in weights.value)) weights.value[item.id] = 1.0;
       enabledMap.value[item.id] = true;
@@ -302,39 +435,34 @@ var LoraGallery = {
       galleryCollapsed.value = !!value;
       localStorage.setItem(collapseStorageKey, galleryCollapsed.value ? "1" : "0");
       updateAutoEnrichmentRegistration();
-      if (galleryCollapsed.value) {
-        items.value = [];
-        page.value = 1;
-        total.value = 0;
-        hasMore.value = true;
-      } else {
-        items.value = [];
-        page.value = 1;
-        hasMore.value = true;
-        loadItems(1, false);
-      }
+      cancelSearchTimer();
+      resetBrowse();
+      if (!galleryCollapsed.value) loadItems(1, false);
     }
 
     function loadItems(targetPage, append) {
       var p = targetPage || page.value || 1;
-      if (galleryCollapsed.value || loading.value || !hasMore.value) return;
+      if (galleryCollapsed.value || searchTimer !== null || loading.value || !hasMore.value) return;
       loading.value = true;
+      var generation = ++listRequestGeneration;
       fetchGalleryReadJson("/lora_gallery/list", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           folderId: folderId.value,
-          keyword: query.value,
+          keyword: searchKeyword,
           page: p,
           pageSize: pageSize.value,
           sortBy: sortBy.value,
           sortDir: sortDir.value,
         })
       }).then(function(d) {
+        if (destroyed || generation !== listRequestGeneration) return;
         loading.value = false;
         if (galleryCollapsed.value) return;
         if (d.success) {
-          var newItems = d.items || [];
+          var rawItems = d.items || [];
+          var newItems = availableModels(rawItems);
           if (append) {
             items.value = items.value.concat(newItems);
           } else {
@@ -342,38 +470,103 @@ var LoraGallery = {
           }
           total.value = d.total || 0;
           page.value = d.page || 1;
-          hasMore.value = newItems.length >= pageSize.value;
+          hasMore.value = rawItems.length >= pageSize.value;
         }
       }).catch(function(e) {
+        if (destroyed || generation !== listRequestGeneration) return;
         loading.value = false;
         console.error("[LoraGallery] load items failed", e);
       });
     }
 
     function loadMore() {
-      if (!hasMore.value || loading.value) return;
+      if (selectedOnly.value || !hasMore.value || loading.value) return;
       loadItems(page.value + 1, true);
     }
 
-    function doSearch() {
-      if (galleryCollapsed.value) {
-        quickQuery.value = query.value;
-        showQuickPicker.value = true;
-        loadQuickItems(false);
-        return;
-      }
+    function cancelSearchTimer() {
+      if (searchTimer !== null) clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+
+    function invalidateListRequest() {
+      listRequestGeneration += 1;
+      loading.value = false;
+    }
+
+    function resetBrowse() {
+      invalidateListRequest();
       items.value = [];
       page.value = 1;
+      total.value = 0;
       hasMore.value = true;
+      browseScrollTop = 0;
+      var grid = rootElRef?.querySelector(".lg-grid");
+      if (grid && !selectedOnly.value) grid.scrollTop = 0;
+    }
+
+    function doSearch() {
+      cancelSearchTimer();
+      if (galleryCollapsed.value) {
+        quickQuery.value = searchKeyword;
+        quickHoverItem.value = null;
+        if (searchKeyword && !selectedOnly.value) {
+          showQuickPicker.value = true;
+          loadQuickItems(false);
+        }
+        return;
+      }
+      resetBrowse();
       loadItems(1, false);
     }
 
-    function onFolder(f) {
+    function onSearchInput(event) {
+      query.value = event.target.value;
+      if (searchComposing || event.isComposing) return;
+      var keyword = query.value.trim();
+      if (keyword === searchKeyword) return;
+      searchKeyword = keyword;
+      cancelSearchTimer();
+      // A response for an old keyword can arrive before the debounce expires.
+      invalidateListRequest();
+      searchTimer = setTimeout(doSearch, 220);
+    }
+
+    function onSearchCompositionStart() {
+      searchComposing = true;
+    }
+
+    function onSearchCompositionEnd(event) {
+      searchComposing = false;
+      onSearchInput(event);
+    }
+
+    function onSearchKeydown(event) {
+      if (event.key !== "Enter" || searchComposing || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (searchTimer !== null) doSearch();
+    }
+
+    function clearSearch() {
+      query.value = "";
+      searchKeyword = "";
+      doSearch();
+    }
+
+    function onFolder(f, clearKeyword) {
+      if (selectedOnly.value) return;
       folderId.value = f.id;
+      if (clearKeyword) {
+        folderQuery.value = "";
+        clearSearch();
+        return;
+      }
       doSearch();
     }
 
     function toggleSelect(item) {
+      if (removedModelIds.has(String(item.id))) return;
       var idx = selectedIds.value.indexOf(item.id);
       if (idx >= 0) {
         selectedIds.value.splice(idx, 1);
@@ -417,38 +610,38 @@ var LoraGallery = {
       syncSelection();
     }
 
-    function selectedDropSide(event) {
-      var rect = event.currentTarget.getBoundingClientRect();
-      return event.clientY >= rect.top + rect.height / 2;
+    function selectedGridHasColumns(event) {
+      var list = event.currentTarget.parentElement;
+      var columns = getComputedStyle(list).gridTemplateColumns;
+      return columns !== "none" && columns.trim().split(/\s+/).length > 1;
     }
 
     function startSelectedDrag(event, id) {
-      event.stopPropagation();
       draggedSelectedId = id;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", String(id));
+      startRowDrag(event, id);
     }
 
     function hoverSelectedDrag(event, id) {
-      if (draggedSelectedId == null || draggedSelectedId === id) return;
+      if (draggedSelectedId == null) return;
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      var after = selectedDropSide(event);
-      if (!selectedDrop.value || selectedDrop.value.id !== id || selectedDrop.value.after !== after) {
-        selectedDrop.value = { id: id, after: after };
+      if (draggedSelectedId === id) { selectedDrop.value = null; return; }
+      var horizontal = selectedGridHasColumns(event);
+      var after = dropAfterMidpoint(event, horizontal);
+      if (!selectedDrop.value || selectedDrop.value.id !== id || selectedDrop.value.after !== after || selectedDrop.value.horizontal !== horizontal) {
+        selectedDrop.value = { id: id, after: after, horizontal: horizontal };
       }
     }
 
     function dropSelectedDrag(event, id) {
+      if (draggedSelectedId == null) return;
       event.preventDefault();
       event.stopPropagation();
-      if (draggedSelectedId != null) {
-        var next = moveKey(selectedIds.value, draggedSelectedId, id, selectedDropSide(event));
-        if (next.some(function(key, index) { return key !== selectedIds.value[index]; })) {
-          selectedIds.value = next;
-          syncSelection();
-        }
+      var next = moveKey(selectedIds.value, draggedSelectedId, id, dropAfterMidpoint(event, selectedGridHasColumns(event)));
+      if (next.some(function(key, index) { return key !== selectedIds.value[index]; })) {
+        selectedIds.value = next;
+        syncSelection();
       }
       draggedSelectedId = null;
       selectedDrop.value = null;
@@ -518,13 +711,14 @@ var LoraGallery = {
         enabledMap.value = {};
         selectedItems.value = {};
         sels.forEach(function(s) {
-          if (!s || s.id == null) return;
+          if (!s || s.id == null || removedModelIds.has(String(s.id))) return;
           ids.push(s.id);
           if (s.weight !== undefined) weights.value[s.id] = s.weight;
           enabledMap.value[s.id] = s.enabled !== false && (!data.enabled || data.enabled[s.id] !== false);
           if (s.name) selectedItems.value[s.id] = s;
         });
         selectedIds.value = ids;
+        cacheSelectedQuickItems();
         return true;
       }
 
@@ -535,6 +729,10 @@ var LoraGallery = {
           var data = JSON.parse(widget.value);
           if (!applySelectionData(data)) return false;
           var sels = data.selections || data;
+          if (sels.some(function(selection) { return selection && removedModelIds.has(String(selection.id)); })) {
+            syncSelection();
+            return true;
+          }
           fetch("/lora_gallery/cache_selection", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -557,7 +755,10 @@ var LoraGallery = {
       fetch("/lora_gallery/cache_selection?node_id=" + encodeURIComponent(nodeId))
         .then(function(r) { return r.json(); })
         .then(function(d) {
-          if (d.success && Array.isArray(d.selections)) applySelectionData(d);
+          if (d.success && Array.isArray(d.selections)) {
+            applySelectionData(d);
+            if (d.selections.some(function(selection) { return selection && removedModelIds.has(String(selection.id)); })) syncSelection();
+          }
         }).catch(function() {});
     }
 
@@ -586,6 +787,7 @@ var LoraGallery = {
       showDetails.value = true;
       fetchJson("/lora_gallery/model_details?id=" + encodeURIComponent(item.id), civitaiRequestOptions())
         .then(function(d) {
+          if (destroyed || removedModelIds.has(String(item.id))) return;
           detailsLoading.value = false;
           if (!d.success) {
             detailsError.value = d.error || "读取模型信息失败";
@@ -619,7 +821,7 @@ var LoraGallery = {
     var batchFillTotal = ref(0);
 
     function runBatchFillCovers() {
-      if (batchFilling.value) return;
+      if (batchFilling.value || managerPaused) return;
       var targets = items.value.filter(function(it) { return it && !it.hasPreview; }).map(function(it) { return it.id; });
       if (!targets.length) return;
       batchFilling.value = true;
@@ -627,7 +829,7 @@ var LoraGallery = {
       batchFillTotal.value = targets.length;
 
       function step(index) {
-        if (index >= targets.length || destroyed) {
+        if (index >= targets.length || destroyed || managerPaused) {
           batchFilling.value = false;
           return;
         }
@@ -671,6 +873,7 @@ var LoraGallery = {
       fetch("/lora_gallery/civitai_info?id=" + encodeURIComponent(id), civitaiRequestOptions())
         .then(function(r) { return r.json(); })
         .then(function(d) {
+          if (destroyed || removedModelIds.has(String(id))) return;
           if (d.success) {
             var words = Array.isArray(d.apiWords) ? d.apiWords : [];
             if (words.length > 0) civitaiWords.value[id] = words;
@@ -706,9 +909,11 @@ var LoraGallery = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: id, image_url: imageUrl, api_key: apiKey.value })
       }).then(function(r) { return r.json(); }).then(function(d) {
+        if (destroyed || removedModelIds.has(String(id))) return;
         if (d.success) {
-          var it = items.value.find(function(x) { return x.id === id; });
-          if (it) it.hasPreview = true;
+          [selectedItems.value[id], items.value.find(function(x) { return x.id === id; })].forEach(function(it) {
+            if (it) it.hasPreview = true;
+          });
           thumbRevision.value[id] = String(Date.now());
           thumbRevision.value = Object.assign({}, thumbRevision.value);
         } else {
@@ -736,9 +941,11 @@ var LoraGallery = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: target.id, words: target.words })
       }).then(function(r) { return r.json(); }).then(function(d) {
+        if (destroyed || removedModelIds.has(String(target.id))) return;
         if (d.success) {
-          var item = items.value.find(function(it) { return it.id === target.id; });
-          if (item) item.triggerWords = d.triggerWords || target.words;
+          [selectedItems.value[target.id], items.value.find(function(it) { return it.id === target.id; })].forEach(function(item) {
+            if (item) item.triggerWords = d.triggerWords || target.words;
+          });
           civitaiWords.value[target.id] = target.words;
           closeTriggerEditor();
         } else {
@@ -748,22 +955,24 @@ var LoraGallery = {
     }
 
     function downloadPreview(id, silent) {
+      if (removedModelIds.has(String(id)) || managerPaused) return Promise.resolve({ success: false, error: "模型管理中或模型已移除" });
       var request = silent ? queueAutoPreviewRequest(id, apiKey.value) : fetch("/lora_gallery/download_preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: id, api_key: apiKey.value })
       }).then(function(r) { return r.json(); });
       return request.then(function(d) {
+        if (destroyed || removedModelIds.has(String(id))) return d;
         if (d.success) {
-          var item = items.value.find(function(it) { return it.id === id; });
-          if (item) {
+          [selectedItems.value[id], items.value.find(function(it) { return it.id === id; })].forEach(function(item) {
+            if (!item) return;
             item.hasPreview = d.hasPreview !== false;
             item.hasModelInfo = !!d.hasModelInfo;
             if (d.civitaiId) item.civitaiId = String(d.civitaiId);
             if (d.civitaiUrl) item.civitaiUrl = d.civitaiUrl;
-            if (Array.isArray(d.triggerWords) && d.triggerWords.length) {
-              civitaiWords.value[id] = d.triggerWords;
-            }
+          });
+          if (Array.isArray(d.triggerWords) && d.triggerWords.length) {
+            civitaiWords.value[id] = d.triggerWords;
           }
           thumbRevision.value[id] = String(Date.now());
           thumbRevision.value = Object.assign({}, thumbRevision.value);
@@ -819,6 +1028,26 @@ var LoraGallery = {
     }
 
     props.node._eagleRestoreSplitLayout = restoreSplitLayout;
+
+    function normalizePreviewScale(value) {
+      var number = Number(value);
+      return Number.isFinite(number) && number > 0 ? Math.max(70, Math.min(180, Math.round(number / 5) * 5)) : 100;
+    }
+
+    function restorePreviewScale() {
+      previewScale.value = normalizePreviewScale(props.node.properties?.eagle_lora_preview_scale);
+    }
+
+    function setPreviewScale(value, notifyGraph) {
+      previewScale.value = normalizePreviewScale(value);
+      props.node.properties = props.node.properties || {};
+      props.node.properties.eagle_lora_preview_scale = previewScale.value;
+      props.node.setDirtyCanvas?.(true, true);
+      if (notifyGraph) props.node.graph?.change?.();
+    }
+
+    props.node._eagleRestorePreviewScale = restorePreviewScale;
+    restorePreviewScale();
 
     function makePointerDragHandler(axis, refVar, getBounds, invert) {
       return function(e) {
@@ -902,6 +1131,7 @@ var LoraGallery = {
     }
 
     onMounted(function() {
+      window.addEventListener(modelsDeletedEvent, onModelsDeleted);
       readApiKeyFromWidget();
       readManualTriggersFromWidget();
       stopVisibleLoad = loadGalleryWhenVisible(rootElRef, function() {
@@ -924,6 +1154,9 @@ var LoraGallery = {
 
     onBeforeUnmount(function() {
       destroyed = true;
+      cancelSearchTimer();
+      modelManager.dispose();
+      window.removeEventListener(modelsDeletedEvent, onModelsDeleted);
       stopVisibleLoad?.();
       stopAutoEnrichment?.();
       stopAutoEnrichment = null;
@@ -934,10 +1167,35 @@ var LoraGallery = {
       if (documentClickHandler) document.removeEventListener("click", documentClickHandler);
       if (props.node._eagleRestoreUiState === restoreSelection) delete props.node._eagleRestoreUiState;
       if (props.node._eagleRestoreSplitLayout === restoreSplitLayout) delete props.node._eagleRestoreSplitLayout;
+      if (props.node._eagleRestorePreviewScale === restorePreviewScale) delete props.node._eagleRestorePreviewScale;
     });
 
+    function renderCardFolder(item) {
+      var trail = item.folderId !== "_all" && folderTrails.value.get(item.folderId);
+      var folderPath = String(item.folderPath || "").split(/[\\/]+/).filter(Boolean);
+      var label = trail ? trail.map(function(folder) { return folder.name; }).join(" › ") : folderPath.join(" › ") || "根目录";
+      var contents = [galleryIcon("folder"), h("span", { class: "lg-card-folder-label" }, label)];
+      if (!trail?.length) return h("div", { class: "lg-card-folder", title: label }, contents);
+
+      var actionLabel = "定位到文件夹：" + label;
+      return h("button", {
+        class: "lg-card-folder", type: "button", title: actionLabel, "aria-label": actionLabel,
+        onClick: function(e) {
+          e.stopPropagation();
+          revealParents.value = trail.slice(0, -1);
+          onFolder(trail[trail.length - 1], true);
+          nextTick(function() {
+            rootElRef?.querySelector(".lg-side .ft-r.sel")?.scrollIntoView({ block: "nearest" });
+          });
+        },
+      }, contents);
+    }
+
     return function() {
-      var gridCards = items.value.map(function(item) {
+      var visibleItems = selectedOnly.value ? selectedIds.value.map(function(id) {
+        return selectedItems.value[id] || items.value.find(function(item) { return item.id === id; }) || { id: id, name: String(id) };
+      }) : items.value;
+      var gridCards = visibleItems.map(function(item) {
         var sel = selectedIds.value.indexOf(item.id) >= 0;
         var cardWords = (civitaiWords.value[item.id] && civitaiWords.value[item.id].length) ? civitaiWords.value[item.id] : (item.triggerWords || []);
         return h("div", {
@@ -946,18 +1204,34 @@ var LoraGallery = {
           onClick: function() { toggleSelect(item); },
           onContextmenu: function(e) { e.preventDefault(); e.stopPropagation(); openDetails(item); }
         }, [
-          h("div", { class: "lg-img-box" }, [
-            h("img", { src: thumbUrl(item.id), class: "lg-img", loading: "lazy", decoding: "async", onError: function(e) {
+          h("div", { class: "lg-img-box", style: { "--lg-preview-aspect": previewAspects[item.id] || null } }, [
+            h("img", { src: thumbUrl(item.id), class: "lg-img", loading: "lazy", decoding: "async", onLoad: function(e) {
+              if (removedModelIds.has(String(item.id))) return;
+              var image = e.currentTarget;
+              if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+                // Follow the cover's shape while keeping extreme panoramas or
+                // long strips from dominating a resized gallery.
+                var aspect = Math.max(2 / 3, Math.min(3 / 2, image.naturalWidth / image.naturalHeight));
+                previewAspects[item.id] = aspect;
+                image.parentElement.style.setProperty("--lg-preview-aspect", String(aspect));
+              }
+            }, onError: function(e) {
               if (e.target._err) return;
               e.target._err = true;
               e.target.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128'%3E%3Crect width='128' height='128' fill='%231a1a24'/%3E%3Ctext x='64' y='67' text-anchor='middle' fill='%23555' font-size='10'%3E无预览%3C/text%3E%3C/svg%3E";
             }}),
             h("div", { class: "lg-size-badge" }, formatSize(item.size)),
             h("button", { class: "lg-edit-btn", title: "编辑触发词", onClick: function(e) { e.stopPropagation(); openTriggerEditor(item); } }, "T"),
+            h("button", {
+              class: "lg-delete-model lg-delete-model-btn", type: "button", title: "删除模型与关联文件",
+              "aria-label": "删除模型 " + item.name,
+              onClick: function(e) { e.stopPropagation(); void modelManager.previewDelete(item); }
+            }, "删除"),
             !item.hasPreview ? h("button", { class: "lg-dl-btn", title: "从 civitai.red 识别并获取封面", onClick: function(e) { e.stopPropagation(); downloadPreview(item.id); } }, "⬇") : null
           ]),
           h("div", { class: "lg-card-info" }, [
             h("div", { class: "lg-name", title: item.name }, item.name),
+            !selectedOnly.value && query.value.trim() ? renderCardFolder(item) : null,
             h("div", { class: "lg-card-meta" }, [
               h("div", { class: "lg-card-trigger", title: cardWords.join(", ") }, cardWords.length ? cardWords.join(", ") : "未设置触发词"),
               h("button", { class: "lg-civ-btn", title: "读取 civitai.red 模型信息", onClick: function(e) { e.stopPropagation(); openDetails(item); } }, "Civitai")
@@ -967,7 +1241,7 @@ var LoraGallery = {
         ]);
       });
 
-      if (loading.value) {
+      if (loading.value && !selectedOnly.value) {
         gridCards.push(h("div", { class: "lg-loading", key: "_loader" }, "加载中..."));
       }
 
@@ -980,10 +1254,13 @@ var LoraGallery = {
         var drop = selectedDrop.value && selectedDrop.value.id === id ? selectedDrop.value : null;
         selectedList.push(h("div", {
           class: "lg-sel-item" + (enabled ? " enabled" : " disabled") +
-            (drop ? (drop.after ? " drop-after" : " drop-before") : ""), key: id,
+            (drop ? (drop.after ? " drop-after" : " drop-before") + (drop.horizontal ? " drop-horizontal" : "") : ""), key: id,
           title: enabled ? "已启用；点击条目临时忽略此 LoRA" : "已忽略；点击条目重新启用此 LoRA",
           onClick: function() { toggleEnabled(id); },
           onDragover: function(event) { hoverSelectedDrag(event, id); },
+          onDragleave: function(event) {
+            if (selectedDrop.value?.id === id && !event.currentTarget.contains(event.relatedTarget)) selectedDrop.value = null;
+          },
           onDrop: function(event) { dropSelectedDrag(event, id); }
         }, [
           h("span", {
@@ -991,6 +1268,7 @@ var LoraGallery = {
             title: "拖动调整 LoRA 应用顺序；方向键也可调整",
             "aria-label": "调整 " + item.name + " 的顺序",
             onClick: function(event) { event.stopPropagation(); },
+            onPointerdown: function(event) { if (event.button === 0) event.stopPropagation(); },
             onDragstart: function(event) { startSelectedDrag(event, id); },
             onDragend: function() { draggedSelectedId = null; selectedDrop.value = null; },
             onKeydown: function(event) {
@@ -1057,7 +1335,15 @@ var LoraGallery = {
           class: "lg-quick-model" + (selected ? " selected" : ""),
           title: item.folderPath ? item.folderPath + "/" + item.fileName : item.fileName,
           onMouseenter: function() { quickHoverItem.value = item; },
-          onClick: function(e) { e.stopPropagation(); addQuickItem(item); }
+          onClick: function(e) {
+            e.stopPropagation();
+            if (e.detail < 2) addQuickItem(item);
+          },
+          onDblclick: function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (selectedIds.value.includes(item.id)) removeSelected(item.id);
+          }
         }, [
           h("span", { class: "lg-quick-file-icon" }, "L"),
           h("span", { class: "lg-quick-model-name" }, item.name),
@@ -1156,7 +1442,10 @@ var LoraGallery = {
       ]) : null;
 
       var quickPicker = h("div", { class: "lg-quick-wrap", onClick: function(e) { e.stopPropagation(); } }, [
-        h("button", { class: "lg-btn lg-quick-toggle", onClick: toggleQuickPicker }, "▾ LoRA 模型树"),
+        galleryIconButton("tree", "LoRA 模型树", {
+          class: ["lg-quick-toggle", { on: showQuickPicker.value }],
+          "aria-expanded": showQuickPicker.value, onClick: toggleQuickPicker,
+        }),
         showQuickPicker.value ? h("div", { class: "lg-quick-popup" }, [
           h("div", { class: "lg-quick-head" }, [
             h("input", {
@@ -1168,7 +1457,7 @@ var LoraGallery = {
             }),
             h("button", { class: "lg-btn", title: "重新读取模型目录", onClick: function(e) { e.stopPropagation(); loadQuickItems(true); } }, "刷新")
           ]),
-          h("div", { class: "lg-quick-summary" }, "共 " + quickItems.value.length + " 个模型 · 点击模型直接加入右侧列表"),
+          h("div", { class: "lg-quick-summary" }, "共 " + quickItems.value.length + " 个模型 · 单击添加 · 双击取消"),
           quickBreadcrumb,
           h("div", { class: "lg-quick-browser" }, [
             h("div", { class: "lg-quick-columns" }, Array.isArray(quickPickerBody) ? quickPickerBody : [quickPickerBody]),
@@ -1178,7 +1467,7 @@ var LoraGallery = {
       ]);
 
       function onScroll(e) {
-        if (!hasMore.value || loading.value) return;
+        if (selectedOnly.value || !hasMore.value || loading.value) return;
         var el = e.target;
         if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) loadMore();
       }
@@ -1256,6 +1545,7 @@ var LoraGallery = {
             h("div", { class: "lg-modal-ft" }, [
               detailsData.value && detailsData.value.civitai && detailsData.value.civitai.url ? h("button", { class: "lg-btn lg-btn-primary", onClick: function() { openCivitai(detailsData.value.civitai.url); } }, "打开 civitai.red") : null,
               h("button", { class: "lg-btn", onClick: function() { openTriggerEditor(detailsTarget.value); closeDetails(); } }, "编辑触发词"),
+              h("button", { class: "lg-btn", onClick: function() { void modelManager.previewDelete(detailsTarget.value); } }, "删除模型与关联文件"),
               h("button", { class: "lg-btn", onClick: closeDetails }, "关闭")
             ])
           ])
@@ -1367,62 +1657,115 @@ var LoraGallery = {
             title: "拖拽调整宽度"
           }),
           h("div", { class: "lg-folder-hd" }, [
-            h("input", { class: "lg-folder-srch", type: "text", value: folderQuery.value, placeholder: "搜索文件夹...",
+            h("input", { class: "lg-folder-srch", type: "text", value: folderQuery.value, disabled: selectedOnly.value, placeholder: "搜索文件夹...",
               onInput: function(e) { folderQuery.value = e.target.value; }
             })
           ]),
-          h(FolderTree, { folders: folders.value, selectedId: folderId.value, onSelect: onFolder, query: folderQuery.value })
+          h(FolderTree, {
+            folders: folders.value, selectedId: folderId.value, onSelect: onFolder, query: folderQuery.value,
+            revealParents: revealParents.value,
+          })
         ]),
         h("div", { class: "lg-main" }, [
-          items.value.length === 0 && !loading.value ? h("div", { class: "lg-empty" }, "未找到 LoRA") :
-            h("div", { class: "lg-grid", onScroll: onScroll }, gridCards)
+          h("div", { class: "lg-grid-tools" }, [
+            h("div", { class: "lg-preview-scale", role: "group", "aria-label": "缩略图大小" }, [
+              h("span", { class: "lg-preview-scale-label" }, "缩略图"),
+              h("input", {
+                class: "lg-preview-scale-range", type: "range", min: 70, max: 180, step: 5,
+                value: previewScale.value, "aria-label": "缩略图大小", "aria-valuetext": previewScale.value + "%",
+                title: "调整预览卡片大小，图片保持原比例",
+                onPointerdown: function(e) { e.stopPropagation(); },
+                onKeydown: function(e) { e.stopPropagation(); },
+                onInput: function(e) { setPreviewScale(e.target.value, false); },
+                onChange: function(e) { setPreviewScale(e.target.value, true); }
+              }),
+              h("output", { class: "lg-preview-scale-value" }, previewScale.value + "%"),
+              h("button", {
+                class: "lg-preview-scale-reset", type: "button", disabled: previewScale.value === 100,
+                title: "恢复默认大小（100%）", "aria-label": "恢复默认缩略图大小",
+                onClick: function() { setPreviewScale(100, true); }
+              }, "↺"),
+            ]),
+            h("div", { class: "lg-grid-controls", role: "group", "aria-label": "排序与筛选" }, [
+              h("select", {
+                class: "lg-sel", value: sortBy.value, disabled: selectedOnly.value, title: "排序方式", "aria-label": "排序方式",
+                onChange: function(e) { sortBy.value = e.target.value; doSearch(); },
+              }, [
+                h("option", { value: "name" }, "按名称"),
+                h("option", { value: "modified" }, "按修改时间"),
+                h("option", { value: "size" }, "按大小")
+              ]),
+              galleryIconButton(sortDir.value === "asc" ? "ascending" : "descending", sortDir.value === "asc" ? "升序" : "降序", {
+                class: "lg-sort-direction", disabled: selectedOnly.value,
+                onClick: function() { sortDir.value = sortDir.value === "asc" ? "desc" : "asc"; doSearch(); },
+              }),
+              h("button", {
+                class: "lg-btn lg-selected-only" + (selectedOnly.value ? " active on" : ""), type: "button",
+                "aria-pressed": String(selectedOnly.value),
+                title: "查看全部已选 LoRA（含已忽略项），不受文件夹和搜索限制；关闭后恢复浏览",
+                onClick: function() { setSelectedOnly(!selectedOnly.value); }
+              }, "仅看已选")
+            ]),
+          ]),
+          visibleItems.length === 0 && (selectedOnly.value || !loading.value) ? h("div", { class: "lg-empty" }, selectedOnly.value ? "暂无已选 LoRA" : "未找到 LoRA") :
+            h("div", { class: "lg-grid", style: { "--lg-card-scale": previewScale.value / 100 }, onScroll: onScroll }, gridCards)
         ]),
         selectedPanel
       ];
 
       return h("div", { class: "lg-root", ref: function(el) { rootElRef = el; } }, [
         h("div", { class: "lg-bar" }, [
-          h("input", { class: "lg-srch", type: "text", value: query.value, placeholder: "搜索 LoRA...",
-            onInput: function(e) { query.value = e.target.value; },
-            onKeyup: function(e) { if (e.key === "Enter") doSearch(); }
-          }),
-          h("button", { class: "lg-btn lg-btn-primary", onClick: doSearch }, "搜索"),
-          quickPicker,
-          h("button", {
-            class: "lg-btn lg-collapse-btn" + (galleryCollapsed.value ? " active" : ""),
-            title: galleryCollapsed.value ? "重新加载缩略图画廊" : "卸载缩略图并暂停自动补封面",
-            onClick: function() { setGalleryCollapsed(!galleryCollapsed.value); }
-          }, galleryCollapsed.value ? "展开画廊" : "折叠画廊"),
-          h("select", { class: "lg-sel", value: sortBy.value, onChange: function(e) { sortBy.value = e.target.value; doSearch(); } }, [
-            h("option", { value: "name" }, "按名称"),
-            h("option", { value: "modified" }, "按修改时间"),
-            h("option", { value: "size" }, "按大小")
+          h("div", { class: "lg-search-field" }, [
+            h("input", {
+              class: "lg-srch", type: "text", value: query.value, disabled: selectedOnly.value,
+              placeholder: "搜索 LoRA...", "aria-label": "搜索 LoRA",
+              onInput: onSearchInput, onKeydown: onSearchKeydown,
+              onCompositionstart: onSearchCompositionStart, onCompositionend: onSearchCompositionEnd,
+            }),
+            query.value && !selectedOnly.value ? galleryIconButton("clear", "清除搜索", {
+              class: "lg-search-clear",
+              onClick: function() {
+                clearSearch();
+                rootElRef?.querySelector(".lg-srch")?.focus();
+              },
+            }) : null,
           ]),
-          h("button", { class: "lg-btn", onClick: function() { sortDir.value = sortDir.value === "asc" ? "desc" : "asc"; doSearch(); } }, sortDir.value === "asc" ? "升序" : "降序"),
-          h("button", { class: "lg-btn", onClick: function() {
-            fetch("/lora_gallery/clear_cache", {method:"POST"}).then(function() {
-              autoEnrichment.refresh();
-              quickLoaded = false;
-              quickItems.value = [];
-              loadFolders();
-              if (showQuickPicker.value) loadQuickItems(true);
-              if (!galleryCollapsed.value) doSearch();
-            });
-          } }, "刷新缓存"),
-          h("button", { class: "lg-btn", onClick: clearSelection }, "清除选择"),
-          h("button", {
-            class: "lg-btn",
-            disabled: batchFilling.value,
-            title: "立即为所有没有封面的模型批量获取 civitai.red 封面（不受折叠状态影响）",
-            onClick: runBatchFillCovers
-          }, batchFilling.value ? ("补全中 " + batchFillDone.value + "/" + batchFillTotal.value) : "补全无封面"),
-          h("button", { class: "lg-btn", onClick: function() { showSettings.value = true; } }, "设置")
+          h("div", { class: "lg-bar-actions", role: "group", "aria-label": "画廊工具" }, [
+            quickPicker,
+            galleryIconButton("duplicates", "模型查重", { class: "lg-model-manager", onClick: modelManager.openScan }),
+            galleryIconButton(galleryCollapsed.value ? "expand" : "collapse", galleryCollapsed.value ? "展开画廊" : "折叠画廊", {
+              class: "lg-collapse-btn" + (galleryCollapsed.value ? " active on" : ""),
+              "aria-expanded": !galleryCollapsed.value,
+              onClick: function() { setGalleryCollapsed(!galleryCollapsed.value); },
+            }),
+            galleryIconButton("refresh", "刷新缓存", {
+              onClick: function() {
+                fetch("/lora_gallery/clear_cache", {method:"POST"}).then(function() {
+                  autoEnrichment.refresh();
+                  quickLoaded = false;
+                  quickItems.value = [];
+                  loadFolders();
+                  if (showQuickPicker.value) loadQuickItems(true);
+                  if (!galleryCollapsed.value) doSearch();
+                });
+              },
+            }),
+            galleryIconButton("clearSelection", "清除选择", { onClick: clearSelection }),
+            galleryIconButton("cover", "补全无封面", {
+              disabled: batchFilling.value, title: "为当前列表中没有封面的模型补全封面",
+              onClick: runBatchFillCovers,
+            }),
+            galleryIconButton("settings", "设置", { onClick: function() { showSettings.value = true; } }),
+            batchFilling.value ? h("span", { class: "lg-cover-progress", role: "status" },
+              "补全中 " + batchFillDone.value + "/" + batchFillTotal.value) : null,
+          ]),
         ]),
 
         h("div", { class: "lg-body" + (galleryCollapsed.value ? " collapsed" : "") }, galleryBody),
         settingsModal,
         triggerEditorModal,
-        detailsModal
+        detailsModal,
+        modelManager.render()
       ]);
     };
   }
@@ -1432,16 +1775,26 @@ var LoraGallery = {
 // CSS
 // ============================================================
 var CSS = [
+  LORA_MODEL_MANAGER_CSS,
   ".lg-root{position:relative;display:flex;flex-direction:column;width:100%;min-width:0;height:100%;box-sizing:border-box;background:#121216;color:#bbb;font:13px/1.5 system-ui;overflow:hidden;border-radius:0 0 8px 8px}",
   ".lg-bar{position:relative;display:flex;gap:6px;padding:6px 8px;background:#1a1a22;border-bottom:1px solid #2a2a32;align-items:center;flex-wrap:wrap;z-index:30}",
-  ".lg-srch{flex:1;min-width:100px;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:12px}",
+  ".lg-bar-actions{display:flex;align-items:center;flex-wrap:wrap;gap:5px;max-width:100%}",
+  ".lg-cover-progress{white-space:nowrap;font-size:11px;color:#aeb7c8}",
+  ".lg-search-field{position:relative;flex:1 1 130px;min-width:0}",
+  ".lg-srch{width:100%;box-sizing:border-box;padding:5px 34px 5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:12px}",
   ".lg-srch:focus{outline:none;border-color:#4a7de0}",
   ".lg-sel{padding:5px 6px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;cursor:pointer}",
   ".lg-btn{padding:5px 12px;border:1px solid #333;border-radius:6px;background:#1c1c26;color:#c8c8cc;font-size:11px;cursor:pointer;transition:all .2s}",
   ".lg-btn:hover{background:#2a2a36;border-color:#4a7de0;color:#fff}",
+  ".lg-icon-btn{display:inline-grid;flex:0 0 28px;width:28px;height:28px;padding:0;box-sizing:border-box;place-items:center}",
+  ".lg-icon-btn:hover:enabled{filter:brightness(1.18)}",
+  ".lg-icon-btn:disabled{opacity:.5;cursor:default}",
+  ".lg-icon-btn:focus-visible,.lg-card-folder:focus-visible{outline:1px solid #8eb6ff;outline-offset:-2px}",
+  ".lg-icon{width:16px;height:16px;flex-shrink:0;pointer-events:none}",
+  ".lg-search-field .lg-search-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:22px;height:22px}",
   ".lg-btn-primary{background:#2a4a8a;border-color:#4a7de0;color:#fff}",
   ".lg-btn-primary:hover{background:#3a5a9a;border-color:#5a8df0}",
-  ".lg-collapse-btn.active{background:#254d3a;border-color:#49a775;color:#d9ffea}",
+  ".lg-collapse-btn.active,.lg-selected-only.active{background:#254d3a;border-color:#49a775;color:#d9ffea}",
   ".lg-quick-wrap{position:static;display:inline-flex;flex-shrink:0}",
   ".lg-quick-toggle{white-space:nowrap;border-color:#405b8c;color:#dbe7ff}",
   ".lg-quick-popup{position:absolute;top:calc(100% + 6px);left:8px;right:8px;width:auto;height:min(520px,70vh);display:flex;flex-direction:column;background:#15151d;border:1px solid #3a4252;border-radius:8px;box-shadow:0 16px 42px rgba(0,0,0,.65);overflow:hidden;z-index:200}",
@@ -1492,19 +1845,30 @@ var CSS = [
   ".lg-folder-srch{width:100%;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;box-sizing:border-box}",
   ".lg-folder-srch:focus{outline:none;border-color:#4a7de0}",
   ".lg-main{flex:1 1 auto;display:flex;flex-direction:column;overflow:hidden;min-width:180px;background:#0f0f14;min-height:0}",
-  ".lg-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:224px;gap:8px;padding:10px;overflow-y:auto;flex:1;width:100%;box-sizing:border-box;align-content:start;min-height:0}",
+  ".lg-grid-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;flex:0 0 auto;min-width:0;padding:6px 8px;border-bottom:1px solid #2a2a32}",
+  ".lg-preview-scale{display:flex;align-items:center;gap:5px;flex:1 1 166px;min-width:0;color:#aeb7c8;font-size:11px}",
+  ".lg-grid-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:5px;margin-left:auto;max-width:100%}",
+  ".lg-selected-only{white-space:nowrap;flex:0 0 auto}",
+  ".lg-preview-scale-label{flex:0 0 auto;white-space:nowrap}",
+  ".lg-preview-scale-range{flex:1 1 110px;min-width:30px;max-width:160px;margin:0;accent-color:#6495ed;cursor:pointer}",
+  ".lg-preview-scale-value{flex:0 0 34px;text-align:right;font-variant-numeric:tabular-nums}",
+  ".lg-preview-scale-reset{flex:0 0 24px;width:24px;padding:0;border:1px solid #3b4352;border-radius:4px;background:#1c1c26;color:#c8c8cc;font-size:16px;line-height:22px;cursor:pointer}",
+  ".lg-preview-scale-reset:disabled{opacity:.4;cursor:default}",
+  // At 100%, four previews share the available width after the three 8px gaps.
+  // Narrow panes reduce the count; the existing size slider scales this base.
+  ".lg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(max(90px,calc((100% - 24px) / 4)) * var(--lg-card-scale,1))),1fr));grid-auto-rows:min-content;gap:8px;padding:10px;overflow-y:auto;flex:1;width:100%;box-sizing:border-box;align-content:start;align-items:start;min-height:0}",
   ".lg-grid::-webkit-scrollbar{width:8px}",
   ".lg-grid::-webkit-scrollbar-track{background:transparent}",
   ".lg-grid::-webkit-scrollbar-thumb{background:#3a3a45;border-radius:4px}",
   ".lg-grid::-webkit-scrollbar-thumb:hover{background:#4a4a55}",
   ".lg-empty{display:flex;align-items:center;justify-content:center;height:100%;color:#555;font-size:14px}",
   ".lg-loading{grid-column:1/-1;padding:30px;color:#777;text-align:center}",
-  ".lg-card{position:relative;width:100%;min-width:0;height:224px;box-sizing:border-box;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}",
+  ".lg-card{position:relative;width:100%;min-width:0;height:auto;box-sizing:border-box;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}",
   ".lg-card:hover{border-color:#4a7de0;box-shadow:0 5px 14px rgba(0,0,0,0.42);z-index:10}",
   ".lg-card.sel{border-color:#4a7de0;background:#1e2a40;box-shadow:inset 0 0 0 2px #4a7de0}",
-  ".lg-img-box{position:relative;width:100%;height:164px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}",
-  ".lg-img{width:100%;height:100%;object-fit:cover;display:block;background:#111}",
-  ".lg-card-info{position:relative;min-width:0;flex:1;background:#16161e;overflow:hidden}",
+  ".lg-img-box{position:relative;width:100%;height:auto;aspect-ratio:var(--lg-preview-aspect,3/4);display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}",
+  ".lg-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;background:#111}",
+  ".lg-card-info{position:relative;min-width:0;flex:0 0 auto;min-height:48px;background:#16161e;overflow:hidden}",
   ".lg-card-meta{display:flex;align-items:center;gap:5px;min-width:0;padding:0 5px 5px}",
   ".lg-civ-btn{position:static;flex:0 0 auto;height:18px;padding:0 6px;border-radius:4px;border:1px solid rgba(90,145,255,.5);background:rgba(38,76,145,.82);color:#dce8ff;font-size:9px;font-weight:600;cursor:pointer;z-index:7;opacity:.86;transition:opacity .15s,background .15s}",
   ".lg-civ-btn:hover{opacity:1;background:#315ca5}",
@@ -1513,6 +1877,11 @@ var CSS = [
   ".lg-edit-btn{position:absolute;top:6px;left:6px;width:22px;height:22px;border-radius:4px;border:none;background:rgba(120,80,200,0.9);color:#fff;font-size:10px;font-weight:bold;cursor:pointer;z-index:5;opacity:0;transition:opacity .2s}",
   ".lg-card:hover .lg-edit-btn{opacity:1}",
   ".lg-name{padding:5px 6px 1px;font-size:11px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+  ".lg-card-folder{display:flex;align-items:center;gap:4px;width:calc(100% - 10px);min-width:0;margin:0 5px 3px;padding:1px 2px;box-sizing:border-box;background:transparent;border:0;color:#a0b3d0;text-align:left;font:10px/1.4 system-ui}",
+  ".lg-card-folder .lg-icon{width:12px;height:12px}",
+  ".lg-card-folder-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+  "button.lg-card-folder{cursor:pointer}",
+  "button.lg-card-folder:hover{color:#d5e6ff;text-decoration:underline}",
   ".lg-card-trigger{flex:1 1 auto;min-width:0;color:#7f8796;font-size:9px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal}",
   ".lg-size-badge{position:absolute;top:6px;right:6px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(0,0,0,0.65);color:#ddd;font-size:9px;font-weight:600;pointer-events:none}",
   ".lg-check{position:absolute;inset:0;background:rgba(74,125,224,0.25);display:flex;align-items:center;justify-content:center;z-index:6;pointer-events:none;animation:checkPop .2s cubic-bezier(0.175, 0.885, 0.32, 1.275)}",
@@ -1532,11 +1901,14 @@ var CSS = [
   ".lg-sel-list{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px;min-height:0}",
   ".lg-selected-full .lg-sel-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));grid-auto-rows:min-content;align-content:start;padding:12px;gap:10px}",
   ".lg-sel-item{display:flex;align-items:center;gap:8px;padding:6px;background:#1a1a24;border-radius:6px;border:1px solid #2a2a32;cursor:pointer;transition:background .15s,border-color .15s,opacity .15s}",
-  ".lg-sel-item.drop-before{box-shadow:inset 0 3px #78aaff}",
-  ".lg-sel-item.drop-after{box-shadow:inset 0 -3px #78aaff}",
-  ".lg-sel-handle{flex:0 0 13px;cursor:grab;color:#9bb5dc;font-size:12px;line-height:1;user-select:none;touch-action:none}",
+  ".lg-sel-handle{flex:0 0 22px;align-self:stretch;display:grid;place-items:center;cursor:grab;color:#9bb5dc;font-size:12px;line-height:1;user-select:none;touch-action:none}",
+  ".lg-sel-handle:focus-visible{outline:2px solid #78aaff;border-radius:3px}",
   ".lg-sel-handle:active{cursor:grabbing}",
   ".lg-sel-item.enabled{border-color:#3b73d1;background:#223554;box-shadow:inset 3px 0 #4a86eb}",
+  ".lg-sel-item.drop-before{box-shadow:inset 0 3px #78aaff}",
+  ".lg-sel-item.drop-after{box-shadow:inset 0 -3px #78aaff}",
+  ".lg-sel-item.drop-horizontal.drop-before{box-shadow:inset 3px 0 #78aaff}",
+  ".lg-sel-item.drop-horizontal.drop-after{box-shadow:inset -3px 0 #78aaff}",
   ".lg-sel-item.enabled:hover{background:#294266;border-color:#5593ef}",
   ".lg-sel-item.disabled{opacity:.58;border-style:dashed;background:#14141a}",
   ".lg-sel-item.disabled:hover{opacity:.78;border-color:#596173}",
@@ -1758,6 +2130,7 @@ app.registerExtension({
         hideWidgets(nodeRef);
         if (nodeRef._lgApplyFrame) nodeRef._lgApplyFrame(nodeRef.size);
         nodeRef._eagleRestoreSplitLayout?.();
+        nodeRef._eagleRestorePreviewScale?.();
         nodeRef._eagleRestoreUiState?.();
       }, 0);
       setTimeout(function() { hideWidgets(nodeRef); }, 250);
@@ -1772,6 +2145,7 @@ app.registerExtension({
       this._lgApplyFrame = null;
       this._eagleRestoreUiState = null;
       this._eagleRestoreSplitLayout = null;
+      this._eagleRestorePreviewScale = null;
       if (onRemoved) onRemoved.apply(this, arguments);
     };
   }

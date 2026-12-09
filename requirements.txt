@@ -28,6 +28,10 @@ huggingface_hub>=0.20.0
 transformers>=4.35.0
 accelerate>=0.24.0
 
+# LoRA 画廊回收模型和关联文件
+pywin32; sys_platform == "win32"
+Send2Trash; sys_platform != "win32"
+
 # 可选：本地大模型节点加载 GGUF 量化模型（llama.cpp 模式）。
 # 未安装时加载器会明确报错，不阻塞 ComfyUI 启动；可参考 ComfyUI TE 整合包安装对应 wheel。
 # llama-cpp-python>=0.2.0

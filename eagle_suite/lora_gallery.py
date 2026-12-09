@@ -33,6 +33,7 @@ from PIL import Image, ImageOps
 
 from .route_registry import route
 from .logger import logger
+from .lora_model_manager import LoraModelManager, register_management_routes
 
 try:
     import aiohttp
@@ -59,13 +60,83 @@ def _path_is_within(path, root):
     except (ValueError, TypeError):
         return False
 
+
+def _has_complete_civitai_archive(item, archive):
+    """A sidecar belongs to this exact model file and contains model details."""
+    if not isinstance(archive, dict) or archive.get("_schema") != "eagle-suite.lora-civitai-archive.v1":
+        return False
+    file_info = archive.get("modelFile") or {}
+    civitai = archive.get("civitai") or {}
+    if not isinstance(file_info, dict) or not isinstance(civitai, dict):
+        return False
+    if not isinstance(civitai.get("model"), dict) or not civitai["model"]:
+        return False
+    if not isinstance(civitai.get("version"), dict) or not civitai["version"]:
+        return False
+    try:
+        return (
+            int(file_info.get("size", -1)) == int(item.get("size", -2))
+            and abs(float(file_info.get("modified", -1)) - float(item.get("modified", -2))) < 0.001
+        )
+    except (TypeError, ValueError):
+        return False
+
 # ── 全局缓存 ──────────────────────────────────────────────────────────────────
 _lora_scan_cache = {"data": None, "ts": 0.0, "lock": threading.Lock()}
+_lora_scan_build_lock = threading.Lock()
 _lora_selection_cache = {}  # node_id -> {selections: [...], weights: {...}}
 _civitai_cache = {"lock": threading.Lock(), "data": {}}
 _file_hash_cache = {"lock": threading.Lock(), "data": {}}
 _thumbnail_cache = {"lock": threading.Lock(), "data": {}}
 _preview_fail_cache = {"lock": threading.Lock(), "data": {}}
+_sidecar_cache = {"lock": threading.Lock(), "data": {}, "bytes": 0}
+
+
+def _invalidate_managed_loras(deleted_ids, recycled_paths):
+    """Invalidate derived disk data and remove only actually deleted selections."""
+    _clear_scan_cache()
+    for cache in (_civitai_cache, _file_hash_cache, _thumbnail_cache, _preview_fail_cache, _sidecar_cache):
+        with cache["lock"]:
+            cache["data"].clear()
+            if "bytes" in cache:
+                cache["bytes"] = 0
+    removed = set(deleted_ids)
+    with _lora_model_manager.lock:
+        for cached in _lora_selection_cache.values():
+            cached["selections"] = [entry for entry in cached.get("selections", [])
+                if str(entry.get("id", "") if isinstance(entry, dict) else entry) not in removed]
+            for name in ("weights", "enabled"):
+                cached[name] = {key: value for key, value in cached.get(name, {}).items() if str(key) not in removed}
+
+
+_lora_model_manager = LoraModelManager(lambda: _get_lora_dirs(), invalidate=_invalidate_managed_loras)
+register_management_routes(route, _lora_model_manager)
+
+
+def _read_sidecar_json(path):
+    """Avoid reparsing full Civitai archives on every directory cache refresh."""
+    stat = os.stat(path)
+    signature = (stat.st_mtime_ns, stat.st_size)
+    with _sidecar_cache["lock"]:
+        cached = _sidecar_cache["data"].get(path)
+        if cached and cached[0] == signature:
+            return cached[1]
+    with open(path, "r", encoding="utf-8") as file_obj:
+        data = json.load(file_obj)
+    with _sidecar_cache["lock"]:
+        cache = _sidecar_cache["data"]
+        previous = cache.pop(path, None)
+        if previous:
+            _sidecar_cache["bytes"] -= previous[2]
+        # Keep repeated scans fast without holding unbounded API responses in
+        # ComfyUI's RAM. Oversized archives still load, but are not retained.
+        if stat.st_size <= 8 * 1024 * 1024:
+            while cache and (len(cache) >= 2048 or _sidecar_cache["bytes"] + stat.st_size > 64 * 1024 * 1024):
+                old = cache.pop(next(iter(cache)))
+                _sidecar_cache["bytes"] -= old[2]
+            cache[path] = (signature, data, stat.st_size)
+            _sidecar_cache["bytes"] += stat.st_size
+    return data
 
 
 # ── 目录与扫描 ────────────────────────────────────────────────────────────────
@@ -79,6 +150,13 @@ def _get_lora_dirs() -> list:
 
 
 def _scan_loras() -> list:
+    # Folder/list/thumbnail requests from several gallery nodes can arrive at
+    # once. Only one thread should rebuild the shared directory snapshot.
+    with _lora_scan_build_lock:
+        return _scan_loras_locked()
+
+
+def _scan_loras_locked() -> list:
     """扫描所有 loras 目录，返回统一列表（带文件夹树结构）。"""
     now = time.time()
     with _lora_scan_cache["lock"]:
@@ -133,6 +211,9 @@ def _scan_loras() -> list:
                 civitai_url = ""
                 civitai_id = ""
                 civitai_version_id = ""
+                has_model_info = False
+                file_size = os.path.getsize(fp)
+                modified = os.path.getmtime(fp)
 
                 txt_path = os.path.splitext(fp)[0] + ".txt"
                 if os.path.isfile(txt_path):
@@ -155,9 +236,11 @@ def _scan_loras() -> list:
                 ), "")
                 if civitai_info_path:
                     try:
-                        with open(civitai_info_path, "r", encoding="utf-8") as jf:
-                            info = json.load(jf)
+                        info = _read_sidecar_json(civitai_info_path)
                         if isinstance(info, dict):
+                            has_model_info = _has_complete_civitai_archive(
+                                {"size": file_size, "modified": modified}, info
+                            )
                             # Eagle Suite 完整归档格式：保留完整模型与版本响应，同时提供扁平关键字段。
                             archived_civitai = info.get("civitai") if isinstance(info.get("civitai"), dict) else {}
                             archived_version = archived_civitai.get("version") if isinstance(archived_civitai.get("version"), dict) else {}
@@ -212,8 +295,10 @@ def _scan_loras() -> list:
                     "civitaiId": civitai_id,
                     "civitaiVersionId": civitai_version_id,
                     "civitaiUrl": civitai_url,
-                    "size": os.path.getsize(fp),
-                    "modified": os.path.getmtime(fp),
+                    "hasModelInfo": has_model_info,
+                    "size": file_size,
+                    "modified": modified,
+                    "_manager_identity": _lora_model_manager.file_identity(fp),
                 })
 
     result = {
@@ -228,9 +313,10 @@ def _scan_loras() -> list:
 
 
 def _clear_scan_cache():
-    with _lora_scan_cache["lock"]:
-        _lora_scan_cache["data"] = None
-        _lora_scan_cache["ts"] = 0.0
+    with _lora_scan_build_lock:
+        with _lora_scan_cache["lock"]:
+            _lora_scan_cache["data"] = None
+            _lora_scan_cache["ts"] = 0.0
 
 
 def _find_lora_item(lora_id):
@@ -245,7 +331,7 @@ def _find_lora_item(lora_id):
 @route("GET", "/lora_gallery/folders")
 async def lora_folders_route(request):
     try:
-        data = _scan_loras()
+        data = await asyncio.to_thread(_scan_loras)
         return web.json_response({"success": True, "folders": data["folders"]})
     except Exception as e:
         logger.error(f"[LoraGallery] folders error: {e}")
@@ -256,7 +342,7 @@ async def lora_folders_route(request):
 async def lora_quick_list_route(request):
     """为折叠状态下的模型树提供轻量元数据，不返回图片或本地绝对路径。"""
     try:
-        data = _scan_loras()
+        data = await asyncio.to_thread(_scan_loras)
         items = []
         for it in data["items"]:
             items.append({
@@ -271,6 +357,7 @@ async def lora_quick_list_route(request):
                 "civitaiId": it.get("civitaiId"),
                 "civitaiVersionId": it.get("civitaiVersionId"),
                 "civitaiUrl": it.get("civitaiUrl", ""),
+                "hasModelInfo": bool(it.get("hasModelInfo")),
                 "size": it.get("size", 0),
                 "modified": it.get("modified", 0),
             })
@@ -295,8 +382,9 @@ async def lora_list_route(request):
         page = max(1, int(body.get("page", 1)))
         page_size = min(200, max(1, int(body.get("pageSize", _PAGE_SIZE))))
 
-        data = _scan_loras()
-        items = data["items"]
+        data = await asyncio.to_thread(_scan_loras)
+        # Sorting a cached list in place changes the order seen by other nodes.
+        items = list(data["items"])
 
         # 文件夹筛选：选择父级时同时包含所有子级
         if folder_id and folder_id != "_all":
@@ -341,6 +429,7 @@ async def lora_list_route(request):
                 "civitaiId": it["civitaiId"],
                 "civitaiVersionId": it.get("civitaiVersionId", ""),
                 "civitaiUrl": it["civitaiUrl"],
+                "hasModelInfo": bool(it.get("hasModelInfo")),
                 "size": it["size"],
                 "modified": it["modified"],
             })
@@ -366,7 +455,7 @@ async def lora_thumbnail_route(request):
         if not lora_id:
             return web.Response(status=400, text="missing id")
 
-        item = _find_lora_item(lora_id)
+        item = await asyncio.to_thread(_find_lora_item, lora_id)
         if not item:
             return web.Response(status=404, text="not found")
 
@@ -441,6 +530,8 @@ def _build_thumbnail(preview_path):
 @route("POST", "/lora_gallery/clear_cache")
 async def lora_clear_cache_route(request):
     _clear_scan_cache()
+    with _preview_fail_cache["lock"]:
+        _preview_fail_cache["data"].clear()
     return web.json_response({"success": True})
 
 
@@ -454,11 +545,14 @@ async def lora_cache_selection_route(request):
         weights = body.get("weights", {})
         enabled = body.get("enabled", {})
         if node_id:
-            _lora_selection_cache[node_id] = {
-                "selections": selections,
-                "weights": weights,
-                "enabled": enabled,
-            }
+            with _lora_model_manager.lock:
+                removed = _lora_model_manager.deleted_ids
+                _lora_selection_cache[node_id] = {
+                    "selections": [entry for entry in selections
+                        if str(entry.get("id", "") if isinstance(entry, dict) else entry) not in removed],
+                    "weights": {key: value for key, value in weights.items() if str(key) not in removed},
+                    "enabled": {key: value for key, value in enabled.items() if str(key) not in removed},
+                }
         return web.json_response({"success": True})
     except Exception as e:
         logger.error(f"[LoraGallery] cache_selection error: {e}")
@@ -600,6 +694,7 @@ async def _fetch_civitai_version_by_hash(path, api_key=""):
     return None, file_hash
 
 
+@_lora_model_manager.guard_writer(".civitai.info")
 def _write_civitai_sidecar(item, version_data):
     """复用现有 .civitai.info 约定，避免后续启动再次计算大文件哈希。"""
     if not isinstance(version_data, dict) or not version_data.get("modelId"):
@@ -634,8 +729,7 @@ def _load_civitai_archive(item):
     archive_path = base + ".civitai.json"
     if os.path.isfile(archive_path):
         try:
-            with open(archive_path, "r", encoding="utf-8") as file_obj:
-                archive = json.load(file_obj)
+            archive = _read_sidecar_json(archive_path)
             if isinstance(archive, dict):
                 return archive
         except Exception as error:
@@ -644,8 +738,7 @@ def _load_civitai_archive(item):
     legacy_path = base + ".civitai.info"
     if os.path.isfile(legacy_path):
         try:
-            with open(legacy_path, "r", encoding="utf-8") as file_obj:
-                version = json.load(file_obj)
+            version = _read_sidecar_json(legacy_path)
             if isinstance(version, dict):
                 model_id = str(version.get("modelId") or "")
                 version_id = str(version.get("id") or version.get("modelVersionId") or "")
@@ -662,6 +755,7 @@ def _load_civitai_archive(item):
     return {}
 
 
+@_lora_model_manager.guard_writer(".txt")
 def _persist_civitai_words(item, words):
     """将 Civitai 触发词合并写入同名 .txt，避免每次重复请求。"""
     remote_words = _clean_trigger_words(words)
@@ -688,6 +782,7 @@ def _persist_civitai_words(item, words):
     return merged
 
 
+@_lora_model_manager.guard_writer(".civitai.json")
 def _write_civitai_archive(item, model_id, version_data, model_info, file_hash=""):
     """原子保存完整 Civitai 模型页与精确版本响应，供离线回退。"""
     previous_archive = _load_civitai_archive(item)
@@ -757,6 +852,10 @@ def _write_civitai_archive(item, model_id, version_data, model_info, file_hash="
         with open(temp_path, "w", encoding="utf-8") as file_obj:
             json.dump(payload, file_obj, ensure_ascii=False, indent=2)
         os.replace(temp_path, archive_path)
+        with _sidecar_cache["lock"]:
+            cached = _sidecar_cache["data"].pop(archive_path, None)
+            if cached:
+                _sidecar_cache["bytes"] -= cached[2]
     except Exception as error:
         logger.warning(f"[LoraGallery] 保存 Civitai 完整归档失败: {error}")
 
@@ -768,14 +867,9 @@ async def _resolve_civitai_item(item, api_key="", include_model=True, prefer_has
     archived_version = archived_civitai.get("version") if isinstance(archived_civitai.get("version"), dict) else {}
     archived_model = archived_civitai.get("model") if isinstance(archived_civitai.get("model"), dict) else {}
     archived_file = archive.get("modelFile") if isinstance(archive.get("modelFile"), dict) else {}
-    archive_matches_file = (
-        archive.get("_schema") == "eagle-suite.lora-civitai-archive.v1"
-        and archived_model
-        and archived_version
-        and int(archived_file.get("size") or -1) == int(item.get("size") or 0)
-        and abs(float(archived_file.get("modified") or 0) - float(item.get("modified") or 0)) < 0.001
-    )
+    archive_matches_file = _has_complete_civitai_archive(item, archive)
     if archive_matches_file:
+        item["hasModelInfo"] = True
         model_id = str(archive.get("modelId") or archived_version.get("modelId") or archived_model.get("id") or "")
         model_info = {
             "modelId": model_id,
@@ -788,7 +882,7 @@ async def _resolve_civitai_item(item, api_key="", include_model=True, prefer_has
         }
         words = archived_version.get("trainedWords") or model_info["trainedWords"]
         if words:
-            _persist_civitai_words(item, words)
+            await asyncio.to_thread(_persist_civitai_words, item, words)
         item["civitaiId"] = model_id
         item["civitaiVersionId"] = str(archive.get("modelVersionId") or archived_version.get("id") or "")
         item["civitaiUrl"] = archive.get("civitaiUrl") or (f"{_CIVITAI_BASE}/models/{model_id}" if model_id else "")
@@ -807,7 +901,7 @@ async def _resolve_civitai_item(item, api_key="", include_model=True, prefer_has
                 item["civitaiId"] = model_id
                 item["civitaiVersionId"] = str(version_data.get("id") or "")
                 item["civitaiUrl"] = f"{_CIVITAI_BASE}/models/{model_id}"
-                _write_civitai_sidecar(item, version_data)
+                await asyncio.to_thread(_write_civitai_sidecar, item, version_data)
 
     model_info = await _fetch_civitai_model(model_id, api_key) if include_model and model_id else None
     if model_info is None and archived_model:
@@ -831,12 +925,13 @@ async def _resolve_civitai_item(item, api_key="", include_model=True, prefer_has
     version_data = version_data or {}
     words = version_data.get("trainedWords") or (model_info.get("trainedWords", []) if model_info else [])
     if words:
-        _persist_civitai_words(item, words)
+        await asyncio.to_thread(_persist_civitai_words, item, words)
     if model_id and (version_data or model_info):
-        _write_civitai_archive(item, model_id, version_data, model_info, file_hash)
+        await asyncio.to_thread(_write_civitai_archive, item, model_id, version_data, model_info, file_hash)
         item["civitaiId"] = model_id
         item["civitaiVersionId"] = str(version_data.get("id") or version_id or "")
         item["civitaiUrl"] = archive.get("civitaiUrl") or f"{_CIVITAI_BASE}/models/{model_id}"
+        item["hasModelInfo"] = bool(model_info and model_info.get("raw"))
     return model_id, version_data, model_info, file_hash
 
 
@@ -1082,7 +1177,7 @@ def _is_civitai_image_url(url):
         return False
 
 
-async def _download_preview_image(url, base_path, api_key=""):
+async def _download_preview_image(url, base_path, api_key="", model_item=None):
     """限制来源和体积，并按真实格式保存预览图。"""
     if aiohttp is None:
         return False, "", "aiohttp not available"
@@ -1109,7 +1204,7 @@ async def _download_preview_image(url, base_path, api_key=""):
                     chunks.append(chunk)
         image_bytes = b"".join(chunks)
 
-        def _validate_and_save():
+        def _validate_and_save_unlocked():
             with Image.open(BytesIO(image_bytes)) as image:
                 image.verify()
                 image_format = (image.format or "").upper()
@@ -1122,6 +1217,17 @@ async def _download_preview_image(url, base_path, api_key=""):
                 file_obj.write(image_bytes)
             os.replace(temp_path, destination)
             return destination
+
+        def _validate_and_save():
+            if not model_item:
+                raise ValueError("model identity required before saving a preview")
+            with _lora_model_manager.write_guard(model_item):
+                # Check every possible destination before decoding decides the suffix.
+                for extension in _PREVIEW_EXT:
+                    destination = base_path + extension
+                    _lora_model_manager._safe(destination)
+                    _lora_model_manager._safe(destination + ".tmp")
+                return _validate_and_save_unlocked()
 
         destination = await asyncio.to_thread(_validate_and_save)
         return True, destination, ""
@@ -1145,7 +1251,7 @@ async def lora_set_preview_route(request):
             return web.json_response({"success": False, "error": "image_url required"}, status=400)
 
         base = os.path.splitext(item["path"])[0]
-        ok, dest, err = await _download_preview_image(image_url, base, api_key)
+        ok, dest, err = await _download_preview_image(image_url, base, api_key, item)
         if not ok:
             return web.json_response({"success": False, "error": _redact_civitai_error(err, api_key)})
 
@@ -1172,20 +1278,24 @@ async def lora_set_preview_route(request):
 
 @route("POST", "/lora_gallery/download_preview")
 async def lora_download_preview_route(request):
-    """从 Civitai 下载模型预览图到 LoRA 同名路径。"""
+    """从 Civitai 补全封面；complete_info 同时补全已有封面的模型资料。"""
     try:
         body = await request.json()
         lora_id = body.get("id", "")
         api_key = body.get("api_key", "")
-        item = _find_lora_item(lora_id)
+        complete_info = body.get("complete_info") is True
+        item = await asyncio.to_thread(_find_lora_item, lora_id)
         if not item:
             return web.json_response({"success": False, "error": "not found"}, status=404)
 
         # 如果已有预览图则直接返回成功，不发起任何网络请求。
-        if item.get("preview") and os.path.isfile(item["preview"]):
+        has_preview = bool(item.get("preview") and os.path.isfile(item["preview"]))
+        if has_preview and (not complete_info or item.get("hasModelInfo")):
             return web.json_response({
                 "success": True,
                 "cached": True,
+                "hasPreview": True,
+                "hasModelInfo": bool(item.get("hasModelInfo")),
                 "civitaiId": item.get("civitaiId", ""),
                 "civitaiUrl": item.get("civitaiUrl", ""),
                 "triggerWords": item.get("triggerWords", []),
@@ -1194,7 +1304,7 @@ async def lora_download_preview_route(request):
         fail_key = (item["path"], item.get("modified"), item.get("size"))
         with _preview_fail_cache["lock"]:
             failed_at = _preview_fail_cache["data"].get(fail_key, 0)
-        if failed_at and time.time() - failed_at < 6 * 3600:
+        if complete_info and not api_key and failed_at and time.time() - failed_at < 6 * 3600:
             return web.json_response({"success": False, "error": "not found on Civitai (cached)"}, status=404)
 
         model_id, version, info, _ = await _resolve_civitai_item(item, api_key, include_model=True)
@@ -1203,38 +1313,59 @@ async def lora_download_preview_route(request):
                 _preview_fail_cache["data"][fail_key] = time.time()
             return web.json_response({"success": False, "error": "model hash not found on Civitai"}, status=404)
 
-        raw = info.get("raw", {}) if info else {}
-        image_urls = []
-        candidates = [version] + list(raw.get("modelVersions", []))
-        for version_item in candidates:
-            images = version_item.get("images", []) if isinstance(version_item, dict) else []
-            for image in images:
-                if not isinstance(image, dict):
-                    continue
-                if str(image.get("type") or "image").lower() not in ("", "image"):
-                    continue
-                image_url = image.get("url", "") or image.get("raw", "")
-                lower_url = image_url.lower().split("?", 1)[0]
-                if image_url and not lower_url.endswith((".mp4", ".webm", ".mov")) and image_url not in image_urls:
-                    image_urls.append(image_url)
-        if not image_urls:
-            return web.json_response({"success": False, "error": "no preview image in civitai"})
+        if not has_preview:
+            raw = info.get("raw", {}) if info else {}
+            image_urls = []
+            candidates = [version] + list(raw.get("modelVersions", []))
+            for version_item in candidates:
+                images = version_item.get("images", []) if isinstance(version_item, dict) else []
+                for image in images:
+                    if not isinstance(image, dict):
+                        continue
+                    if str(image.get("type") or "image").lower() not in ("", "image"):
+                        continue
+                    image_url = image.get("url", "") or image.get("raw", "")
+                    lower_url = image_url.lower().split("?", 1)[0]
+                    if image_url and not lower_url.endswith((".mp4", ".webm", ".mov")) and image_url not in image_urls:
+                        image_urls.append(image_url)
+            if not image_urls:
+                with _preview_fail_cache["lock"]:
+                    _preview_fail_cache["data"][fail_key] = time.time()
+                return web.json_response({
+                    "success": bool(complete_info and item.get("hasModelInfo")),
+                    "error": "no preview image in civitai",
+                    "hasPreview": False,
+                    "hasModelInfo": bool(item.get("hasModelInfo")),
+                    "civitaiId": model_id,
+                    "civitaiUrl": f"{_CIVITAI_BASE}/models/{model_id}",
+                    "triggerWords": version.get("trainedWords") or [],
+                })
 
-        base = os.path.splitext(item["path"])[0]
-        ok, dest, err = False, "", "no usable preview image"
-        for image_url in image_urls[:5]:
-            ok, dest, err = await _download_preview_image(image_url, base, api_key)
-            if ok:
-                break
-        if not ok:
-            return web.json_response({"success": False, "error": _redact_civitai_error(err, api_key)})
+            base = os.path.splitext(item["path"])[0]
+            ok, dest, err = False, "", "no usable preview image"
+            for image_url in image_urls[:5]:
+                ok, dest, err = await _download_preview_image(image_url, base, api_key, item)
+                if ok:
+                    break
+            if not ok:
+                return web.json_response({
+                    "success": bool(complete_info and item.get("hasModelInfo")),
+                    "error": _redact_civitai_error(err, api_key),
+                    "hasPreview": False,
+                    "hasModelInfo": bool(item.get("hasModelInfo")),
+                    "civitaiId": model_id,
+                    "civitaiUrl": f"{_CIVITAI_BASE}/models/{model_id}",
+                    "triggerWords": version.get("trainedWords") or [],
+                })
+            item["preview"] = dest
 
         words = version.get("trainedWords") or (info.get("trainedWords", []) if info else [])
-        item["preview"] = dest
         if words and not item.get("triggerWords"):
             item["triggerWords"] = [str(word).strip() for word in words if str(word).strip()]
         return web.json_response({
             "success": True,
+            "hasPreview": bool(item.get("preview")),
+            "hasModelInfo": bool(item.get("hasModelInfo")),
             "civitaiId": model_id,
             "civitaiUrl": f"{_CIVITAI_BASE}/models/{model_id}",
             "triggerWords": words,
@@ -1261,8 +1392,11 @@ async def lora_save_trigger_words_route(request):
             # 保留用户输入的每个触发词原样（允许词内带空格），过滤空字符串
             cleaned = [str(w).strip() for w in words if str(w).strip()]
             # 文件保存格式：每个词独占一行，避免逗号格式争议，也便于人工编辑
-            with open(txt_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(cleaned))
+            def save_words():
+                with _lora_model_manager.write_guard(item, txt_path):
+                    with open(txt_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(cleaned))
+            await asyncio.to_thread(save_words)
         except Exception as e:
             return web.json_response({"success": False, "error": f"write failed: {e}"})
 
@@ -1403,20 +1537,22 @@ class EagleLoraGalleryNode:
         selections = []
         weights = {}
         enabled_map = {}
+        has_widget_selections = False
         if selection_data and selection_data != "[]":
             try:
                 restored = json.loads(selection_data)
-                if isinstance(restored, dict):
-                    selections = restored.get("selections", [])
+                if isinstance(restored, dict) and isinstance(restored.get("selections"), list):
+                    selections = restored["selections"]
                     weights = restored.get("weights", {})
                     enabled_map = restored.get("enabled", {})
+                    has_widget_selections = True
                 elif isinstance(restored, list):
                     selections = restored
             except Exception:
                 pass
 
-        # 如果 widget 没有数据，再回退到服务端内存缓存（兼容旧工作流/异常场景）
-        if not selections:
+        # 字典中的空列表是用户清空选择的结果；缺失或旧版默认值才读缓存。
+        if not has_widget_selections and not selections:
             cache = _lora_selection_cache.get(node_id, {"selections": [], "weights": {}, "enabled": {}})
             selections = cache.get("selections", [])
             weights = cache.get("weights", {})
