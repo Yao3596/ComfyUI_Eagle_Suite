@@ -8,11 +8,12 @@ const sources = new Map(
     .map((name) => [name, fs.readFileSync(new URL(name, jsDirectory), "utf8")]),
 );
 
-// Every node-owned DOM surface must be inventoried. The two API widgets are
-// intentionally short input/status fields, not large galleries or editors.
+// Every node-owned DOM surface must be inventoried. The two compact API
+// surfaces are the separate key node's password field and an image status card.
 const small = ["api_key_input.js", "api_unified.js"];
 const full = [
   "audio_browser.js",
+  "collage_editor.js",
   "danbooru_search_vue.js",
   "director_skill_node.js",
   "eagle_gallery.js",
@@ -22,6 +23,8 @@ const full = [
   "image_mask_editor.js",
   "lora_gallery.js",
   "media_timeline_editor.js",
+  "moss_layout_director.js",
+  "pose_studio.js",
   "prompt_presets.js",
   "review_gate.js",
   "svelte_character_interaction.js",
@@ -56,7 +59,7 @@ for (const name of full) {
 }
 
 const nativeSlotSurfaces = [
-  "h3_director.js", "h3_review_workspace_svelte.js", "image_mask_editor.js", "review_gate.js", "svelte_character_interaction.js",
+  "h3_director.js", "h3_review_workspace_svelte.js", "image_mask_editor.js", "review_gate.js", "svelte_character_interaction.js", "moss_layout_director.js", "pose_studio.js",
 ];
 for (const name of nativeSlotSurfaces) {
   const source = sources.get(name);
@@ -149,6 +152,7 @@ for (const [name, hideCall, configureCall] of [
 // fallback: Nodes 2.0 registers widget state during construction, so every
 // transport-only input must already carry options.hidden in the V1 NodeDef.
 const definitionHiddenInventory = new Map([
+  ["collage_editor.js", ["collage_data"]],
   ["audio_browser.js", ["directory", "active_directory", "recursive", "view_mode", "selection_data", "audio_path"]],
   ["danbooru_search_vue.js", ["selection_data"]],
   ["director_skill_node.js", ["director_skill", "ui_state"]],
@@ -192,14 +196,15 @@ for (const name of small) {
   const source = sources.get(name);
   assert.match(source, /hideInPanel:\s*true/, `${name} must not leak its editor into the parameter panel`);
   assert.doesNotMatch(source, /canvasOnly:\s*true/, `${name} must remain available in Nodes 2.0`);
-  assert.match(source, /(?:Object\.assign\([^,]*\.options,\s*\{|options\s*=\s*\{)[\s\S]{0,180}?hidden:\s*true[\s\S]{0,180}?vueNode:/,
-    `${name}: replaced secret widgets must be hidden by ComfyUI 2.0`);
 }
 
-assert.match(sources.get("api_key_input.js"), /inputDefs[\s\S]*?api_key[\s\S]*?definition\[1\][\s\S]*?hidden:\s*true/,
+const apiKeyInput = sources.get("api_key_input.js");
+assert.match(apiKeyInput, /(?:Object\.assign\([^,]*\.options,\s*\{|options\s*=\s*\{)[\s\S]{0,180}?hidden:\s*true[\s\S]{0,180}?vueNode:\s*['"]never['"]/,
+  "The separate key node must hide the native row replaced by its password field");
+assert.match(apiKeyInput, /inputDefs[\s\S]*?api_key[\s\S]*?definition\[1\][\s\S]*?hidden:\s*true/,
   "API Key native input must be definition-hidden before Nodes 2.0 registers it");
-assert.match(sources.get("api_unified.js"), /inputDefs[\s\S]*?api_config_key[\s\S]*?definition\[1\][\s\S]*?hidden:\s*true/,
-  "Unified API key input must be definition-hidden before Nodes 2.0 registers it");
+assert.match(apiKeyInput, /\.type\s*=\s*['"]password['"]/);
+assert.match(apiKeyInput, /addDOMWidget\(['"]eagle_api_key_input['"][\s\S]{0,100}?serialize:\s*false/);
 
 const directorSkill = sources.get("director_skill_node.js");
 const directorLoadedGraphMount = directorSkill.slice(
@@ -213,16 +218,17 @@ assert.match(directorSkill, /this\.setSize\(\[960, 720\]\)/,
 assert.match(directorSkill, /clearDirectorSkillTimers\(node\)/,
   "Director Skill fallback timers must be cancelled when the node is removed");
 
-// api_unified owns two intentionally short DOM widgets: a diagnostic status
-// card and a password editor. Neither is a gallery/editor viewport and neither
-// should participate in the full-surface resize contract above.
+// The unified and image nodes retain the native single-line key widget.
+// Only the image node adds a non-serialized status panel.
 const apiUnified = sources.get("api_unified.js");
-assert.equal([...apiUnified.matchAll(/addDOMWidget\s*\(/g)].length, 2,
+assert.equal([...apiUnified.matchAll(/addDOMWidget\s*\(/g)].length, 1,
   "api_unified DOM-widget inventory changed; review its Nodes 2.0 sizing explicitly");
-assert.match(apiUnified, /addDOMWidget\("eagle_image_size_status"/);
+assert.match(apiUnified, /addDOMWidget\("eagle_image_size_status"[\s\S]{0,100}?serialize:\s*false/);
 assert.match(apiUnified, /min-height:72px/);
-assert.match(apiUnified, /addDOMWidget\("eagle_api_key_password"/);
-assert.match(apiUnified, /min-height:30px/);
+assert.doesNotMatch(apiUnified, /eagle_api_key_password/);
+const apiBackend = fs.readFileSync(new URL("../eagle_suite/api_model_loader.py", import.meta.url), "utf8");
+assert.equal([...apiBackend.matchAll(/"api_config_key":\s*\("STRING",\s*\{[^}]*"multiline":\s*False/g)].length, 2,
+  "Both API nodes must provide a native single-line key field");
 
 const registry = fs.readFileSync(new URL("../eagle_suite/nodes.py", import.meta.url), "utf8");
 for (const nodeName of [

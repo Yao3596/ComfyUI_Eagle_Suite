@@ -8,6 +8,8 @@ import { app } from "../../../scripts/app.js";
 var MAX_INPUTS = 9;
 var PREFIX = "字符串_";
 var PREVIEW_PROPERTY = "eagle_text_switch_preview";
+var GROUP_COUNT_PROPERTY = "eagle_text_switch_group_count";
+var LIST_OUTPUT = "字符串列表";
 var PREVIEW_LAYOUT_VERSION = 1;
 
 function installPreviewStyle() {
@@ -37,7 +39,10 @@ function showPreview(node, value) {
   if (!view) return;
   var text = String(value == null ? "" : value);
   if (view.text.value !== text) view.text.value = text;
-  view.count.textContent = text.length ? text.length + " 字符" : "暂无输出";
+  var groups = node.properties?.[GROUP_COUNT_PROPERTY];
+  view.count.textContent = text.length
+    ? (Number.isInteger(groups) ? groups + " 组 · " : "") + text.length + " 字符"
+    : "暂无输出";
   view.copy.disabled = !text;
 }
 
@@ -171,7 +176,7 @@ app.registerExtension({
 
       // 「更新输入」是纯前端按钮，Python 的 INPUT_TYPES 里不会有这个 widget
       // （按钮不对应任何执行时输入），要在这里自己加。
-      node.addWidget("button", "更新输入", null, function () { syncInputs(node, { fromUser: true }); });
+      node.addWidget("button", "更新输入", null, function () { syncInputs(node, { fromUser: true }); }, { serialize: false });
       createPreview(node);
       setTimeout(function() {
         if (!node._eagleTextSwitchConfigured) ensurePreviewLayout(node);
@@ -190,7 +195,14 @@ app.registerExtension({
       var result = onConfigure ? onConfigure.apply(this, arguments) : undefined;
       this._eagleTextSwitchConfigured = true;
       var node = this;
+      // Earlier workflows only saved the joined-text slot. Restore the new slot
+      // at the end without touching the index or links of the original output.
+      if (nodeData.output_name?.[1] === LIST_OUTPUT && node.outputs?.length === 1) {
+        node.addOutput(LIST_OUTPUT, "STRING", { shape: globalThis.LiteGraph?.GRID_SHAPE });
+      }
       setTimeout(function () {
+        var selection = node.widgets?.find(function (widget) { return widget.name === "选择编号"; });
+        if (selection && typeof selection.value !== "string") selection.value = "";
         syncInputs(node, { preserveSize: true });
         ensurePreviewLayout(node);
         showPreview(node, previewText(node));
@@ -202,10 +214,16 @@ app.registerExtension({
     nodeType.prototype.onExecuted = function (data) {
       var result = onExecuted?.apply(this, arguments);
       if (!data || !Array.isArray(data.text)) return result;
-      var nextText = String(data.text[0] == null ? "" : data.text[0]);
+      var nextText = data.text.map(function (value) { return String(value ?? ""); }).join("\n\n");
+      var groupCounts = data.group_count;
+      var groups = Array.isArray(groupCounts) && groupCounts.every(function (value) {
+        return Number.isInteger(value) && value >= 0;
+      }) ? groupCounts.reduce(function (sum, value) { return sum + value; }, 0) : undefined;
       this.properties = this.properties || {};
-      if (this.properties[PREVIEW_PROPERTY] !== nextText) {
+      if (this.properties[PREVIEW_PROPERTY] !== nextText || this.properties[GROUP_COUNT_PROPERTY] !== groups) {
         this.properties[PREVIEW_PROPERTY] = nextText;
+        if (groups === undefined) delete this.properties[GROUP_COUNT_PROPERTY];
+        else this.properties[GROUP_COUNT_PROPERTY] = groups;
         this.graph?.change?.();
       }
       showPreview(this, nextText);

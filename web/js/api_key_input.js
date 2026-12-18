@@ -110,18 +110,23 @@ async function _callApi(path, body = {}) {
 
 async function _refreshProfileOptions(node, preferredName = '') {
     let modelWidget = node._eagleProfileCombo || node.widgets?.find(w => w.name === 'model_name');
-    if (!modelWidget) return;
+    if (!modelWidget || !_profileNodes.has(node)) return;
+    const requestId = (node._eagleProfileRequestId || 0) + 1;
+    node._eagleProfileRequestId = requestId;
+    node._eagleProfilesLoaded = false;
 
     try {
         const data = await _callApi('/api_loader/profiles');
+        // A recovery poll may finish before the original read. Only the newest
+        // request may update this node, its selection, or the shared revision.
+        if (node._eagleProfileRequestId !== requestId || !_profileNodes.has(node)) return;
         if (!data.success) {
             console.warn('[EagleAPILoader] 读取 Profile 失败:', data.error);
-            if (modelWidget.options) modelWidget.options.values = [];
-            node.setDirtyCanvas(true, true);
             return;
         }
 
-        const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+        if (!Array.isArray(data.profiles)) throw new Error('Profile 列表格式错误');
+        const profiles = data.profiles;
         _profileRevision = data.config_revision || _profileRevision;
         const previous = String(modelWidget.value || '').trim();
         const preferred = String(preferredName || '').trim();
@@ -153,8 +158,10 @@ async function _refreshProfileOptions(node, preferredName = '') {
         }
 
         console.log('[EagleAPILoader] 已加载', profiles.length, '个 Profile:', profiles);
+        node._eagleProfilesLoaded = true;
         node.setDirtyCanvas(true, true);
     } catch (e) {
+        if (node._eagleProfileRequestId !== requestId) return;
         console.warn('[EagleAPILoader] 刷新 Profile 列表失败:', e);
     }
 }
@@ -166,11 +173,12 @@ async function _checkProfileFileChange() {
         const data = await _callApi('/api_loader/profiles');
         if (!data.success) return;
         const revision = data.config_revision || '';
-        if (_profileRevision === null) {
+        const needsProfiles = [..._profileNodes].some(node => !node._eagleProfilesLoaded);
+        if (_profileRevision === null || needsProfiles || (revision && revision !== _profileRevision)) {
+            if (_profileRevision !== null && revision !== _profileRevision) {
+                console.log('[EagleAPILoader] 检测到 api_config.json 外部修改，正在同步模型列表');
+            }
             _profileRevision = revision;
-        } else if (revision && revision !== _profileRevision) {
-            _profileRevision = revision;
-            console.log('[EagleAPILoader] 检测到 api_config.json 外部修改，正在同步模型列表');
             await _syncProfileNodes();
         }
     } catch (e) {
@@ -852,12 +860,31 @@ app.registerExtension({
 
           // 创建真正的原生下拉控件；先移除旧控件，避免同名字段被重命名。
           const combo = modelWidget.type === 'combo' ? modelWidget : _replaceWithCombo(node, modelWidget, []);
-          if (combo) node._eagleProfileCombo = combo;
+          if (combo) {
+            // model_name remains STRING in the backend. A raw input kind is not
+            // an option list: native menus would enumerate it as S,T,R,I,N,G.
+            // This dynamic selector owns its array, including while a read fails.
+            let profileValues = Array.isArray(combo.options.values) ? combo.options.values : [''];
+            Object.defineProperty(combo.options, 'values', {
+              configurable: true,
+              enumerable: true,
+              get: () => profileValues,
+              set: values => {
+                if (!Array.isArray(values)) return;
+                profileValues = values;
+                // Nodes 2.0 renders a snapshot of its reactive widget options.
+                // Publish a new object so an already-open empty menu updates too.
+                combo.options = Object.defineProperties({}, Object.getOwnPropertyDescriptors(combo.options));
+              },
+            });
+            node._eagleProfileCombo = combo;
+          }
           _profileNodes.add(node);
           _startProfileWatcher();
 
           const previousOnRemoved = node.onRemoved;
           node.onRemoved = function () {
+            node._eagleProfileRequestId = (node._eagleProfileRequestId || 0) + 1;
             _profileNodes.delete(node);
             _stopProfileWatcherIfIdle();
             return previousOnRemoved?.apply(this, arguments);

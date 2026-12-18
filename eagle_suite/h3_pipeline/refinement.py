@@ -16,6 +16,40 @@ def _av_streams(value, label):
     return parts
 
 
+def _reencode_video_latent(vae, latent, width, height, target_hw, crop="disabled"):
+    from comfy.utils import common_upscale
+
+    frames = vae.decode(latent)
+    if torch.is_tensor(frames) and frames.ndim == 5 and frames.shape[0] == latent.shape[0]:
+        frames = frames.flatten(0, 1)
+    if not torch.is_tensor(frames) or frames.ndim != 4 or frames.shape[-1] < 3:
+        raise ValueError("H3 VAE 引导解码没有返回 IMAGE 帧")
+    frames = common_upscale(frames[..., :3].movedim(-1, 1), width, height, "bilinear", crop).movedim(1, -1)
+    encoded = vae.encode(frames)
+    if encoded.shape[:3] != latent.shape[:3] or tuple(encoded.shape[-2:]) != target_hw:
+        raise ValueError("H3 引导重编码改变了时间网格或画布")
+    return encoded
+
+
+def reproject_masked_av_context(vae, previous, width, height, context_frames, crop):
+    """Prepare the sampled AV tail at the next shot's initial canvas."""
+    from comfy_extras.nodes_minimax_h3 import temporal_shape
+
+    video, audio = _av_streams(previous.get("samples"), "previous_latent")
+    # Mirror the stock H3 Ref2VA latent canvas (16 pixels per spatial token).
+    target_hw = (height // 16, width // 16)
+    if video.ndim != 5 or tuple(video.shape[-2:]) == target_hw:
+        return previous
+    frames, steps, _ = temporal_shape(context_frames)
+    if frames != context_frames or steps > video.shape[2]:
+        raise ValueError("H3 双采续镜无法在上一段 latent 中找到完整的蒙版前缀")
+    prefix = _reencode_video_latent(vae, video[:, :, -steps:], width, height, target_hw, crop)
+    # The native masked node reads only this suffix. Keep the full source
+    # temporal extent so its audio offset still derives from the original take.
+    adapted = F.pad(prefix, (0, 0, 0, 0, video.shape[2] - steps, 0))
+    return {**previous, "samples": [adapted, audio]}
+
+
 class EagleH3RefineHandoffNode:
     """Re-encode native guides at the upscale canvas and retain AV masks."""
 
@@ -63,32 +97,7 @@ class EagleH3RefineHandoffNode:
                         raise ValueError("H3 引导 latent 必须是单批次 [B,C,T,H,W]")
                     if tuple(z.shape[-2:]) != target_hw:
                         if id(z) not in memo:
-                            # Latent interpolation is NOT a VAE-equivalent resize.
-                            # Reconstruct pixels, then encode on the target grid.
-                            frames = vae.decode(z)
-                            if not torch.is_tensor(frames):
-                                raise ValueError("H3 VAE 引导解码没有返回 IMAGE 帧")
-                            # Video VAEs return [B,T,H,W,C], while ComfyUI's
-                            # IMAGE contract consumed by ``vae.encode`` is
-                            # [B*T,H,W,C].  The stock VAEDecode node performs
-                            # the same flattening.  A single-frame/image VAE
-                            # may already return the four-dimensional form.
-                            if frames.ndim == 5:
-                                if frames.shape[0] != z.shape[0]:
-                                    raise ValueError("H3 VAE 引导解码的批次数与 latent 不一致")
-                                frames = frames.reshape(
-                                    -1, frames.shape[-3], frames.shape[-2], frames.shape[-1]
-                                )
-                            if frames.ndim != 4 or frames.shape[-1] < 3:
-                                raise ValueError("H3 VAE 引导解码没有返回 IMAGE 帧")
-                            frames = F.interpolate(
-                                frames[..., :3].movedim(-1, 1), size=(height, width),
-                                mode="bilinear", align_corners=False,
-                            ).movedim(1, -1)
-                            encoded = vae.encode(frames)
-                            if encoded.shape[:3] != z.shape[:3] or tuple(encoded.shape[-2:]) != target_hw:
-                                raise ValueError("H3 引导重编码改变了时间网格，停止二采以免错误续接")
-                            memo[id(z)] = encoded
+                            memo[id(z)] = _reencode_video_latent(vae, z, width, height, target_hw)
                             reencoded += 1
                         guide["latent"] = memo[id(z)]
                 guides.append(guide)

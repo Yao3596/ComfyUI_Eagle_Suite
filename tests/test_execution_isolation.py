@@ -204,6 +204,180 @@ def test_unused_eagle_models_upstream_of_a_skipped_branch_never_load():
     assert filtered["prompt"] == active_branch()
 
 
+CARD_ID = "3df3afb3-4494-4b2a-a430-5255fba6fa62"
+NEXT_CARD_ID = "3df3afb3-4494-4b2a-a430-5255fba6fa63"
+
+
+class CardDirector(Processor):
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+
+class NativeStart(CardDirector):
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"plan": ("H3_CHAIN_PLAN",)}}
+
+
+class NativeEnd(Saver):
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"flow": ("EAGLE_H3_FLOW",), "state": ("EAGLE_H3_STATE",)}}
+
+
+CARD_NODES = {
+    **EAGLE,
+    "EagleH3DirectorNode": CardDirector,
+    "EagleH3NativeLoopStartNode": NativeStart,
+    "EagleH3NativeLoopEndNode": NativeEnd,
+}
+
+
+def card_render(id_=CARD_ID, round_=1):
+    return {"prompt": {
+        **active_branch(),
+        "reference": node("BaseSource"),
+        "model": node("BaseSource"),
+        "director": {
+            **node("EagleH3DirectorNode", api_config=["reference", 0]),
+            "_meta": {"title": "My Director", "eagle_h3_card_render": {"id": id_, "round": round_}},
+        },
+        "plan_bridge": node("BaseSource", images=["director", 0]),
+        "start": node("EagleH3NativeLoopStartNode", plan=["plan_bridge", 0],
+                      run_name_override="导演小剧场", output_dir="exports", resume_policy="overwrite", mode="interactive"),
+        "sample": node("BaseSource", state=["start", 1], model=["model", 0]),
+        "end": node("EagleH3NativeLoopEndNode", flow=["start", 0], state=["sample", 0]),
+        "preview": node("BaseSave", images=["sample", 0]),
+        "render": node("BaseSave", images=["end", 1]),
+        "other_director": node("EagleH3DirectorNode", skill_request=""),
+        "other_start": node("EagleH3NativeLoopStartNode", plan=["other_director", 0],
+                            output_dir=["director", 1], run_name_override="untouched"),
+        "other_end": node("EagleH3NativeLoopEndNode", flow=["other_start", 0], state=["other_start", 1]),
+        "mixed_preview": node("BaseSave", images=["sample", 0], other=["other_end", 1]),
+    }, "extra_data": {"extra_pnginfo": {"workflow": {"label": "unchanged"}}}}
+
+
+def assert_card_render_rejected(policy, filtered, message_fragment):
+    [target] = filtered["partial_execution_targets"]
+    assert set(filtered["prompt"]) == {target}
+    error_node = filtered["prompt"][target]
+    assert error_node["class_type"] == policy.ANCHOR_CLASS_TYPE
+    error = policy.EagleExecutionAnchor.VALIDATE_INPUTS(**error_node["inputs"])
+    assert isinstance(error, str) and message_fragment in error
+
+
+def test_card_render_scopes_the_native_outputs_and_acknowledges_the_round_uuid():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    submitted = card_render()
+    original = copy.deepcopy(submitted)
+
+    filtered = run_filter(submitted)
+
+    assert filtered["prompt_id"] == CARD_ID
+    assert set(filtered["partial_execution_targets"]) == {"end", "preview", "render"}
+    assert set(filtered["prompt"]) == {"reference", "model", "director", "plan_bridge", "start", "sample",
+                                        "end", "preview", "render"}
+    start_inputs = filtered["prompt"]["start"]["inputs"]
+    assert start_inputs == {**submitted["prompt"]["start"]["inputs"],
+                            "run_name_override": f"导演小剧场-card-{CARD_ID}", "resume_policy": "fail"}
+    assert filtered["prompt"]["director"]["_meta"] == {"title": "My Director"}
+    assert filtered["prompt"]["end"] == original["prompt"]["end"]
+    assert filtered["extra_data"] == original["extra_data"]
+    assert submitted == original
+
+
+def test_card_render_constrains_explicit_targets_from_the_browser():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    submitted = card_render()
+    submitted["partial_execution_targets"] = ["end", "output", "other_end"]
+    filtered = run_filter(submitted)
+    assert filtered["partial_execution_targets"] == ["end"]
+    assert "other_end" not in filtered["prompt"]
+    assert "output" not in filtered["prompt"]
+
+
+def test_card_rounds_never_share_native_run_names_even_with_shared_or_long_prefixes():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    submitted = card_render()
+    prefix = "导演小剧场" * 100
+    submitted["prompt"]["start"]["inputs"]["run_name_override"] = prefix
+    submitted["prompt"]["alternate_start"] = copy.deepcopy(submitted["prompt"]["start"])
+    submitted["prompt"]["alternate_end"] = node("EagleH3NativeLoopEndNode", flow=["alternate_start", 0],
+                                                 state=["alternate_start", 1])
+    current = run_filter(submitted)["prompt"]
+    submitted["prompt"]["director"]["_meta"]["eagle_h3_card_render"] = {"id": NEXT_CARD_ID, "round": 2}
+    following = run_filter(submitted)["prompt"]
+
+    names = []
+    for prompt, id_ in ((current, CARD_ID), (following, NEXT_CARD_ID)):
+        for start in ("start", "alternate_start"):
+            name = prompt[start]["inputs"]["run_name_override"]
+            assert name.startswith("导演小剧场") and name.endswith(f"-card-{id_}")
+            assert len(name.encode("utf-8")) <= 120
+            assert prompt[start]["inputs"]["resume_policy"] == "fail"
+            names.append(name)
+    assert len(set(names)) == 4
+
+
+def test_invalid_card_markers_cannot_fall_back_to_the_full_graph():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    for malformed in (None, {"id": CARD_ID.upper(), "round": 1}, {"id": CARD_ID, "round": True},
+                      {"id": CARD_ID, "round": 0}, {"id": CARD_ID, "round": 1, "api_key": "untrusted"}):
+        submitted = card_render()
+        submitted["prompt"]["director"]["_meta"]["eagle_h3_card_render"] = malformed
+        assert_card_render_rejected(policy, run_filter(submitted), "抽卡")
+
+    submitted = card_render()
+    submitted["prompt"]["other_director"]["_meta"] = {"eagle_h3_card_render": {"id": NEXT_CARD_ID, "round": 1}}
+    assert_card_render_rejected(policy, run_filter(submitted), "抽卡")
+
+    submitted = card_render()
+    submitted["prompt"]["output"]["_meta"] = submitted["prompt"]["director"].pop("_meta")
+    assert_card_render_rejected(policy, run_filter(submitted), "抽卡")
+
+    submitted = card_render()
+    submitted["prompt_id"] = NEXT_CARD_ID
+    assert_card_render_rejected(policy, run_filter(submitted), "冲突")
+
+
+def test_card_render_requires_a_working_native_start_and_end():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    submitted = card_render()
+    submitted["prompt"]["end"]["inputs"].pop("state")
+    assert_card_render_rejected(policy, run_filter(submitted), "循环")
+
+
+def test_malformed_marked_graph_is_rejected_instead_of_falling_back_to_the_original_prompt():
+    policy = load_policy()
+    run_filter = policy.make_prompt_filter(CARD_NODES, ALL)
+    submitted = card_render()
+    submitted["prompt"]["damaged_node"] = None
+    assert_card_render_rejected(policy, run_filter(submitted), "抽卡")
+
+
+def test_server_rejects_duplicate_card_round_uuid_before_submission():
+    policy = load_policy()
+    server = SimpleNamespace(on_prompt_handlers=[])
+    server.add_on_prompt_handler = server.on_prompt_handlers.append
+    server.prompt_queue = SimpleNamespace(
+        get_current_queue_volatile=lambda: ([], []), get_history=lambda **kwargs: {},
+    )
+    policy.register_prompt_filter(server, CARD_NODES, ALL)
+    [handler] = server.on_prompt_handlers
+    submitted = card_render()
+    assert handler(submitted)["prompt_id"] == CARD_ID
+    assert_card_render_rejected(policy, handler(submitted), "冲突")
+
+    server.prompt_queue.get_current_queue_volatile = lambda: ([], [(0, NEXT_CARD_ID)])
+    assert_card_render_rejected(policy, handler(card_render(NEXT_CARD_ID)), "冲突")
+
+
 if __name__ == "__main__":
     import unittest
     suite = unittest.TestSuite(unittest.FunctionTestCase(function)

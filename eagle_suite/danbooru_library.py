@@ -152,19 +152,32 @@ def wiki_links(body):
 def _validated_annotation_fields(item, evidence):
     """Validate the shared model/persisted annotation schema without writing."""
     if not isinstance(item, dict) or item.get("name") != evidence["name"]:
-        raise ValueError("模型增加/重复了未知标签，整批未写入")
+        error = ValueError("模型增加/重复了未知标签，整批未写入")
+        error.annotation_details = {"fields": ["name"]}
+        raise error
     facets, confidence, purpose = item.get("facets"), item.get("confidence"), item.get("kind")
-    if (not isinstance(facets, list) or any(not isinstance(f, str) or f not in FACETS for f in facets)
-            or not isinstance(confidence, (float, int)) or not math.isfinite(confidence) or not 0 <= confidence <= 1
-            or (purpose is not None and (not isinstance(purpose, str) or purpose not in PURPOSES))
-            or not isinstance(item.get("rating"), str)
-            or item["rating"] not in {"safe", "adult", "unknown", "general", "sensitive", "questionable", "explicit"}
-            or not isinstance(item.get("cn_name"), str) or not isinstance(item.get("note"), str)):
-        raise ValueError("模型分类/置信度/翻译结构无效，整批未写入")
+    invalid = []
+    if not isinstance(facets, list) or any(not isinstance(f, str) or f not in FACETS for f in facets):
+        invalid.append("facets")
+    if type(confidence) not in (float, int) or not 0 <= confidence <= 1 or not math.isfinite(confidence):
+        invalid.append("confidence")
+    if purpose is not None and (not isinstance(purpose, str) or purpose not in PURPOSES):
+        invalid.append("kind")
+    if not isinstance(item.get("rating"), str) or item["rating"] not in {
+        "safe", "adult", "unknown", "general", "sensitive", "questionable", "explicit"
+    }:
+        invalid.append("rating")
+    invalid.extend(field for field in ("cn_name", "note") if not isinstance(item.get(field), str))
+    if invalid:
+        error = ValueError("模型分类/置信度/翻译结构无效，整批未写入")
+        error.annotation_details = {"fields": invalid}
+        raise error
     if ("identity.person_sfw" in facets and item["rating"] not in {"safe", "general"}) or (
         "identity.person_nsfw" in facets and item["rating"] not in {"adult", "questionable", "explicit"}
     ) or {"identity.person_sfw", "identity.person_nsfw"}.issubset(facets):
-        raise ValueError("人物全年龄/成人向 facet 与评级冲突，整批未写入")
+        error = ValueError("人物全年龄/成人向 facet 与评级冲突，整批未写入")
+        error.annotation_details = {"fields": ["facets", "rating"]}
+        raise error
     annotation = {key: item[key] for key in ("name", "cn_name", "facets", "confidence", "rating", "note")}
     annotation["kind"] = purpose or purpose_from_facets(
         facets, CATEGORIES.get(int(evidence.get("category") or 0), "general"))
@@ -401,12 +414,18 @@ class Library:
         names = {r["name"] for r in expected}
         expected_by_name = {r["name"]: r for r in expected}
         checked = []
-        for item in payload:
-            if not isinstance(item, dict) or item.get("name") not in names:
-                raise ValueError("模型增加/重复了未知标签，整批未写入")
+        for row_index, item in enumerate(payload):
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or item["name"] not in names:
+                error = ValueError("模型增加/重复了未知标签，整批未写入")
+                error.annotation_details = {"row_index": row_index, "fields": ["name"]}
+                raise error
             names.remove(item["name"])
             evidence = expected_by_name[item["name"]]
-            annotation = _validated_annotation_fields(item, evidence)
+            try:
+                annotation = _validated_annotation_fields(item, evidence)
+            except ValueError as error:
+                error.annotation_details = {**getattr(error, "annotation_details", {}), "row_index": row_index}
+                raise
             annotation["evidence"] = {"groups": evidence.get("groups", []),
                 "wiki_id": (evidence.get("official_wiki") or {}).get("id"),
                 "wiki_updated_at": (evidence.get("official_wiki") or {}).get("updated_at"),
@@ -842,16 +861,28 @@ class Library:
         return item
 
     def search(self, query, category="all", show_nsfw=False, limit=80):
-        # Indexed official table remains on disk; never load millions of records into Vue/embeddings.
+        # Find candidate names before joining annotations to the large catalog.
         pattern = "%" + query.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        category_code = next((code for code, name in CATEGORIES.items() if name == category), -1)
         with self.connect() as db:
-            rows = db.execute("""SELECT t.*,a.payload,a.model AS annotation_model,a.updated_at AS annotation_updated_at,a.status AS annotation_status FROM tags t LEFT JOIN annotations a
-                ON t.name=a.name AND a.status='approved' WHERE t.deprecated=0 AND (t.post_count>0 OR a.name IS NOT NULL) AND
-                (t.name LIKE ? ESCAPE '!' OR t.cn_name LIKE ? ESCAPE '!' OR
-                 json_extract(a.payload,'$.cn_name') LIKE ? ESCAPE '!')
-                AND (?='all' OR t.category=?)
-                ORDER BY (t.name=?) DESC,t.post_count DESC,t.name""",
-                (pattern, pattern, pattern, category, next((k for k,v in CATEGORIES.items() if v == category), -1), query))
+            rows = db.execute("""
+                WITH matched(name) AS (
+                    SELECT name FROM tags
+                    WHERE deprecated=0 AND (:category='all' OR category=:category_code)
+                        AND (name LIKE :pattern ESCAPE '!' OR cn_name LIKE :pattern ESCAPE '!')
+                    UNION
+                    SELECT name FROM annotations
+                    WHERE status='approved' AND
+                        CASE WHEN json_valid(payload) THEN json_extract(payload,'$.cn_name') END LIKE :pattern ESCAPE '!'
+                )
+                SELECT t.*,a.payload,a.model AS annotation_model,
+                    a.updated_at AS annotation_updated_at,a.status AS annotation_status
+                FROM matched JOIN tags t ON matched.name=t.name
+                LEFT JOIN annotations a ON t.name=a.name AND a.status='approved'
+                WHERE t.deprecated=0 AND (t.post_count>0 OR a.name IS NOT NULL)
+                    AND (:category='all' OR t.category=:category_code)
+                ORDER BY (t.name=:query) DESC,t.post_count DESC,t.name
+                """, {"pattern": pattern, "category": category, "category_code": category_code, "query": query})
             result = []
             for row in rows:
                 item = self.decode(row)

@@ -9,6 +9,9 @@ import sys
 # 创建 logger
 logger = logging.getLogger("EagleSuite")
 logger.setLevel(logging.INFO)
+# EagleSuite owns its console handler. Letting records propagate to ComfyUI's
+# root logger prints every message a second time as a plain ``[WARNING]``.
+logger.propagate = False
 
 # 避免重复添加 handler
 if not logger.handlers:

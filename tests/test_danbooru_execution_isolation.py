@@ -111,6 +111,14 @@ def test_internal_annotation_terminal_is_registered_without_review_editor_depend
                    and any(isinstance(target, ast.Name) and target.id == "NODE_CLASS_MAPPINGS" for target in entry.targets))
     registration = {key.value: value.id for key, value in zip(mapping.keys, mapping.values)
                     if isinstance(key, ast.Constant) and isinstance(value, ast.Name)}
+    # Internal nodes may be added after the public node dictionary is declared.
+    for entry in tree.body:
+        if not isinstance(entry, ast.Assign) or not isinstance(entry.value, ast.Name):
+            continue
+        for target in entry.targets:
+            if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                    and target.value.id == "NODE_CLASS_MAPPINGS" and isinstance(target.slice, ast.Constant)):
+                registration[target.slice.value] = entry.value.id
     assert registration["EagleDanbooruAnnotationBatch"] == "EagleDanbooruAnnotationBatch"
 
 

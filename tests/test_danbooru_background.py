@@ -186,11 +186,12 @@ class BackgroundTests(unittest.TestCase):
             self.start()
             self.controller.state["errors"] = 2
             state = self.run_job(0)
-        self.assertEqual(("paused", "ReadTimeout"), (state["phase"], state["error_code"]))
+        self.assertEqual(("retrying", "ReadTimeout"), (state["phase"], state["error_code"]))
         self.assertIn("超时", state["message"])
         self.assertIn("181", state["message"])
         self.assertEqual((181, 0, 0), (state["last_batch_seconds"], state["current_batch_size"], state["last_saved_at"]))
-        self.assertEqual(1, len(self.jobs))
+        self.assertEqual(2, len(self.jobs))
+        self.assertEqual((301, 20), (state["retry_at"], state["retry_delay_seconds"]))
         self.assertNotIn("SECRET", json.dumps(state) + json.dumps(self.library.checkpoint(background.RESOURCE)))
 
     def test_restart_does_not_count_downtime_as_an_active_batch(self):
@@ -220,7 +221,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(("paused", 60, 20, 0), (state["phase"], state["last_saved_at"],
                          state["last_batch_seconds"], state["current_batch_size"]))
 
-    def test_safe_model_diagnostics_are_specific_durable_and_do_not_retry(self):
+    def test_safe_model_diagnostics_are_durable_and_retry_only_recoverable_outputs(self):
         for code, stage, reason in (
             ("model_output_empty", "parse", "空"),
             ("annotation_json_invalid", "parse", "JSON"),
@@ -239,12 +240,14 @@ class BackgroundTests(unittest.TestCase):
                 job = self.jobs[-1]
                 previous_jobs = len(self.jobs)
                 state = owner.run_batch(job["job_id"], job["ticket"])
-                self.assertEqual(("paused", code, stage), (state["status"], state["error_code"], state["error_stage"]))
+                retrying = code in background._RETRYABLE_ANNOTATIONS
+                self.assertEqual(("retrying" if retrying else "paused", code, stage),
+                                 (state["status"], state["error_code"], state["error_stage"]))
                 self.assertIn(reason, state["message"])
                 self.assertEqual({"expected": 2, "received": 0, "output_chars": 123,
                                   "field": "facets", "fields": ["note", "rating"]}, state["error_details"])
                 self.assertEqual(("", 0, 0), (state["cursor"], state["processed"], state["completed_batches"]))
-                self.assertEqual(previous_jobs, len(self.jobs))
+                self.assertEqual(previous_jobs + int(retrying), len(self.jobs))
                 self.assertEqual({}, self.library.approved())
                 saved = self.library.checkpoint(background.RESOURCE)
                 self.assertEqual(state["error_details"], saved["error_details"])
@@ -298,11 +301,13 @@ class BackgroundTests(unittest.TestCase):
         self.controller.infer = mock.Mock(side_effect=background.AnnotationError("annotation_json_invalid"))
         self.start()
         self.run_job(0)
+        self.assertEqual("retrying", self.controller.status()["status"])
+        self.controller.pause()
         self.controller.infer = self.infer
         state = self.start("resume", job_id="start")
         self.assertEqual(("", "", {}), (state["error_code"], state["error_stage"], state["error_details"]))
         self.controller.state.update(error_code="old", error_stage="parse", error_details={"expected": 2})
-        state = self.run_job(1)
+        state = self.run_job(2)
         self.assertEqual(("", "", {}), (state["error_code"], state["error_stage"], state["error_details"]))
 
     def test_exact_native_cancellation_cleans_running_state_and_propagates(self):
@@ -380,17 +385,17 @@ class BackgroundTests(unittest.TestCase):
         self.assertIn("JSON", state["message"])
         self.assertEqual(("", 0, 0), (state["cursor"], state["processed"], state["completed_batches"]))
         self.assertEqual(1, post.call_count)
-        self.assertEqual(1, len(self.jobs))
+        self.assertEqual(("retrying", 2), (state["status"], len(self.jobs)))
         self.assertNotIn("SECRET", json.dumps(state) + json.dumps(self.library.checkpoint(runtime.RESOURCE)))
 
-    def test_retry_is_bounded_and_does_not_advance_cursor(self):
+    def test_retry_backoff_is_bounded_while_attempts_continue_without_cursor_advance(self):
         import requests
         self.controller.infer = lambda *_args, **_kwargs: (_ for _ in ()).throw(requests.Timeout("SECRET"))
         self.start()
-        for index in range(3):
+        for index in range(8):
             self.run_job(index)
-        self.assertEqual([0, 5, 10], [job["delay"] for job in self.jobs])
-        self.assertEqual("paused", self.controller.status()["status"])
+        self.assertEqual([0, 5, 10, 20, 40, 80, 160, 300, 300], [job["delay"] for job in self.jobs])
+        self.assertEqual("retrying", self.controller.status()["status"])
         self.assertEqual("", self.controller.status()["cursor"])
 
     def test_http_retry_only_for_rate_limit_or_temporary_server_failures(self):
@@ -411,7 +416,7 @@ class BackgroundTests(unittest.TestCase):
                     if state["status"] == "paused":
                         break
                 self.assertEqual(3 if code in {429, 500, 502, 503, 504} else 1, len(calls))
-                self.assertEqual("paused", state["status"])
+                self.assertEqual("retrying" if code in {429, 500, 502, 503, 504} else "paused", state["status"])
                 self.assertNotIn("SECRET", json.dumps(state))
 
     def test_tail_completion_revisits_new_names_before_cursor(self):
@@ -524,8 +529,14 @@ class BackgroundTests(unittest.TestCase):
             self.assertTrue(valid, (error, node_errors))
             server = SimpleNamespace(client_id=None, last_node_id=None, sockets_metadata={}, send_sync=lambda *_args: None)
             executor = PromptExecutor(server, cache_type=False, cache_args={"ram": 0., "ram_inactive": 0.})
-            executor.execute(filtered["prompt"], "control", {}, execute_outputs=outputs)
-            self.assertTrue(executor.success, executor.status_messages)
+
+            def execute_checked(prompt, prompt_id, targets):
+                # Newer ComfyUI returns a PromptRun. Older versions store the result on the executor.
+                run = executor.execute(prompt, prompt_id, {}, execute_outputs=targets) or executor
+                self.assertTrue(run.success, run.status_messages)
+                return run
+
+            execute_checked(filtered["prompt"], "control", outputs)
             self.assertEqual(["fixture.gguf"], model_calls)
             self.assertEqual(1, len(self.jobs))
             job = self.jobs[0]
@@ -533,8 +544,7 @@ class BackgroundTests(unittest.TestCase):
                 "inputs": {"job_id": job["job_id"], "ticket": job["ticket"], "local_model": ["1", 0]}}}
             valid, error, outputs, node_errors = __import__("asyncio").run(validate_prompt("batch", batch_prompt, ["batch"]))
             self.assertTrue(valid, (error, node_errors))
-            executor.execute(batch_prompt, "batch", {}, execute_outputs=outputs)
-            self.assertTrue(executor.success, executor.status_messages)
+            execute_checked(batch_prompt, "batch", outputs)
             self.assertEqual(2, self.controller.status()["processed"])
             self.assertEqual(2, len(self.jobs), "the next batch is queued without another browser request")
             self.controller.pause()
@@ -548,13 +558,11 @@ class BackgroundTests(unittest.TestCase):
             direct_prompt["42"]["inputs"]["selection_data"] = json.dumps(direct_controls)
             valid, error, outputs, node_errors = __import__("asyncio").run(validate_prompt("direct", direct_prompt, ["42"]))
             self.assertTrue(valid, (error, node_errors))
-            executor.execute(direct_prompt, "direct", {}, execute_outputs=["42"])
-            self.assertTrue(executor.success, executor.status_messages)
-            self.assertEqual("queued", executor.history_result["outputs"]["42"]["danbooru_library_background"][0]["status"])
+            direct_run = execute_checked(direct_prompt, "direct", ["42"])
+            self.assertEqual("queued", direct_run.history_result["outputs"]["42"]["danbooru_library_background"][0]["status"])
             no_op_prompt = {"4": direct_prompt["4"], "42": {"class_type": "DanbooruVueSearchNode",
                 "inputs": {"selection_data": "{}", "clip": ["4", 0]}}}
-            executor.execute(no_op_prompt, "unused-clip", {}, execute_outputs=["42"])
-            self.assertTrue(executor.success, executor.status_messages)
+            execute_checked(no_op_prompt, "unused-clip", ["42"])
             self.controller.pause()
             clip_prompt = deepcopy(direct_prompt)
             clip_prompt["4"] = {"class_type": "FixtureClipSource", "inputs": {"name": "native-clip"}}
@@ -564,15 +572,13 @@ class BackgroundTests(unittest.TestCase):
             clip_prompt["42"]["inputs"]["selection_data"] = json.dumps(clip_controls)
             scoped = make_prompt_filter(NODE_CLASS_MAPPINGS, registry)({"prompt": clip_prompt})
             self.assertEqual({"4", "42"}, set(scoped["prompt"]), "CLIP wins over the wired paid API branch")
-            executor.execute(clip_prompt, "clip-control", {}, execute_outputs=["42"])
-            self.assertTrue(executor.success, executor.status_messages)
+            execute_checked(clip_prompt, "clip-control", ["42"])
             self.assertEqual("clip", self.controller.context["port"])
             job = self.jobs[-1]
             clip_batch = {"4": clip_prompt["4"], "batch": {"class_type": runtime.BATCH_CLASS,
                 "inputs": {"job_id": job["job_id"], "ticket": job["ticket"], "clip": ["4", 0]}}}
             with mock.patch.object(self.controller, "infer", wraps=self.infer) as infer:
-                executor.execute(clip_batch, "clip-batch", {}, execute_outputs=["batch"])
-                self.assertTrue(executor.success, executor.status_messages)
+                execute_checked(clip_batch, "clip-batch", ["batch"])
                 self.assertIs(native_clip, infer.call_args.kwargs["clip"])
             self.assertEqual(["native-clip"], clip_calls)
 

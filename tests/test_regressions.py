@@ -772,6 +772,38 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual("*Fate_stay*", get.call_args.args[1]["search[name_matches]"])
         self.assertEqual("series", get.call_args.args[1]["search[category]"])
 
+    def test_danbooru_gallery_exposes_fitted_image_and_exact_identity(self):
+        from eagle_suite_test_package.eagle_suite import danbooru_search as search
+
+        posts = [
+            {
+                "id": 1, "file_url": "https://cdn.invalid/original/one.jpg",
+                "preview_file_url": "https://cdn.invalid/180x180/one.jpg", "md5": "a" * 32,
+                "media_asset": {
+                    "id": 101, "image_width": 800, "image_height": 1200, "pixel_hash": "b" * 32,
+                    "variants": [
+                        {"type": "180x180", "url": "https://cdn.invalid/180x180/one.jpg"},
+                        {"type": "360x360", "url": "https://cdn.invalid/360x360/one.jpg"},
+                    ],
+                },
+            },
+            {"id": 2, "file_ext": "webm", "file_url": "https://cdn.invalid/original/two.webm",
+             "preview_file_url": "https://cdn.invalid/180x180/two.jpg"},
+            {"id": 3, "tag_string_meta": "ai-generated", "file_url": "https://cdn.invalid/original/hidden.jpg"},
+        ]
+        with mock.patch.object(search, "load_settings", return_value={"hide_ai": True}), mock.patch.object(
+            search, "_danbooru_get", return_value=posts
+        ):
+            results, has_more = search._fetch_posts("", 1, 3, "general", True)
+
+        self.assertTrue(has_more, "Filtering gallery content must not suppress the next remote page")
+        self.assertEqual([1, 2], [item["id"] for item in results])
+        first, clip = results
+        self.assertEqual("https://cdn.invalid/360x360/one.jpg", first["gallery_preview_url"])
+        self.assertEqual((101, "a" * 32, "b" * 32), (first["media_asset_id"], first["md5"], first["pixel_hash"]))
+        self.assertEqual((800, 1200), (first["image_width"], first["image_height"]))
+        self.assertEqual(posts[1]["preview_file_url"], clip["gallery_preview_url"])
+
     def test_llamacpp_uses_reasoning_content_when_final_content_is_empty(self):
         from eagle_suite_test_package.eagle_suite import local_llm_node
 
@@ -1100,12 +1132,36 @@ legacy prompt
         self.assertFalse(info["loras"][0]["enabled"])
         self.assertEqual("", triggers)
 
+    def test_lora_explicit_empty_selection_ignores_stale_cache(self):
+        from eagle_suite_test_package.eagle_suite import lora_gallery
+
+        model, clip = object(), object()
+        cache = {
+            "selections": [{"id": "stale", "enabled": False}],
+            "weights": {"stale": 1.0},
+            "enabled": {"stale": False},
+        }
+        scanned = {"items": [{"id": "stale", "name": "Stale LoRA", "path": "never-loaded.safetensors"}]}
+        with mock.patch.dict(lora_gallery._lora_selection_cache, {"test-node": cache}), \
+             mock.patch.object(lora_gallery, "_scan_loras", return_value=scanned) as scan:
+            node = lora_gallery.EagleLoraGalleryNode()
+            out_model, out_clip, info, triggers = node.load_loras(
+                model, '{"selections":[],"weights":{},"enabled":{}}', clip=clip, node_id="test-node",
+            )
+            self.assertIs(model, out_model)
+            self.assertIs(clip, out_clip)
+            self.assertEqual([], json.loads(info)["loras"])
+            self.assertEqual("", triggers)
+            scan.assert_not_called()
+            legacy_info = node.load_loras(model, "[]", clip=clip, node_id="test-node")[2]
+            self.assertEqual(1, json.loads(legacy_info)["selectedCount"])
+            scan.assert_called_once()
+
     def test_lora_card_places_civitai_button_beside_trigger_words(self):
         source = (REPO / "web" / "js" / "lora_gallery.js").read_text(encoding="utf-8")
         self.assertIn('class: "lg-card-meta"', source)
         self.assertIn(".lg-card-meta{display:flex;align-items:center", source)
         self.assertIn(".lg-civ-btn{position:static;flex:0 0 auto", source)
-        self.assertIn(".lg-img-box{position:relative;width:100%;height:164px", source)
 
     def test_prompt_preset_editor_uses_existing_or_custom_category(self):
         source = (REPO / "web" / "js" / "prompt_presets.js").read_text(encoding="utf-8")
@@ -1209,8 +1265,9 @@ legacy prompt
         self.assertEqual(9, schema["required"]["输入数量"][1]["max"])
         self.assertEqual(
             [f"字符串_{index}" for index in range(1, 10)],
-            list(schema["optional"]),
+            [name for name in schema["optional"] if name.startswith("字符串_")],
         )
+        self.assertEqual("选择编号", list(schema["optional"])[-1])
 
     def test_text_split_defaults_to_comma(self):
         from eagle_suite_test_package.eagle_suite.text_nodes import EagleSplitString, EagleTextStudio
@@ -1733,6 +1790,119 @@ legacy prompt
         self.assertEqual(("STRING", "STRING", "STRING"), EagleAPIUnifiedNode.RETURN_TYPES)
         self.assertEqual(("输出结果", "状态信息", "对话历史"), EagleAPIUnifiedNode.RETURN_NAMES)
 
+    def test_api_prompt_choices_retire_sd3_with_legacy_validation(self):
+        from eagle_suite_test_package.eagle_suite.api_model_loader import EagleAPIUnifiedNode
+        from eagle_suite_test_package.eagle_suite.prompt_format import PROMPT_PRESETS
+
+        choices = EagleAPIUnifiedNode.INPUT_TYPES()["required"]["prompt_model_type"][0]
+        self.assertNotIn("SD3", choices)
+        self.assertEqual([style for style in choices if style.startswith("MOSS")], ["MOSS 布局 JSON"])
+        self.assertIn("MOSS 布局 JSON", choices)
+        self.assertIn("SD3", PROMPT_PRESETS)  # Existing local LLM presets keep their saved choices.
+        self.assertIs(EagleAPIUnifiedNode.VALIDATE_INPUTS("SD3"), True)
+        self.assertIs(EagleAPIUnifiedNode.VALIDATE_INPUTS(None), True)  # Linked style before execution.
+        self.assertIsNot(EagleAPIUnifiedNode.VALIDATE_INPUTS("invalid"), True)
+
+    def test_anima_prompt_keeps_tags_and_natural_english_punctuation(self):
+        from eagle_suite_test_package.eagle_suite.prompt_format import format_output, get_user_suffix
+
+        caption = 'Under blue light, Ada watches the glyph "key_key", while mist rises.'
+        result = format_output(f"blue_hair, blue hair, highres\n\n{caption}", "anima")
+        self.assertEqual(result, f"blue hair, highres\n\n{caption}")
+        self.assertEqual(format_output("blue_hair, blue hair, highres", "anima"), "blue hair, highres, ")
+        self.assertIn("English caption", get_user_suffix("anima"))
+
+    def test_api_prose_styles_keep_user_language_and_fluid_prompt_output(self):
+        from eagle_suite_test_package.eagle_suite import api_model_loader as api
+
+        node = api.EagleAPIUnifiedNode()
+        config = {
+            "api_config_key": "fixture-key", "api_config_url": "https://example.invalid/v1",
+            "api_config_model": "fixture-llm", "system_template": "image_expert", "system_prompt": "",
+            "filter_intro": True, "temperature": 0.1, "max_tokens": 256, "seed": -1, "top_p": 1.0,
+            "response_format": "text", "batch_mode": "first", "max_image_size": 1024, "timeout": 30,
+        }
+        cases = (
+            (
+                "自然语言", "请用日文简述这份安排：星期五发货，星期一到达。",
+                "金曜日に発送し、月曜日に到着します。\n\n到着予定日は月曜日です。",
+                ("when an image is provided", "requested language"), ("按用户请求", "指定语言"),
+            ),
+            (
+                "FLUX", '用中文写一段提示词。一只白杯在蓝盒左侧，写着 "OPEN_LATE, 24h"。',
+                '白杯立在蓝盒左侧，杯身清楚写着 "OPEN_LATE, 24h"。杯口与盒盖平行。',
+                ("subject first", "spatial relationships", "quotation marks"),
+                ("descriptive prose", "verbatim"),
+            ),
+        )
+        with mock.patch.object(api, "_load_config", return_value={}), \
+             mock.patch.object(api, "_save_api_config"), \
+             mock.patch.object(api._cfg, "get_profile", return_value={}), \
+             mock.patch.object(node, "_request") as request:
+            for style, user_prompt, expected, system_phrases, suffix_phrases in cases:
+                with self.subTest(style=style):
+                    request.return_value = True, {"choices": [{"message": {"content": expected}}]}, "", 0.01
+                    result, status, history = node.process(prompt_model_type=style, user_prompt=user_prompt, **config)
+                    self.assertTrue(status.startswith("✅"), status)
+                    self.assertEqual(result, expected)
+                    self.assertEqual(json.loads(history)[-1]["content"], expected)
+                    messages = request.call_args.args[2]["messages"]
+                    self.assertTrue(messages[-1]["content"].startswith(user_prompt))
+                    for phrase in system_phrases:
+                        self.assertIn(phrase, messages[0]["content"].lower())
+                    suffix = messages[-1]["content"][len(user_prompt):]
+                    for phrase in suffix_phrases:
+                        self.assertIn(phrase, suffix.lower())
+
+    def test_api_moss_layout_compiles_supported_json_and_keeps_visible_text(self):
+        from eagle_suite_test_package.eagle_suite import api_model_loader as api
+
+        layout = {"width": 1536, "height": 1024, "bbox_coord_space": "abs", "bbox_format": "xyxy",
+                  "summary": {"caption": "A campaign poster", "canvas": "single", "meta": ["poster"]},
+                  "items": [{"label": "text", "caption": "Bold title", "text": "展览\nOPEN",
+                             "bbox": [176.4, 224.2, 799.2, 863.8], "palette": ["#FFFFFF"]}]}
+        node = api.EagleAPIUnifiedNode()
+        config = {"api_config_key": "fixture-key", "api_config_url": "https://example.invalid/v1",
+                  "api_config_model": "fixture-llm", "system_template": "custom", "system_prompt": "Keep typography.",
+                  "user_prompt": "1536x1024 的海报", "filter_intro": True, "temperature": .1,
+                  "max_tokens": 4096, "seed": -1, "top_p": 1.0, "response_format": "text", "batch_mode": "first",
+                  "max_image_size": 1024, "timeout": 30}
+
+        def response(value):
+            return True, {"choices": [{"message": {"content": value}}]}, "", .01
+
+        with mock.patch.object(api, "_load_config", return_value={}), \
+             mock.patch.object(api, "_save_api_config"), \
+             mock.patch.object(api._cfg, "get_profile", return_value={}), \
+             mock.patch.object(node, "_request", return_value=response(
+                 "```json\n" + json.dumps(layout, ensure_ascii=False) + "\n```")) as request:
+            result, status, history = node.process(prompt_model_type="MOSS 布局 JSON", **config)
+            self.assertTrue(status.startswith("✅"), status)
+            data = json.loads(result)
+            self.assertEqual(set(data), {"summary", "items", "bbox_coord_space", "bbox_format"})
+            self.assertEqual(data["bbox_coord_space"], "abs_centralized")
+            self.assertEqual(data["bbox_format"], "yxyx")
+            self.assertEqual(data["items"][0]["bbox"], [-288, -592, 352, 32])
+            self.assertEqual(data["items"][0]["text"], "展览\nOPEN")
+            self.assertEqual(data["items"][0]["palette"], ["#FFFFFF"])
+            self.assertEqual(json.loads(history)[-1]["content"], result)
+            self.assertNotIn("fixture-key", result + status + history)
+            self.assertIn("1536x1024 的海报", request.call_args.args[2]["messages"][-1]["content"])
+            self.assertIn("Keep typography.", request.call_args.args[2]["messages"][0]["content"])
+
+            request.return_value = response(result)
+            self.assertEqual(node.process(prompt_model_type="MOSS 布局 JSON", **config)[0], result)
+            invalid = {**layout, "items": [{**layout["items"][0], "bbox": [0, 0, 1700, 20]}]}
+            request.return_value = response(json.dumps(invalid))
+            result, status, history = node.process(prompt_model_type="MOSS 布局 JSON", history="[]", **config)
+            self.assertEqual(result, "")
+            self.assertIn("MOSS 布局", status)
+            self.assertEqual(history, "[]")
+
+            request.return_value = response('展览海报，正中写着“OPEN”。')
+            node.process(prompt_model_type="SD3", **config)
+            self.assertIn("FLUX", request.call_args.args[2]["messages"][0]["content"])
+
     def test_director_media_ports_are_split(self):
         from eagle_suite_test_package.eagle_suite.h3_director_node import (
             EagleH3DirectorNode,
@@ -2243,13 +2413,14 @@ legacy prompt
 
         self.assertEqual(("VIDEO", "VIDEO"), EagleImagesToVideo.RETURN_TYPES[2::2])
         self.assertEqual("VIDEO", EagleImagesToVideo.INPUT_TYPES()["optional"]["input_video"][0])
-        self.assertEqual("VIDEO", EagleVideoConverter.INPUT_TYPES()["optional"]["video"][0])
+        self.assertEqual("VIDEO,IMAGE", EagleVideoConverter.INPUT_TYPES()["optional"]["video"][0])
         self.assertEqual("VIDEO", EagleVideoConverter.RETURN_TYPES[3])
         self.assertEqual("VIDEO", EagleBatchVideoLoader.RETURN_TYPES[6])
         self.assertTrue(EagleBatchVideoLoader.OUTPUT_IS_LIST[6])
         self.assertEqual("VIDEO", EagleVideoFrameExtractor.RETURN_TYPES[4])
         self.assertEqual("AUDIO", EagleVideoFrameExtractor.RETURN_TYPES[-1])
-        self.assertEqual("VIDEO", EagleVideoInfo.RETURN_TYPES[-1])
+        self.assertEqual(("video", "filenames", "file_path"), EagleVideoInfo.RETURN_NAMES[6:])
+        self.assertEqual(("VIDEO", "VHS_FILENAMES", "STRING"), EagleVideoInfo.RETURN_TYPES[6:])
         self.assertEqual("VIDEO", EagleAudioExtractor.INPUT_TYPES()["required"]["video_path"][0])
         self.assertEqual(("VIDEO", "VIDEO", "AUDIO"), EagleAdvancedVideoSaver.RETURN_TYPES[:3])
 
@@ -2367,6 +2538,34 @@ legacy prompt
             self.assertEqual("preview.mp4", result["images"][0]["filename"])
             self.assertEqual("video/mp4", result["images"][0]["format"])
             self.assertEqual((True,), result["animated"])
+
+    def test_advanced_video_saver_compressed_preview_retains_workflow_metadata(self):
+        import av
+        from eagle_suite_test_package.eagle_suite.advanced_video_saver import EagleAdvancedVideoSaver
+
+        saver = EagleAdvancedVideoSaver()
+        prompt = {"1": {"class_type": "Test", "inputs": {}}}
+        workflow = {"nodes": [], "links": [], "version": 0.4}
+        bundle = saver._build_workflow_bundle(prompt, {"workflow": workflow})
+        with tempfile.TemporaryDirectory() as directory:
+            for extension in ("mp4", "mov"):
+                with self.subTest(extension=extension):
+                    source = pathlib.Path(directory, f"source.{extension}")
+                    preview = pathlib.Path(directory, f"preview.{extension}")
+                    subprocess.run(
+                        [saver._media_tool("ffmpeg"), "-y", "-f", "lavfi", "-i",
+                         "color=c=black:s=64x64:d=0.2", "-c:v", "libx264", "-pix_fmt",
+                         "yuv420p", str(source)], capture_output=True, check=True,
+                    )
+                    embedded = saver._embed_workflow_in_video(source, bundle)
+                    self.assertTrue(embedded["success"], embedded["message"])
+
+                    saver._create_preview_video(source, preview)
+
+                    with av.open(str(preview)) as container:
+                        self.assertEqual(32, container.streams.video[0].width)
+                        self.assertEqual(workflow, json.loads(container.metadata["workflow"]))
+                        self.assertEqual(prompt, json.loads(container.metadata["prompt"]))
 
     def test_gif_creates_standard_workflow_png(self):
         from PIL import Image

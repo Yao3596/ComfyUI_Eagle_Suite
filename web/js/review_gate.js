@@ -1,6 +1,8 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
-import { downstreamOutputIds, pauseReviewAutoQueue, queueNodeTask, createReviewLoopController, withReviewApprovalScope } from "./review_gate_flow.js";
+import { downstreamOutputIds, pauseReviewAutoQueue, queueNodeTask, createReviewLoopController, withReviewApprovalScope, withWorkflowInputScope } from "./review_gate_flow.js";
+import { findReviewPreview, previewImagePath } from "./review_gate_history.js";
+import { createReviewImageEditor } from "./review_image_editor.js";
 import "./node_scroll.js";
 
 const STYLE_ID = "eagle-review-gate-style";
@@ -8,6 +10,371 @@ const IMAGE_TARGET_TYPES = new Set(["LoadImage", "EagleImageMaskEditor"]);
 const reviewNodes = new Set();
 const shortcutConnectors = new WeakSet();
 const watchedImageGraphs = new WeakSet();
+const COLOR_STRENGTH = "颜色校准强度";
+const COLOR_METHOD = "颜色校准方式";
+const COLOR_METHODS = ["Lab 颜色匹配", "RGB 颜色匹配", "直方图匹配", "保亮度纠偏", "参考色彩匹配"];
+const EDITOR_SETTINGS = "图像编辑设置";
+const EDITOR_REQUEST = "编辑请求";
+
+function editorSettings(node) {
+  const value = node.widgets?.find(widget => widget.name === EDITOR_SETTINGS)?.value;
+  try {
+    const settings = typeof value === "string" ? JSON.parse(value || "{}") : value;
+    return settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  } catch { return {}; }
+}
+
+function saveEditorSettings(node, recipe) {
+  const widget = node.widgets?.find(item => item.name === EDITOR_SETTINGS);
+  if (widget) widget.value = JSON.stringify(recipe);
+  node.setDirtyCanvas?.(true, true);
+}
+
+function normalizedColorMethod(value) {
+  return COLOR_METHODS.includes(value) ? value : COLOR_METHODS[0];
+}
+
+function normalizedColorStrength(value) {
+  if (typeof value !== "number" && typeof value !== "string") return 0;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : 0;
+}
+
+function editableReviewCandidate(view) {
+  return !!view?.candidate?.id && !viewingPrevious(view) &&
+    ["pending", "completed", "approved", "bypass", "error", "edit_error"].includes(view.state);
+}
+
+function hasComparisonInput(node) {
+  if (!node.graph) return false;
+  const slot = node.inputs?.findIndex((input) => input.name === "对比图像") ?? -1;
+  return slot >= 0 && !!node.getInputLink?.(slot);
+}
+
+function syncColorControl(node) {
+  for (const name of [COLOR_STRENGTH, COLOR_METHOD]) {
+    const widget = node.widgets?.find((item) => item.name === name);
+    if (!widget) continue;
+    const normalize = name === COLOR_STRENGTH ? normalizedColorStrength : normalizedColorMethod;
+    widget.value = normalize(widget.value);
+    if (!widget._eagleColorControl) {
+      const original = {
+        type: widget.type, options: { ...(widget.options || {}) },
+        computeSize: widget.computeSize, draw: widget.draw,
+      };
+      widget._eagleColorControl = original;
+      const callback = widget.callback;
+      widget.callback = function(value) {
+        const view = node._eagleReviewView;
+        if (view?.showPrevious && view.candidate && view.historyColorValues) {
+          widget.value = view.historyColorValues[name];
+          node.setDirtyCanvas?.(true, true);
+          return;
+        }
+        if (view?.busy && view.candidate) {
+          widget.value = name === COLOR_STRENGTH ? view.candidate.strength : view.candidate.method;
+          node.setDirtyCanvas?.(true, true);
+          return;
+        }
+        widget.value = normalize(value);
+        const result = callback?.call(this, widget.value, ...Array.prototype.slice.call(arguments, 1));
+        scheduleColorPreview(node);
+        if (view?.candidate && ["completed", "approved", "bypass"].includes(view.state)) {
+          view.status.textContent = "颜色参数已修改，请重新运行以更新预览";
+        }
+        return result;
+      };
+      const serialize = widget.serializeValue;
+      widget.serializeValue = function() {
+        if (!hasComparisonInput(node)) return name === COLOR_STRENGTH ? 0 : COLOR_METHODS[0];
+        const value = serialize ? serialize.apply(this, arguments) : widget.value;
+        return value?.then ? value.then(normalize) : normalize(value);
+      };
+    }
+    // Converted widgets remain controlled by ComfyUI's connected input socket.
+    if (String(widget.type).startsWith("converted-widget")) continue;
+    const original = widget._eagleColorControl;
+    const available = hasComparisonInput(node);
+    const historical = !!(node._eagleReviewView?.showPrevious && node._eagleReviewView?.candidate);
+    widget.type = available ? original.type : "hidden";
+    widget.options = available ? { ...original.options, disabled: historical } : {
+      ...original.options, hidden: true, vueNode: "never", hideInPanel: true,
+    };
+    widget.hidden = !available;
+    widget.disabled = !available || historical;
+    widget.computeSize = available ? original.computeSize : () => [0, -4];
+    widget.draw = available ? original.draw : () => {};
+    if (widget.inputEl) widget.inputEl.style.display = available ? "" : "none";
+    // Nodes 2.0 observes array replacement, not nested native widget options.
+    const index = node.widgets.indexOf(widget);
+    if (index >= 0) node.widgets.splice(index, 1, widget);
+    node.setDirtyCanvas?.(true, true);
+  }
+}
+
+function cancelColorPreview(view) {
+  if (!view) return;
+  view.colorSequence = (view.colorSequence || 0) + 1;
+  if (view.colorTimer != null) clearTimeout(view.colorTimer);
+  view.colorRequest?.abort();
+  view.editorResultRequest?.abort();
+  view.editorResultRequest = null;
+  view.colorRequest = null;
+  view.colorResolve?.(null);
+  view.colorResolve = null;
+  view.colorBusy = false;
+  view.colorError = false;
+}
+
+async function loadColorPreview(item, signal) {
+  if (!item?.filename) throw new Error("校正预览为空，请重新调整或重新运行");
+  const image = new Image();
+  image.src = api.apiURL(previewImagePath(item));
+  await Promise.race([
+    image.decode(),
+    new Promise((_, reject) => {
+      const abort = () => reject(Object.assign(new Error("已取消"), { name: "AbortError" }));
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }),
+  ]);
+}
+
+function scheduleColorPreview(node, options = {}) {
+  const view = node._eagleReviewView;
+  const candidate = view?.candidate;
+  if (!editableReviewCandidate(view) || view.busy ||
+      (!options.editor && !hasComparisonInput(node))) return Promise.resolve(null);
+  if (!options.editor && candidate.referenceChanged) {
+    view.status.textContent = "参考图连线已改变，请重新运行以读取新参考；仍可打开大窗调色";
+    return Promise.resolve(null);
+  }
+  const strengthWidget = node.widgets?.find(item => item.name === COLOR_STRENGTH);
+  const methodWidget = node.widgets?.find(item => item.name === COLOR_METHOD);
+  const converted = widget => String(widget?.type).startsWith("converted-widget");
+  if (!options.editor && [strengthWidget, methodWidget].some(converted)) return Promise.resolve(null);
+  const strength = candidate.referenceChanged ? 0 : normalizedColorStrength(
+    converted(strengthWidget) ? candidate.strength : strengthWidget?.value);
+  const method = normalizedColorMethod(converted(methodWidget) ? candidate.method : methodWidget?.value);
+  cancelColorPreview(view);
+  // An explicit edit reopens this retained result for confirmation. It never
+  // queues upstream generation, nor repeats a previous downstream save.
+  reviewLoop.forgetNode?.(node);
+  view.state = "pending";
+  view.root?.classList.toggle("waiting", true);
+  let resolve;
+  const completed = new Promise(done => { resolve = done; });
+  view.colorResolve = resolve;
+  const sequence = view.colorSequence;
+  const request = new AbortController();
+  view.colorRequest = request;
+  view.colorBusy = true;
+  node._eagleReviewToken = "";
+  view.status.textContent = "正在更新颜色预览…";
+  updateApproveButton(node, view);
+  const isCurrent = () => node._eagleReviewView === view && view.candidate === candidate &&
+    view.state === "pending" && view.colorSequence === sequence && !request.signal.aborted;
+  view.colorTimer = setTimeout(async () => {
+    try {
+      const response = await api.fetchApi("/eagle_review/color_preview", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node_id: candidate.nodeId || String(node.id), candidate_id: candidate.id,
+          revision: sequence, strength, method, editor: options.editor || editorSettings(node) }),
+        signal: request.signal, timeoutMs: 120000,
+      });
+      const payload = await response.json();
+      if (!isCurrent()) return;
+      if (!response.ok) throw new Error(payload.error || `校正失败（HTTP ${response.status}）`);
+      if (payload.candidate_id !== candidate.id || payload.revision !== sequence ||
+          (payload.ready !== false && !payload.token) ||
+          !Array.isArray(payload.images) || !payload.images.length) throw new Error("校正结果已过期，请重新调整或重新运行");
+      let loadedIndex = -1;
+      const selectedIndex = () => Math.min(candidate.imageIndex || 0, payload.images.length - 1);
+      // Paging can continue while the server works. Only unlock after the
+      // frame that will actually be displayed has decoded successfully.
+      while (isCurrent() && loadedIndex !== selectedIndex()) {
+        loadedIndex = selectedIndex();
+        await loadColorPreview(payload.images[loadedIndex], request.signal);
+      }
+      if (!isCurrent()) return;
+      candidate.images = payload.images;
+      candidate.strength = strength;
+      candidate.method = method;
+      candidate.editor = payload.editor || options.editor || editorSettings(node);
+      if (Array.isArray(payload.original_images)) candidate.originalImages = payload.original_images;
+      candidate.ready = payload.ready !== false;
+      candidate.summary = payload.summary || candidate.summary;
+      if (payload.workflow) candidate.workflow = payload.workflow;
+      node._eagleReviewToken = candidate.ready ? payload.token : "";
+      view.colorBusy = false;
+      view.colorError = false;
+      view.status.textContent = candidate.ready ? "等待确认：颜色预览已更新" : "调色预览已更新，请应用模型放大后再确认";
+      if (!viewingPrevious(view)) {
+        const split = view.splitInput.value;
+        const wiping = view.viewport.classList.contains("wiping");
+        drawPreview(node, view);
+        view.splitInput.value = split;
+        if (wiping) setComparisonPosition(view, Number(split));
+      }
+      resolve({ imageUrl: api.apiURL(previewImagePath(candidate.images[candidate.imageIndex || 0])),
+        summary: candidate.summary, ready: candidate.ready });
+    } catch (error) {
+      if (!isCurrent()) return;
+      view.colorBusy = false;
+      view.colorError = true;
+      view.status.textContent = `颜色预览更新失败：${error.message || String(error)}；可重新调整重试`;
+      resolve(null);
+    } finally {
+      if (isCurrent()) {
+        view.colorRequest = null;
+        if (view.colorResolve === resolve) view.colorResolve = null;
+        updateApproveButton(node, view);
+        view.editor?.update();
+      }
+    }
+  }, 120);
+  return completed;
+}
+
+async function applyEditorModel(node, recipe) {
+  const view = node._eagleReviewView;
+  const candidate = view?.candidate;
+  const request = node.widgets?.find(widget => widget.name === EDITOR_REQUEST);
+  if (!editableReviewCandidate(view) || !request || view.busy) {
+    throw new Error("请先重新运行到等待确认，再应用模型放大");
+  }
+  if (app.processingQueue) throw new Error("正在提交其他任务，请稍后再试");
+  // Commit the latest color/grade recipe before the heavyweight queue action;
+  // a superseded HTTP worker must never feed an older grade to the model.
+  const preview = await scheduleColorPreview(node, { editor: recipe });
+  if (!preview || node._eagleReviewView !== view || view.candidate !== candidate || view.state !== "pending") {
+    throw new Error("调色预览尚未完成或候选已过期，请重试");
+  }
+  cancelColorPreview(view);
+  saveEditorSettings(node, recipe);
+  view.editorApplying = view.busy = true;
+  view.editorErrorNodes = new Set([String(node.id), candidate.nodeId || String(node.id)]);
+  const modelTargets = [];
+  if (recipe.upscale?.source === "external") {
+    const modelSlot = node.inputs?.findIndex(input => input.name === "upscale_model") ?? -1;
+    const modelLink = modelSlot >= 0 ? node.getInputLink?.(modelSlot) : null;
+    if (modelLink) modelTargets.push(String(modelLink.origin_id));
+    const pending = modelLink ? [modelLink.origin_id] : [];
+    const prefix = (candidate.nodeId || "").split(":").slice(0, -1).join(":");
+    while (pending.length) {
+      const id = pending.pop();
+      if (view.editorErrorNodes.has(String(id))) continue;
+      view.editorErrorNodes.add(String(id));
+      if (prefix) view.editorErrorNodes.add(`${prefix}:${id}`);
+      const source = node.graph?.getNodeById?.(id);
+      for (const input of source?.inputs || []) {
+        const link = node.graph?.links?.get?.(input.link) || node.graph?.links?.[input.link];
+        if (link?.origin_id != null) pending.push(link.origin_id);
+      }
+    }
+  }
+  node._eagleReviewToken = "";
+  view.status.textContent = "已提交模型放大，等待编辑结果…";
+  updateApproveButton(node, view);
+  request.value = JSON.stringify({ node_id: candidate.nodeId || String(node.id), candidate_id: candidate.id,
+    revision: view.colorSequence, editor: recipe });
+  try {
+    await withWorkflowInputScope(node.graph, modelTargets, () => queueNodeTask(app, node, { api }), node);
+    return { submitted: true };
+  } catch (error) {
+    view.editorApplying = view.busy = false;
+    view.colorError = true;
+    view.status.textContent = `模型放大提交失败：${error.message || String(error)}`;
+    updateApproveButton(node, view);
+    throw error;
+  } finally {
+    request.value = "";
+  }
+}
+
+async function receiveEditorResult(node, payload) {
+  const view = node._eagleReviewView;
+  const candidate = view?.candidate;
+  if (!view || !candidate || payload.candidate_id !== candidate.id) return;
+  cancelColorPreview(view);
+  const request = new AbortController();
+  view.editorResultRequest = request;
+  const sequence = view.colorSequence;
+  const current = () => node._eagleReviewView === view && view.candidate === candidate &&
+    view.colorSequence === sequence && !request.signal.aborted;
+  view.editorApplying = view.busy = true;
+  node._eagleReviewToken = "";
+  view.status.textContent = "放大已完成，正在加载确认预览…";
+  updateApproveButton(node, view);
+  try {
+    let loaded = -1;
+    const index = () => Math.min(candidate.imageIndex || 0, (payload.images?.length || 1) - 1);
+    while (current() && loaded !== index()) {
+      loaded = index();
+      await loadColorPreview(payload.images?.[loaded], request.signal);
+    }
+    if (!current()) return;
+    view.editorResultRequest = null;
+    view.editorApplying = view.busy = false;
+    showReview(node, payload);
+  } catch (error) {
+    if (!current()) return;
+    view.editorResultRequest = null;
+    view.editorApplying = view.busy = false;
+    view.colorError = true;
+    view.status.textContent = `放大预览加载失败：${error.message || String(error)}；请重试`;
+    updateApproveButton(node, view);
+  }
+}
+
+function openReviewEditor(node) {
+  const view = node._eagleReviewView;
+  if (!view || view.busy || viewingPrevious(view)) return;
+  view.editor ||= createReviewImageEditor({
+    getState() {
+      const candidate = view.candidate;
+      const item = candidate?.images[candidate.imageIndex || 0];
+      const originals = candidate?.originalImages || [];
+      const original = originals.length === 1 ? originals[0] : originals[candidate?.imageIndex || 0];
+      const references = candidate?.referenceImages || [];
+      const reference = references.length === 1 ? references[0] : references[candidate?.imageIndex || 0];
+      const modelSlot = node.inputs?.findIndex(input => input.name === "upscale_model") ?? -1;
+      return {
+        imageUrl: item ? api.apiURL(previewImagePath(item)) : "",
+        beforeUrl: original ? api.apiURL(previewImagePath(original)) : "",
+        referenceUrl: reference ? api.apiURL(previewImagePath(reference)) : "",
+        recipe: editorSettings(node), editable: editableReviewCandidate(view) && !view.busy,
+        externalModel: modelSlot >= 0 && !!node.getInputLink?.(modelSlot),
+        busy: view.busy || view.colorBusy, summary: candidate?.summary || "",
+      };
+    },
+    async onPreview(recipe, options = {}) {
+      if (view !== node._eagleReviewView || !editableReviewCandidate(view)) return null;
+      saveEditorSettings(node, recipe);
+      if (options.restore && recipe.upscale?.enabled) return applyEditorModel(node, recipe);
+      const result = await scheduleColorPreview(node, { editor: recipe });
+      if (!result && !options.signal?.aborted) throw new Error(view.status.textContent || "编辑预览未完成，请重试");
+      return result;
+    },
+    async onApply(recipe) {
+      saveEditorSettings(node, recipe);
+      if (!editableReviewCandidate(view)) {
+        view.status.textContent = "编辑设置已保存，请重新运行以更新预览";
+        return { saved: true };
+      }
+      if (recipe.upscale?.enabled) return applyEditorModel(node, recipe);
+      const applied = await scheduleColorPreview(node, { editor: recipe });
+      if (!applied) throw new Error("编辑预览尚未完成或已过期，请重试");
+      return applied;
+    },
+    async loadModels() {
+      const response = await api.fetchApi("/models/upscale_models");
+      if (!response.ok) throw new Error("读取本地放大模型失败");
+      return response.json();
+    },
+  });
+  view.editor.open();
+}
 
 function repeatEnabled(node) {
   return !!node._eagleReviewView &&
@@ -90,22 +457,33 @@ function installStyle() {
   document.head.appendChild(style);
 }
 
-function syncImageOutput(node) {
+function syncReviewPorts(node) {
+  // Keep workflow keys and custom labels intact. Only the result follows the source.
+  const input = node.inputs?.[0];
+  if (input?.name === "value") {
+    input.localized_name = "预览输入";
+    input.type = "*";
+  }
   const output = node.outputs?.[0];
-  if (!node.graph || !output) return false;
+  if (!output) return false;
+  output.localized_name = "确认结果";
+  if (!node.graph) return false;
   const link = node.getInputLink?.(0);
   const source = link && node.graph.getNodeById?.(link.origin_id)?.outputs?.[link.origin_slot];
-  const type = source?.type || link?.type;
-  const view = node._eagleReviewView;
-  const lastResult = view?.candidate ?? view?.previousCandidate;
-  const isImage = type === "IMAGE" || !!(link && type === "*" && lastResult?.images.length);
-  const outputType = isImage ? "IMAGE" : "*";
+  const type = source?.type ?? link?.type;
+  const inputType = typeof type === "string" && type ? type : "*";
+  const outputType = node.properties?.eagleReviewAlwaysAny === true ? "*" : inputType;
   if (output.type !== outputType) {
     if (node.setOutputDataType) node.setOutputDataType(0, outputType);
     else output.type = outputType;
     node.setDirtyCanvas?.(true, true);
+    // LiteGraph updates existing links, but doesn't notify a chained review node.
+    for (const next of node.getOutputNodes?.(0) ?? []) {
+      if (next.type === "EagleReviewGate" && next.getInputLink?.(0)?.origin_id === node.id) syncReviewPorts(next);
+    }
   }
-  return isImage;
+  // Use the actual input for the image shortcut even when the output stays wildcard.
+  return inputType === "IMAGE" || !!(link && inputType === "*" && node._eagleReviewView?.candidate?.images.length);
 }
 
 function installSaveShortcut() {
@@ -121,9 +499,9 @@ function installSaveShortcut() {
     if (connector.renderLinks.length !== 1 || drag?.toType !== "input" || drag.fromReroute ||
         node?.type !== "EagleReviewGate" || node.graph !== canvas.graph ||
         drag.fromSlotIndex !== 0 || pointer?.shiftKey ||
-        !Number.isFinite(pointer?.canvasX) || !Number.isFinite(pointer?.canvasY) || !syncImageOutput(node)) return;
+        !Number.isFinite(pointer?.canvasX) || !Number.isFinite(pointer?.canvasY) || !syncReviewPorts(node)) return;
 
-    const saver = globalThis.LiteGraph?.createNode("SaveImage");
+    const saver = globalThis.LiteGraph?.createNode("EagleSaver");
     const input = saver?.findInputSlot("images");
     if (!saver || input == null || input < 0) return;
     saver.pos = [pointer.canvasX, pointer.canvasY];
@@ -139,14 +517,13 @@ function installSaveShortcut() {
   }, { capture: true });
 }
 
-function previewImagePath(item) {
-  const query = new URLSearchParams({ filename: item.filename, type: "temp" });
-  if (item.subfolder) query.set("subfolder", item.subfolder);
-  return "/view?" + query;
-}
-
 async function fetchOriginalImage(item) {
-  const response = await api.fetchApi(previewImagePath(item), { timeoutMs: 120000 });
+  let response;
+  try {
+    response = await api.fetchApi(previewImagePath(item), { timeoutMs: 120000 });
+  } catch {
+    throw new Error("无法从 ComfyUI 读取预览原图，请检查连接后重试");
+  }
   if (response.status === 404) throw new Error("原图已过期，请重新运行预览");
   if (!response.ok) throw new Error(`读取原图失败（HTTP ${response.status}）`);
   const blob = await response.blob();
@@ -154,19 +531,38 @@ async function fetchOriginalImage(item) {
   return blob;
 }
 
+async function clipboardImage(image, item) {
+  const url = new URL(api.apiURL(previewImagePath(item)), location.href).href;
+  if (image.complete && image.currentSrc === url && image.naturalWidth && image.naturalHeight) {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      canvas.getContext("2d").drawImage(image, 0, 0);
+      return await new Promise((resolve, reject) => {
+        canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("无法编码预览原图")), "image/png");
+      });
+    } catch {
+      // The original file is still copyable if this browser cannot encode a canvas at that size.
+    }
+  }
+  const blob = await fetchOriginalImage(item);
+  return blob.slice(0, blob.size, "image/png");
+}
+
 async function copyPreviewImage(view) {
   const candidate = shownCandidate(view);
   const item = candidate?.images[candidate.imageIndex];
-  if (!item || view.copy.disabled) return;
+  if (!item || view.copy.disabled || view.copyBusy || (!viewingPrevious(view) && (view.colorBusy || view.colorError))) return;
   if (!navigator.clipboard?.write || typeof ClipboardItem !== "function") {
     view.transferFeedback.textContent = "浏览器未开放图像剪贴板，可在「查看原图」中复制。";
     return;
   }
-  view.copy.disabled = true;
+  view.copyBusy = view.copy.disabled = true;
   view.transferFeedback.textContent = "正在复制原图…";
   try {
-    const png = fetchOriginalImage(item).then((blob) => blob.slice(0, blob.size, "image/png"));
-    // Start the clipboard write within the click, even if fetching PNG takes longer.
+    const png = clipboardImage(view.image, item);
+    // Start clipboard writing while the click grants permission to write.
     await Promise.all([png, navigator.clipboard.write([new ClipboardItem({ "image/png": png })])]);
     view.transferFeedback.textContent = "已复制图像";
   } catch (error) {
@@ -174,7 +570,8 @@ async function copyPreviewImage(view) {
       ? "剪贴板访问被拒绝，可在「查看原图」中复制。"
       : `复制失败：${error.message || String(error)}`;
   } finally {
-    view.copy.disabled = false;
+    view.copyBusy = false;
+    updateTransferButtons(view);
   }
 }
 
@@ -278,10 +675,32 @@ function setImageSource(element, url) {
   }
 }
 
+async function transferPreviewToInput(item) {
+  let response;
+  try {
+    response = await api.fetchApi("/eagle_review/transfer_image", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: item.filename, subfolder: item.subfolder, type: item.type }),
+      timeoutMs: 120000,
+    });
+  } catch {
+    throw new Error("无法连接 ComfyUI 的图像传输接口，请检查连接后重试");
+  }
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(result?.error || (response.status === 404
+      ? "图像传输接口尚未加载，请重启 ComfyUI"
+      : `保存到输入目录失败（HTTP ${response.status}）`));
+  }
+  if (typeof result?.name !== "string" || !result.name) throw new Error("ComfyUI 未返回文件名");
+  return result.subfolder ? `${result.subfolder}/${result.name}` : result.name;
+}
+
 async function sendPreviewImage(node, view) {
   const candidate = view.candidate;
   const item = candidate?.images[candidate.imageIndex];
-  if (!item || view.send.disabled || viewingPrevious(view)) return;
+  if (!item || view.send.disabled || view.sendBusy || view.colorBusy || view.colorError || viewingPrevious(view)) return;
   const graph = node.graph;
   const { selected: target } = refreshImageTargets(node, view);
   if (!target) {
@@ -295,22 +714,15 @@ async function sendPreviewImage(node, view) {
 
   const widget = imageInputWidget(target);
   const previousValue = widget.value;
-  view.send.disabled = true;
+  view.sendBusy = view.send.disabled = true;
   view.transferFeedback.textContent = "正在传输原图…";
   try {
-    const form = new FormData();
-    form.append("image", await fetchOriginalImage(item), item.filename);
-    form.append("type", "input");
-    const uploaded = await api.fetchApi("/upload/image", { method: "POST", body: form, timeoutMs: 120000 });
-    if (!uploaded.ok) throw new Error(`保存到输入目录失败（HTTP ${uploaded.status}）`);
-    const { name, subfolder } = await uploaded.json();
-    if (typeof name !== "string" || !name) throw new Error("ComfyUI 未返回文件名");
+    const path = await transferPreviewToInput(item);
 
     if (node.graph !== graph || node._eagleReviewView !== view || graph.getNodeById(target.id) !== target ||
         imageInputWidget(target) !== widget || widget.value !== previousValue || imageTargetBusy(target)) {
       throw new Error("目标节点或图片已更改，请重新选择");
     }
-    const path = subfolder ? `${subfolder}/${name}` : name;
     const values = widget.options?.values;
     graph.beforeChange?.();
     try {
@@ -326,7 +738,8 @@ async function sendPreviewImage(node, view) {
   } catch (error) {
     view.transferFeedback.textContent = `传输失败：${error.message || String(error)}`;
   } finally {
-    view.send.disabled = false;
+    view.sendBusy = false;
+    updateTransferButtons(view);
   }
 }
 
@@ -344,8 +757,47 @@ function rememberCandidate(view) {
   }
 }
 
+function updateTransferButtons(view) {
+  const unsettled = !viewingPrevious(view) && !!(view.colorBusy || view.colorError);
+  view.copy.disabled = !!view.copyBusy || unsettled;
+  view.send.disabled = !!view.sendBusy || unsettled;
+}
+
 function updateApproveButton(node, view) {
-  view.approve.disabled = !node._eagleReviewToken || view.busy || viewingPrevious(view);
+  view.approve.disabled = !node._eagleReviewToken || view.busy || viewingPrevious(view) || view.colorBusy || view.colorError;
+  if (view.editButton) view.editButton.disabled = view.busy || viewingPrevious(view) || !view.candidate?.images.length;
+  updateTransferButtons(view);
+}
+
+async function restorePreview(node, offset = 0) {
+  const view = node._eagleReviewView;
+  if (!view || view.state || view.historyRequest || view.candidate || view.previousCandidate || !node.getInputLink?.(0)) return;
+  const request = new AbortController();
+  view.historyRequest = request;
+  view.historyMore.hidden = true;
+  view.status.textContent = "正在查找这个节点的历史预览…";
+  try {
+    const { candidate, missing, nextOffset } = await findReviewPreview(node, offset, request.signal);
+    if (request.signal.aborted) return;
+    if (candidate) {
+      view.previousCandidate = candidate;
+      view.status.textContent = "已恢复最近的图像预览";
+      drawPreview(node, view);
+    } else {
+      view.status.textContent = missing ? "历史原图已被清理，请重新运行以生成预览" : "运行工作流后在这里确认";
+      view.historyOffset = nextOffset;
+      view.historyMore.hidden = nextOffset == null;
+      view.historyMore.textContent = "查找更早的预览";
+    }
+  } catch (error) {
+    if (request.signal.aborted) return;
+    view.status.textContent = error.message || "读取历史预览失败";
+    view.historyOffset = offset;
+    view.historyMore.textContent = "重新读取历史";
+    view.historyMore.hidden = false;
+  } finally {
+    if (view.historyRequest === request) view.historyRequest = null;
+  }
 }
 
 function downloadWorkflow(candidate) {
@@ -433,26 +885,44 @@ function tokenWidget(node) {
 }
 
 function hideTokenWidget(node) {
-  const widget = tokenWidget(node);
-  if (!widget) return;
-  widget.type = "hidden";
-  widget.options = Object.assign({}, widget.options || {}, {
-    hidden: true, vueNode: "never", hideInPanel: true,
-  });
-  widget.hidden = true;
-  widget.computeSize = () => [0, -4];
-  widget.draw = () => {};
+  for (const name of ["确认令牌", EDITOR_SETTINGS, EDITOR_REQUEST]) {
+    const widget = node.widgets?.find(item => item.name === name);
+    if (!widget) continue;
+    widget.type = "hidden";
+    widget.options = Object.assign({}, widget.options || {}, {
+      hidden: true, vueNode: "never", hideInPanel: true,
+    });
+    widget.hidden = true;
+    widget.computeSize = () => [0, -4];
+    widget.draw = () => {};
+  }
 }
 
 function showReview(node, payload) {
   const view = node._eagleReviewView;
+  if (!payload || ["pending", "bypass", "empty"].includes(payload.state)) syncReviewPorts(node);
   if (!view) return;
+  if (!payload || payload.state === "upstream" || (payload.candidate_id && view.candidate?.id &&
+      payload.candidate_id !== view.candidate.id)) {
+    view.editor?.dispose();
+    view.editor = null;
+  }
+  cancelColorPreview(view);
+  view.historyRequest?.abort();
+  view.historyRequest = null;
+  view.historyMore.hidden = true;
   const state = payload && payload.state;
+  if (payload?.revision) view.colorSequence = Math.max(view.colorSequence || 0, payload.revision);
+  if (payload?.edit_applied || state === "edit_error" || (view.editorApplying &&
+      ["expired", "empty", "upstream", "completed", "error"].includes(state))) {
+    view.editorApplying = view.busy = false;
+  }
   view.state = state;
+  view.historyColorValues = null;
   if (["upstream", "pending", "approved", "bypass", "expired", "empty"].includes(state)) {
     pauseReviewAutoQueue(app);
   }
-  node._eagleReviewToken = state === "pending" ? String(payload.token || "") : "";
+  node._eagleReviewToken = state === "pending" && payload.ready !== false ? String(payload.token || "") : "";
   const labels = {
     pending: "等待确认：后续节点已暂停",
     approved: "已确认：正在继续后续节点",
@@ -462,9 +932,10 @@ function showReview(node, payload) {
     upstream: "上游执行中，等待本轮输入到达…",
     completed: "本轮执行完成，已结束",
     error: "本轮已停止",
+    edit_error: "编辑失败，请重试",
   };
   view.status.textContent = labels[state] || "运行工作流后在这里确认";
-  view.errorSummary = state === "error" ? payload.summary || "" : "";
+  view.errorSummary = ["error", "edit_error"].includes(state) ? payload.summary || "" : "";
   if (!payload) {
     view.candidate = view.previousCandidate = null;
     view.showPrevious = false;
@@ -473,12 +944,22 @@ function showReview(node, payload) {
     view.candidate = null;
     view.showPrevious = false;
   } else if (["pending", "bypass", "empty"].includes(state)) {
-    rememberCandidate(view);
+    const sameCandidate = payload.candidate_id && payload.candidate_id === view.candidate?.id;
+    const previousIndex = sameCandidate ? view.candidate.imageIndex : 0;
+    const referenceChanged = !!(sameCandidate && view.candidate.referenceChanged);
+    if (!sameCandidate) rememberCandidate(view);
     view.candidate = {
+      id: payload.editor_adjustable !== false && typeof payload.candidate_id === "string" ? payload.candidate_id : "",
+      nodeId: typeof payload.node_id === "string" ? payload.node_id : String(node.id),
+      strength: normalizedColorStrength(payload.strength ?? node.widgets?.find(item => item.name === COLOR_STRENGTH)?.value),
+      method: normalizedColorMethod(payload.method ?? node.widgets?.find(item => item.name === COLOR_METHOD)?.value),
+      editor: payload.editor || editorSettings(node), ready: payload.ready !== false,
+      referenceChanged,
       images: Array.isArray(payload.images) ? payload.images.filter((item) => item?.filename) : [],
-      referenceImages: Array.isArray(payload.reference_images)
+      originalImages: Array.isArray(payload.original_images) ? payload.original_images.filter(item => item?.filename) : [],
+      referenceImages: !referenceChanged && Array.isArray(payload.reference_images)
         ? payload.reference_images.filter((item) => item?.filename) : [],
-      imageIndex: 0,
+      imageIndex: previousIndex,
       legacyPreview: typeof payload.preview === "string" ? payload.preview : "",
       summary: payload.summary || "",
       workflow: payload.workflow && typeof payload.workflow === "object" && !Array.isArray(payload.workflow)
@@ -486,8 +967,14 @@ function showReview(node, payload) {
     };
   }
   drawPreview(node, view);
-  if (!payload || ["pending", "bypass", "empty"].includes(state)) syncImageOutput(node);
+  syncColorControl(node);
   view.root.classList.toggle("waiting", state === "pending");
+  view.editor?.update();
+  if (state === "pending" && view.candidate.id && !view.candidate.referenceChanged && typeof payload.strength === "number") {
+    const strength = normalizedColorStrength(node.widgets?.find(item => item.name === COLOR_STRENGTH)?.value);
+    const method = normalizedColorMethod(node.widgets?.find(item => item.name === COLOR_METHOD)?.value);
+    if (strength !== view.candidate.strength || method !== view.candidate.method) scheduleColorPreview(node);
+  }
 }
 
 function createPreviewImage(imageAlt) {
@@ -503,6 +990,7 @@ function createReview(node) {
   installStyle();
   const root = document.createElement("div");
   root.className = "eg-review";
+  root.setAttribute("data-eagle-wheel", "canvas");
   const status = document.createElement("div");
   status.className = "eg-review__status";
   status.ariaLive = "polite";
@@ -511,6 +999,10 @@ function createReview(node) {
   historyLabel.textContent = "上轮预览";
   const heading = document.createElement("div");
   heading.className = "eg-review__heading";
+  const historyMore = document.createElement("button");
+  historyMore.type = "button";
+  historyMore.hidden = true;
+  historyMore.addEventListener("click", () => void restorePreview(node, view.historyOffset));
   const transfer = document.createElement("div");
   transfer.className = "eg-review__transfer";
   const targetPicker = document.createElement("details");
@@ -526,8 +1018,16 @@ function createReview(node) {
   const copy = document.createElement("button");
   copy.type = "button";
   copy.textContent = "复制图像";
-  transfer.append(targetPicker, send, copy);
-  heading.append(status, historyLabel, transfer);
+  const editButton = document.createElement("button");
+  editButton.type = "button";
+  editButton.textContent = "调色 / 模型放大";
+  editButton.setAttribute("aria-haspopup", "dialog");
+  editButton.addEventListener("click", event => {
+    event.stopPropagation();
+    openReviewEditor(node);
+  });
+  transfer.append(editButton, targetPicker, send, copy);
+  heading.append(status, historyLabel, historyMore, transfer);
   const transferFeedback = document.createElement("div");
   transferFeedback.className = "eg-review__transfer-feedback";
   transferFeedback.ariaLive = "polite";
@@ -578,8 +1078,8 @@ function createReview(node) {
   root.append(heading, transferFeedback, summary, viewport, toolbar, buttons);
   const view = {
     root, status, summary, viewport, image, toolbar, pages, page, previous, next, open, approve, regenerate,
-    transfer, targetPicker, targetSummary, targetOptions, send, copy, transferFeedback,
-    referenceImage, splitInput, historyLabel, historyToggle, workflowDownload,
+    transfer, targetPicker, targetSummary, targetOptions, send, copy, editButton, transferFeedback,
+    referenceImage, splitInput, historyLabel, historyToggle, historyMore, workflowDownload,
     candidate: null, previousCandidate: null, showPrevious: false, targetId: null,
     errorSummary: "", busy: false,
   };
@@ -603,6 +1103,11 @@ function createReview(node) {
   next.addEventListener("click", () => moveImage(1));
   historyToggle.addEventListener("click", () => {
     view.showPrevious = !view.showPrevious;
+    view.historyColorValues = view.showPrevious ? Object.fromEntries(
+      (node.widgets || []).filter(widget => [COLOR_STRENGTH, COLOR_METHOD].includes(widget.name))
+        .map(widget => [widget.name, widget.value]),
+    ) : null;
+    syncColorControl(node);
     drawPreview(node, view);
   });
   workflowDownload.addEventListener("click", () => downloadWorkflow(shownCandidate(view)));
@@ -637,6 +1142,13 @@ function createReview(node) {
     event.stopPropagation();
     if (!targetPicker.contains(event.target)) targetPicker.open = false;
   });
+  root.addEventListener("wheel", (event) => {
+    if (event.defaultPrevented || targetOptions.contains(event.target)) return;
+    // Nodes 2 normally forwards this in capture. Classic DOM overlays, and a
+    // focused Nodes 2 widget, receive it here instead. Use Comfy's own gesture.
+    app.canvas?.processMouseWheel?.(event);
+    if (event.defaultPrevented) event.stopPropagation();
+  }, { passive: false });
   targetPicker.addEventListener("toggle", () => {
     if (targetPicker.open) renderImageTargets(node, view);
     else targetOptions.replaceChildren();
@@ -663,7 +1175,7 @@ function createReview(node) {
     event.stopPropagation();
     const token = node._eagleReviewToken;
     const widget = tokenWidget(node);
-    if (!token || !widget || view.busy || viewingPrevious(view)) return;
+    if (!token || !widget || view.busy || view.colorBusy || view.colorError || viewingPrevious(view)) return;
     if (app.processingQueue) {
       view.status.textContent = "正在提交其他任务，请稍后继续";
       return;
@@ -732,6 +1244,17 @@ app.registerExtension({
     api.addEventListener("execution_success", (event) => { void reviewLoop.onSuccess(event.detail || {}); });
     api.addEventListener("execution_error", (event) => reviewLoop.onFailed(event.detail || {}));
     api.addEventListener("execution_interrupted", (event) => reviewLoop.onFailed(event.detail || {}));
+    for (const name of ["execution_error", "execution_interrupted"]) api.addEventListener(name, event => {
+      const id = event.detail?.node_id ?? event.detail?.node ?? event.detail?.display_node_id;
+      for (const node of reviewNodes) {
+        const view = node._eagleReviewView;
+        if (!view?.editorApplying || id == null || !view.editorErrorNodes?.has(String(id))) continue;
+        view.editorApplying = view.busy = false;
+        view.colorError = true;
+        view.status.textContent = "模型放大未完成，请检查执行错误后重试";
+        updateApproveButton(node, view);
+      }
+    });
     api.addEventListener("eagle_preview_waiting", (event) => {
       for (const id of event.detail?.node_ids || []) {
         const node = findReviewNode({ node: id });
@@ -741,12 +1264,34 @@ app.registerExtension({
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "EagleReviewGate") return;
-    const tokenDefinition = nodeData.input?.required?.["确认令牌"];
-    if (Array.isArray(tokenDefinition)) {
-      tokenDefinition[1] = Object.assign({}, tokenDefinition[1] || {}, {
-        hidden: true, vueNode: "never", hideInPanel: true,
-      });
+    for (const name of ["确认令牌", EDITOR_SETTINGS, EDITOR_REQUEST]) {
+      const tokenDefinition = nodeData.input?.required?.[name] || nodeData.input?.optional?.[name];
+      if (Array.isArray(tokenDefinition)) {
+        tokenDefinition[1] = Object.assign({}, tokenDefinition[1] || {}, {
+          hidden: true, vueNode: "never", hideInPanel: true,
+        });
+      }
     }
+    const menu = nodeType.prototype.getExtraMenuOptions;
+    nodeType.prototype.getExtraMenuOptions = function (canvas, options) {
+      const result = menu?.apply(this, arguments);
+      const alwaysAny = this.properties?.eagleReviewAlwaysAny === true;
+      options.unshift({
+        content: (alwaysAny ? "☑ " : "☐ ") + "输出始终使用 ANY",
+        callback: () => {
+          const graph = this.graph;
+          graph?.beforeChange?.();
+          try {
+            this.properties ??= {};
+            this.properties.eagleReviewAlwaysAny = !alwaysAny;
+            syncReviewPorts(this);
+          } finally {
+            graph?.afterChange?.();
+          }
+        },
+      });
+      return result;
+    };
     const created = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
       created?.apply(this, arguments);
@@ -756,18 +1301,30 @@ app.registerExtension({
       if (!this.size || this.size[0] < 390 || this.size[1] < 280) this.setSize([500, 460]);
       createReview(this);
       hideTokenWidget(this);
-      setTimeout(() => hideTokenWidget(this), 0);
+      syncColorControl(this);
+      setTimeout(() => { hideTokenWidget(this); syncColorControl(this); }, 0);
     };
     const connected = nodeType.prototype.onConnectionsChange;
-    nodeType.prototype.onConnectionsChange = function (kind, index) {
+    nodeType.prototype.onConnectionsChange = function (kind, index, isConnected) {
       const result = connected?.apply(this, arguments);
       if (kind === 1 && index === 0) {
         showReview(this, null);
+        if (isConnected) setTimeout(() => void restorePreview(this), 0);
       } else if (kind === 1 && this.inputs?.[index]?.name === "对比图像") {
         const view = this._eagleReviewView;
-        if (view?.candidate) {
-          view.candidate.referenceImages = [];
+        const hadLiveEdit = view?.colorBusy || view?.colorError;
+        cancelColorPreview(view);
+        if (hadLiveEdit) this._eagleReviewToken = "";
+        syncColorControl(this);
+        setTimeout(() => syncColorControl(this), 0);
+        if (view?.candidate || view?.previousCandidate) {
+          if (view.candidate) {
+            view.candidate.referenceImages = [];
+            view.candidate.referenceChanged = true;
+          }
           drawPreview(this, view);
+          view.editor?.update();
+          view.status.textContent = "参考图连线已改变，请重新运行以读取新参考；仍可打开大窗调色";
         }
       }
       return result;
@@ -782,25 +1339,38 @@ app.registerExtension({
       // a serialized approval token after opening a workflow.
       const widget = tokenWidget(this);
       if (widget) widget.value = "";
+      const editRequest = this.widgets?.find(item => item.name === EDITOR_REQUEST);
+      if (editRequest) editRequest.value = "";
       hideTokenWidget(this);
+      syncColorControl(this);
       setTimeout(() => {
         const restoredWidget = tokenWidget(this);
         if (restoredWidget) restoredWidget.value = "";
+        const editRequest = this.widgets?.find(item => item.name === EDITOR_REQUEST);
+        if (editRequest) editRequest.value = "";
         hideTokenWidget(this);
-        syncImageOutput(this);
+        syncColorControl(this);
+        syncReviewPorts(this);
+        void restorePreview(this);
       }, 0);
       return result;
     };
     const executed = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (data) {
       const result = executed?.apply(this, arguments);
-      if (Array.isArray(data?.eagle_review)) showReview(this, data.eagle_review[0]);
+      if (Array.isArray(data?.eagle_review)) {
+        if (data.eagle_review[0]?.edit_applied) void receiveEditorResult(this, data.eagle_review[0]);
+        else showReview(this, data.eagle_review[0]);
+      }
       return result;
     };
     const removed = nodeType.prototype.onRemoved;
     nodeType.prototype.onRemoved = function () {
       reviewNodes.delete(this);
       reviewLoop.forgetNode(this);
+      this._eagleReviewView?.historyRequest?.abort();
+      this._eagleReviewView?.editor?.dispose();
+      cancelColorPreview(this._eagleReviewView);
       this._eagleReviewView = null;
       this._eagleReviewToken = "";
       return removed?.apply(this, arguments);

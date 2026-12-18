@@ -320,22 +320,23 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         prompt = self._prompt(mode)
         prompt["start"]["inputs"]["resume_policy"] = resume_policy
         prompt["end"]["inputs"]["auto_assemble"] = auto_assemble
-        executor.execute(
+        # Newer ComfyUI returns a PromptRun. Older versions store it on the executor.
+        run = executor.execute(
             prompt,
             f"h3-native-executor-{mode}-{'-'.join(decisions) or 'auto'}",
             execute_outputs=["end", "save", "preview", "history"],
-        )
+        ) or executor
 
         for timer in self.review_timers:
             timer.join(timeout=1.0)
         errors = [
-            data for event, data in executor.status_messages
+            data for event, data in run.status_messages
             if event == "execution_error"
         ]
         self.assertFalse(errors, errors)
-        self.assertTrue(executor.success)
+        self.assertTrue(run.success)
         self.assertTrue(any(
-            event == "execution_success" for event, _data in executor.status_messages
+            event == "execution_success" for event, _data in run.status_messages
         ))
         if remaining is not None:
             self.assertEqual([], list(remaining))
@@ -346,14 +347,14 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertTrue(manifest_path.is_file())
         with manifest_path.open("r", encoding="utf-8") as handle:
             manifest = json.load(handle)
-        return executor, manifest
+        return run, manifest
 
     def _assert_branch_counts(self, expected_scenes):
         self.assertEqual(list(expected_scenes), sorted(self.saver_calls))
         self.assertEqual(list(expected_scenes), sorted(self.preview_calls))
 
     def test_auto_four_scenes_runs_multistage_and_read_only_branches(self):
-        executor, manifest = self._run("auto")
+        run, manifest = self._run("auto")
 
         self.assertEqual(
             [(stage, scene) for scene in range(4) for stage in (1, 2, 3)],
@@ -366,12 +367,12 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertEqual([], self.review_submissions)
         self.assertTrue(any(
             item.get("done") and item.get("next_index") == 4
-            for output in executor.history_result["outputs"].values()
+            for output in run.history_result["outputs"].values()
             for item in output.get("h3_native_loop", [])
         ))
 
     def test_interactive_approve_continues_all_four_scenes(self):
-        _executor, manifest = self._run(
+        _run, manifest = self._run(
             "interactive", ("approve", "approve", "approve", "approve")
         )
 
@@ -385,7 +386,7 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertEqual("complete", manifest["manifest_status"])
 
     def test_interactive_retry_repeats_scene_then_continues(self):
-        _executor, manifest = self._run(
+        _run, manifest = self._run(
             "interactive",
             ("retry", "approve", "approve", "approve", "approve"),
         )
@@ -401,7 +402,7 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertEqual("complete", manifest["manifest_status"])
 
     def test_interactive_stop_rejects_unapproved_current_take(self):
-        _executor, manifest = self._run("interactive", ("approve", "stop"))
+        _run, manifest = self._run("interactive", ("approve", "stop"))
 
         self.assertEqual(
             [(stage, scene) for scene in (0, 1) for stage in (1, 2, 3)],
@@ -414,7 +415,7 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertEqual("incomplete", manifest["manifest_status"])
 
     def test_interactive_approve_stop_finishes_valid_partial_without_next_scene(self):
-        _executor, manifest = self._run("interactive", ("approve", "approve_stop"))
+        _run, manifest = self._run("interactive", ("approve", "approve_stop"))
 
         self.assertEqual(
             [(stage, scene) for scene in (0, 1) for stage in (1, 2, 3)],
@@ -427,14 +428,14 @@ class H3NativePromptExecutorTests(unittest.TestCase):
         self.assertEqual("partial", manifest["manifest_status"])
 
     def test_resume_after_approve_stop_keeps_previous_takes_and_assembles_all_scenes(self):
-        _executor, stopped = self._run("interactive", ("retry", "approve_stop"))
+        _run, stopped = self._run("interactive", ("retry", "approve_stop"))
         self.assertEqual("partial", stopped["manifest_status"])
         self.assertEqual(2, len(stopped["shots"][0]["revisions"]))
 
         self.sampler_calls.clear()
         self.saver_calls.clear()
         self.preview_calls.clear()
-        _executor, resumed = self._run(
+        _run, resumed = self._run(
             "interactive", ("approve", "approve", "approve"),
             resume_policy="resume", auto_assemble=True,
         )
@@ -474,10 +475,10 @@ class H3NativePromptExecutorTests(unittest.TestCase):
             _FakeServer(), cache_type=False, cache_args={"ram": 0.0, "ram_inactive": 0.0},
         )
         with patch.object(h3_nodes, "merge_audio_video", side_effect=OSError("test audio mux failure")):
-            executor.execute(prompt, "h3-production-checkpoint-audio-failure", execute_outputs=["end"])
+            run = executor.execute(prompt, "h3-production-checkpoint-audio-failure", execute_outputs=["end"]) or executor
 
-        self.assertFalse(executor.success)
-        errors = [data for event, data in executor.status_messages if event == "execution_error"]
+        self.assertFalse(run.success)
+        errors = [data for event, data in run.status_messages if event == "execution_error"]
         self.assertEqual(1, len(errors))
         self.assertIn("test audio mux failure", errors[0]["exception_message"])
         manifest_path = self.tmpdir / "h3_eagle_chains" / "test_run" / "manifest.json"

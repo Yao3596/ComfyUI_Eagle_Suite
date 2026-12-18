@@ -30,6 +30,12 @@ sys.modules[utils.__name__] = utils
 logger_module = types.ModuleType(PACKAGE_NAME + ".logger")
 logger_module.logger = logging.getLogger(__name__)
 sys.modules[logger_module.__name__] = logger_module
+# The concat tests use file paths and do not load ComfyUI's native VIDEO classes.
+sources = types.ModuleType(PACKAGE_NAME + ".video_sources")
+sources.resolve_video_source = lambda path: str(path)
+sources.materialized_video_path = mock.Mock(side_effect=AssertionError("unexpected VIDEO materialization"))
+sources.native_video = mock.Mock(side_effect=AssertionError("unexpected VIDEO conversion"))
+sys.modules[sources.__name__] = sources
 spec = importlib.util.spec_from_file_location(
     PACKAGE_NAME + ".h3_pipeline.media_utils",
     ROOT / "eagle_suite" / "h3_pipeline" / "media_utils.py",

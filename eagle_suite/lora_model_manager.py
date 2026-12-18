@@ -19,6 +19,7 @@ import time
 
 MODEL_EXTENSIONS = (".safetensors", ".ckpt", ".pt", ".pth")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+LORA_PROFILE_SUFFIX = ".eagle-lora.json"
 SIDECAR_SUFFIXES = IMAGE_EXTENSIONS + tuple(".preview" + ext for ext in IMAGE_EXTENSIONS) + (
     ".txt", ".json", ".metadata.json", ".civitai.info", ".civitai.json", ".info")
 
@@ -32,8 +33,10 @@ def _is_reparse(info):
 
 
 def _sidecar_names(filename):
-    return {(base + suffix).casefold(): suffix for base in (os.path.splitext(filename)[0], filename)
+    names = {(base + suffix).casefold(): suffix for base in (os.path.splitext(filename)[0], filename)
         for suffix in SIDECAR_SUFFIXES}
+    names[(filename + LORA_PROFILE_SUFFIX).casefold()] = LORA_PROFILE_SUFFIX
+    return names
 
 
 def recycle_file(path):

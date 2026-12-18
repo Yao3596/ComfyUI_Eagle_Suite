@@ -6,6 +6,7 @@ PreviewImage 177 was treated as an output and reran sampler 5 after saving.
 
 import copy
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -45,6 +46,10 @@ class Resume(Gate):
         return {"optional": {"value": ("*", {"lazy": True})}}
 
 
+class Edit(Resume):
+    OUTPUT_NODE = True
+
+
 def prompt():
     return {
         "5": {"class_type": "Sampler", "inputs": {"seed": 999}},
@@ -67,6 +72,68 @@ def mappings():
 
 
 class ResumeScopeTests(unittest.TestCase):
+    def test_edited_bypass_confirmation_uses_retained_pixels_without_upstream(self):
+        data = {"prompt": prompt()}
+        data["prompt"]["278"]["inputs"]["需要确认"] = False
+        result = load_policy().make_prompt_filter(*mappings())(data)
+        self.assertNotIn("5", result["prompt"], "an explicit fresh edit token must never rerun the sampler")
+        self.assertNotIn("177", result["prompt"])
+        self.assertEqual("EagleReviewGateResume", result["prompt"]["278"]["class_type"])
+        self.assertNotIn("value", result["prompt"]["278"]["inputs"])
+
+    def test_review_editor_action_uses_cached_pixels_and_only_external_model_dependencies(self):
+        for source, enabled, expected in (("local", True, {"278"}),
+                                          ("external", False, {"278"}),
+                                          ("external", True, {"278", "model"})):
+            with self.subTest(source=source, enabled=enabled):
+                eagle, registry = mappings()
+                eagle["EagleReviewGateEdit"] = Edit
+                registry["EagleReviewGateEdit"] = Edit
+                data = {"prompt": prompt()}
+                gate = data["prompt"]["278"]["inputs"]
+                gate["确认令牌"] = ""
+                gate["upscale_model"] = ["model", 0]
+                gate["对比图像"] = ["5", 0]
+                gate["编辑请求"] = json.dumps({"candidate_id": "a" * 32, "revision": 3,
+                    "editor": {"enabled": False, "upscale": {"enabled": enabled, "source": source}}})
+                data["prompt"]["model"] = {"class_type": "ModelLoader", "inputs": {}}
+                before = copy.deepcopy(data)
+                filtered = load_policy().make_prompt_filter(eagle, registry)(data)
+                self.assertEqual(expected, set(filtered["prompt"]))
+                self.assertEqual(["278"], filtered["partial_execution_targets"])
+                self.assertEqual("EagleReviewGateEdit", filtered["prompt"]["278"]["class_type"])
+                self.assertNotIn("value", filtered["prompt"]["278"]["inputs"])
+                self.assertNotIn("对比图像", filtered["prompt"]["278"]["inputs"])
+                self.assertEqual(before, data)
+
+    def test_invalid_review_editor_action_never_falls_back_to_sampler_execution(self):
+        eagle, registry = mappings()
+        eagle["EagleReviewGateEdit"] = Edit
+        registry["EagleReviewGateEdit"] = Edit
+        data = {"prompt": prompt(), "partial_execution_targets": ["177", "236"]}
+        data["prompt"]["278"]["inputs"].update({"确认令牌": "", "编辑请求": "invalid json"})
+        filtered = load_policy().make_prompt_filter(eagle, registry)(data)
+        self.assertEqual({"278"}, set(filtered["prompt"]))
+        self.assertEqual(["278"], filtered["partial_execution_targets"])
+
+    def test_missing_external_model_dependencies_reject_edit_instead_of_successful_empty_job(self):
+        class MissingModel(InputNode):
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"model": ("UPSCALE_MODEL", {})}}
+        eagle, registry = mappings()
+        eagle.update(EagleReviewGateEdit=Edit, MissingReviewModel=MissingModel)
+        registry.update(EagleReviewGateEdit=Edit, MissingReviewModel=MissingModel)
+        data = {"prompt": prompt()}
+        data["prompt"]["model"] = {"class_type": "MissingReviewModel", "inputs": {}}
+        data["prompt"]["278"]["inputs"].update({"确认令牌": "", "upscale_model": ["model", 0],
+            "编辑请求": json.dumps({"candidate_id": "a" * 32, "revision": 2,
+                                   "editor": {"upscale": {"enabled": True, "source": "external"}}})})
+        filtered = load_policy().make_prompt_filter(eagle, registry)(data)
+        [target] = filtered["partial_execution_targets"]
+        self.assertEqual("EagleExecutionAnchor", filtered["prompt"][target]["class_type"])
+        self.assertIn("模型", filtered["prompt"][target]["inputs"].get("error", ""))
+
     def test_approval_is_downstream_only_even_if_browser_loses_partial_targets(self):
         policy = load_policy()
         original = {"prompt": prompt(), "extra_data": {"extra_pnginfo": {"workflow": "preserved"}}}
@@ -100,15 +167,25 @@ class ResumeScopeTests(unittest.TestCase):
     def test_comparison_branch_is_available_for_preview_and_removed_from_approval(self):
         data = {"prompt": prompt()}
         data["prompt"]["reference"] = {"class_type": "Sampler", "inputs": {"seed": 1}}
+        data["prompt"]["strength"] = {"class_type": "FloatSource", "inputs": {}}
+        data["prompt"]["method"] = {"class_type": "StringSource", "inputs": {}}
         gate = data["prompt"]["278"]["inputs"]
         gate["对比图像"] = ["reference", 0]
+        gate["颜色校准强度"] = ["strength", 0]
+        gate["颜色校准方式"] = ["method", 0]
         run_filter = load_policy().make_prompt_filter(*mappings())
         resumed = run_filter(data)
         self.assertNotIn("对比图像", resumed["prompt"]["278"]["inputs"])
         self.assertNotIn("reference", resumed["prompt"])
+        self.assertNotIn("颜色校准强度", resumed["prompt"]["278"]["inputs"])
+        self.assertNotIn("strength", resumed["prompt"])
+        self.assertNotIn("颜色校准方式", resumed["prompt"]["278"]["inputs"])
+        self.assertNotIn("method", resumed["prompt"])
         gate["确认令牌"] = ""
         preview = run_filter(data)
         self.assertEqual(["reference", 0], preview["prompt"]["278"]["inputs"]["对比图像"])
+        self.assertEqual(["strength", 0], preview["prompt"]["278"]["inputs"]["颜色校准强度"])
+        self.assertEqual(["method", 0], preview["prompt"]["278"]["inputs"]["颜色校准方式"])
         self.assertIn("reference", preview["prompt"])
 
     def test_blank_image_editor_does_not_block_a_valid_final_preview(self):
@@ -117,15 +194,33 @@ class ResumeScopeTests(unittest.TestCase):
         data = {"prompt": prompt()}
         data["prompt"]["reference"] = {"class_type": "EagleImageMaskEditor", "inputs": {"image": ""}}
         gate = data["prompt"]["278"]["inputs"]
-        gate.update({"需要确认": False, "确认令牌": "", "对比图像": ["reference", 0]})
+        gate.update({"需要确认": False, "确认令牌": "", "对比图像": ["reference", 0], "颜色校准强度": ""})
         run_filter = load_policy().make_prompt_filter(eagle, all_nodes)
         preview = run_filter(data)
         self.assertEqual(["177", 0], preview["prompt"]["278"]["inputs"]["value"])
         self.assertNotIn("对比图像", preview["prompt"]["278"]["inputs"])
+        self.assertNotIn("颜色校准强度", preview["prompt"]["278"]["inputs"])
         data["prompt"]["reference"]["inputs"]["image"] = "reference.png"
-        self.assertEqual(["reference", 0], run_filter(data)["prompt"]["278"]["inputs"]["对比图像"])
+        gate["颜色校准强度"] = 0.6
+        loaded = run_filter(data)["prompt"]["278"]["inputs"]
+        self.assertEqual(["reference", 0], loaded["对比图像"])
+        self.assertEqual(0.6, loaded["颜色校准强度"])
         data["prompt"]["reference"]["inputs"] = {"image": "", "image_input": ["5", 0]}
         self.assertEqual(["reference", 0], run_filter(data)["prompt"]["278"]["inputs"]["对比图像"])
+
+    def test_missing_comparison_drops_irrelevant_strength_before_float_validation(self):
+        run_filter = load_policy().make_prompt_filter(*mappings())
+        for strength in ("", 1.0, ["unused_strength", 0]):
+            with self.subTest(strength=strength):
+                data = {"prompt": prompt()}
+                data["prompt"]["unused_strength"] = {"class_type": "FloatSource", "inputs": {}}
+                gate = data["prompt"]["278"]["inputs"]
+                gate.update({"确认令牌": "", "颜色校准强度": strength, "颜色校准方式": "legacy blank"})
+                result = run_filter(data)["prompt"]["278"]["inputs"]
+                self.assertNotIn("颜色校准强度", result)
+                self.assertNotIn("颜色校准方式", result)
+                self.assertEqual(["177", 0], result["value"])
+                self.assertEqual(strength, gate["颜色校准强度"])
 
     def test_editor_tool_is_isolated_when_queue_wrapper_drops_partial_targets(self):
         policy = load_policy()

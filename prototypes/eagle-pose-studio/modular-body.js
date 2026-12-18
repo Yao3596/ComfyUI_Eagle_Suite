@@ -1,4 +1,4 @@
-import { Quaternion, Vector3 } from './vendor/three.module.js';
+import { Quaternion, Vector3, Matrix4 } from './vendor/three.module.js';
 
 const BODY_TYPES = ['Regular', 'Thin', 'Muscular', 'Fat'];
 const FIELDS = ['Body_Type', 'Hip_Wide', 'Breast_Size', 'Tall_Short', 'Shoulder_Type', 'Body_Size', 'Arm_Size', 'Leg_Size', 'Head_Size'];
@@ -11,6 +11,7 @@ const lerp = (start, end, mix) => start + (end - start) * mix;
 
 export function readModularBodySettings(value, model) {
   if (!record(value)) return {};
+  if (value.figureVersion === 2 || Number.isFinite(value.Tall_Short)) return readFigureProfile(value, model === 'modular-female' || model === 'modular-petite');
   return Object.fromEntries(FIELDS.filter(name => {
     if (name === 'Body_Type') return BODY_TYPES.includes(value[name]);
     return Number.isFinite(value[name]) && (name !== 'Breast_Size' || model !== 'modular-male');
@@ -51,7 +52,14 @@ function matches(control, value) {
 
 export function createModularBody(root, bones) {
   const metadata = root.userData.modularBodyProfiles;
-  if (metadata?.version !== 1) return null;
+  if (metadata?.version !== 1) {
+    let figure;
+    root.traverse(node => {
+      if (node.isSkinnedMesh && node.morphTargetDictionary?.GluteVolume !== undefined &&
+        (node.name === 'Female' || node.name === 'Male')) figure = node;
+    });
+    return figure ? createFigureBody(root, figure) : null;
+  }
   const byName = controlsFrom(metadata.controls);
   const definitions = Object.entries(byName);
   if (!definitions.length) return null;
@@ -131,6 +139,219 @@ export function createModularBody(root, bones) {
     root.updateMatrixWorld(true);
   }
 
+  return { controls, normalize, apply };
+}
+
+// Eagle adult study meshes, +Y up, metre units. Always use the ORIGINAL inverse binds.
+// For d = legRatio - 1 add d*dy to bind Y, d*shift to bone-local translations,
+// and right-multiply each original inverse bind by T(0,-d*bindDy[i],0).
+const HEAD_SCALE_RANGE = .12;
+function createLegProfile(mesh) {
+  const {bones, boneInverses} = mesh.skeleton;
+  const {position, skinIndex, skinWeight} = mesh.geometry.attributes;
+  const index = new Map(bones.map((bone,i)=>[bone.name,i]));
+  const restY = boneInverses.map(inv=>inv.clone().invert().elements[13]);
+  const averageY = name=>(restY[index.get(name+'_l')]+restY[index.get(name+'_r')])*.5;
+  const ankle = averageY('foot'), hip = averageY('thigh'), span = hip-ankle;
+  if (!(span>0)) throw Error('缺少髋部或踝部的静止绑定');
+  const bindDy = Float64Array.from(bones,(bone,i)=>{
+    if (bone.name==='Root' || /^(foot|ball|toe_tip)_[lr]$/.test(bone.name)) return 0;
+    if (/^calf_[lr]$/.test(bone.name)) return restY[i]-ankle;
+    return span;
+  });
+  const shift = new Map();
+  bones.forEach((bone,i)=>{
+    const parent = index.get(bone.parent?.name);
+    const delta = bindDy[i] - (bindDy[parent] ?? 0);
+    // Only the parent inverse's linear part converts a translation vector.
+    const m = boneInverses[parent]?.elements;
+    shift.set(bone.name,m ? new Vector3(m[4]*delta,m[5]*delta,m[6]*delta) : new Vector3(0,delta,0));
+  });
+  const arm = bones.map(b=>/^(clavicle|upperarm|lowerarm|hand|index|middle|pinky|ring|thumb)_/.test(b.name));
+  const dy = new Float32Array(position.count);
+  let floor = Infinity, top = -Infinity;
+  // Hermite easing at both ends eliminates a crease at the ankle and hip.
+  const ease = (u,k)=>u<=0 ? 0 : u>=k ? u : u*(u/k)*(2-u/k);
+  for (let i=0;i<position.count;i++) {
+    const y=position.getY(i);
+    floor=Math.min(floor,y);top=Math.max(top,y);
+    let u=(y-ankle)/span;
+    if (u<1) {
+      for (let j=0;j<4;j++) {
+        if (skinWeight.getComponent(i,j)>0 && arm[skinIndex.getComponent(i,j)]) { u=1; break; }
+      }
+    }
+    dy[i]=span*(u<.5 ? ease(u,.10) : 1-ease(1-u,.16));
+  }
+  // Zero-based vertices nearest the deepest anterior midline depression relative
+  // to the two flank rays at x=+/-14 mm. See measure_navel.py for the scan.
+  const landmark = position.count===62823 ? 22189 : position.count===54078 ? 4116 : -1;
+  if (landmark<0) throw Error('此白模拓扑没有已测量的脐点');
+  const height=top-floor, navel=position.getY(landmark)-floor;
+  const golden=1+(.618*height-navel)/(.382*span);
+  const headDy = HEAD_SCALE_RANGE * (top - restY[index.get('head')]);
+  return {dy, shift, golden, height, span, bindDy, navel, headDy};
+}
+
+const figureCommon = ['Tall_Short', 'LegLength', 'Shoulder_Type', 'WaistWidth', 'Hip_Wide',
+  'GluteVolume', 'Leg_Size', 'Athletic', 'Arm_Size', 'Head_Size', 'Body_Size'];
+const figureFemale = ['Breast_Size', 'ChestLift', 'ChestRound', 'ChestGather'];
+const figureMale = ['ChestMuscle', 'AbsDefinition'];
+const figureTypes = {
+  Regular: {},
+  Thin: { WaistWidth: -.62, Hip_Wide: -.32, Leg_Size: -.38, Arm_Size: -.4, Athletic: -.18 },
+  Muscular: { Athletic: .86, Shoulder_Type: .53, Arm_Size: .45, ChestMuscle: .56, AbsDefinition: .62 },
+  Fat: { WaistWidth: .7, Hip_Wide: .55, GluteVolume: .6, Leg_Size: .55, Arm_Size: .35, Athletic: -.36 },
+};
+
+function readFigureProfile(value, female) {
+  const profile = { figureVersion: 2 };
+  if (BODY_TYPES.includes(value.Body_Type)) profile.Body_Type = value.Body_Type;
+  for (const name of [...figureCommon, ...(female ? figureFemale : figureMale)]) {
+    if (Number.isFinite(value[name])) profile[name] = value[name];
+  }
+  // Original modular models used small absolute Blender driver values.
+  if (!value.figureVersion && Math.abs(value.Tall_Short) <= .201) {
+    profile.Tall_Short = 1 + (value.Tall_Short + (female ? .09224546 : 0)) * .55;
+    for (const name of ['Hip_Wide','Leg_Size','Arm_Size','Body_Size','Head_Size']) {
+      if (Number.isFinite(value[name])) profile[name] = (value[name] - (female && name === 'Head_Size' ? .08550238 : 0)) / .4;
+    }
+    if (Number.isFinite(value.Shoulder_Type)) profile.Shoulder_Type = (value.Shoulder_Type - (female ? .00846984 : 0)) / .2;
+    if (female && Number.isFinite(value.Breast_Size)) profile.Breast_Size = (value.Breast_Size + .2) / .4;
+  }
+  return profile;
+}
+
+// Radial thickness around the upper and lower arm axes, feathered by the source skin.
+function armDeltas(mesh) {
+  const { bones, boneInverses } = mesh.skeleton;
+  const { position, skinIndex, skinWeight } = mesh.geometry.attributes;
+  const points = new Map(bones.map((bone, i) => [bone.name, new Vector3().setFromMatrixPosition(boneInverses[i].clone().invert())]));
+  const axes = bones.map(({ name }) => {
+    if (!/^(upperarm|lowerarm)_[lr]$/.test(name)) return null;
+    const origin = points.get(name);
+    const end = points.get(name.replace('lowerarm', 'hand').replace('upperarm', 'lowerarm'));
+    return { origin, axis: end.clone().sub(origin).normalize() };
+  });
+  const delta = new Float32Array(position.count * 3);
+  const radial = new Vector3();
+  for (let i = 0; i < position.count; i++) {
+    for (let j = 0; j < 4; j++) {
+      const segment = axes[skinIndex.getComponent(i,j)];
+      if (!segment) continue;
+      radial.fromBufferAttribute(position, i).sub(segment.origin);
+      radial.addScaledVector(segment.axis, -radial.dot(segment.axis)).multiplyScalar(.14 * skinWeight.getComponent(i,j));
+      delta[i*3] += radial.x;
+      delta[i*3+1] += radial.y;
+      delta[i*3+2] += radial.z;
+    }
+  }
+  return delta;
+}
+
+// These GLBs end at the distal phalanges. Find the end of each finger on the
+// weighted surface once, then follow that point in the distal bone's local frame.
+function measureFingerTips(mesh) {
+  const { bones, boneInverses } = mesh.skeleton;
+  const { position, skinIndex, skinWeight } = mesh.geometry.attributes;
+  const joints = bones.map((_, i) => new Vector3().setFromMatrixPosition(boneInverses[i].clone().invert()));
+  const digits = bones.map((bone, i) => {
+    if (!/^(thumb|index|middle|ring|pinky)_03_[lr]$/.test(bone.name)) return null;
+    const direction = joints[i].clone().sub(joints[bones.indexOf(bone.parent)]).normalize();
+    return { direction, distance: 0 };
+  });
+  const vertex = new Vector3();
+  for (let i = 0; i < position.count; i++) {
+    for (let j = 0; j < 4; j++) {
+      const k = skinIndex.getComponent(i, j), digit = digits[k];
+      if (!digit || skinWeight.getComponent(i, j) < .5) continue;
+      vertex.fromBufferAttribute(position, i);
+      const distance = vertex.dot(digit.direction) - joints[k].dot(digit.direction);
+      if (distance <= digit.distance) continue;
+      digit.distance = distance;
+      bones[k].userData.fingerTip = vertex.applyMatrix4(boneInverses[k]).toArray();
+    }
+  }
+}
+
+function createFigureBody(root, mesh) {
+  const { geometry, skeleton, morphTargetDictionary: names, morphTargetInfluences: weights } = mesh;
+  const female = Object.hasOwn(names, 'Flat');
+  const legs = createLegProfile(mesh);
+  measureFingerTips(mesh);
+  const centered = Object.freeze({ min: -1, max: 1, default: 0, signed: true });
+  const controls = Object.fromEntries([...figureCommon, ...(female ? figureFemale : figureMale)].map(k => [k, centered]));
+  controls.Body_Type = { presets: BODY_TYPES, default: 'Regular' };
+  controls.Tall_Short = { min: .7, max: 1.3, default: 1, height: legs.height, headDy: legs.headDy };
+  controls.LegLength = { min: .75, max: 1.25, default: 1, golden: legs.golden, span: legs.span, navel: legs.navel };
+  if (female) controls.Breast_Size = { min: 0, max: 1, default: .30 };
+  function normalize(patch, previous) {
+    const result = { figureVersion: 2 };
+    for (const [key, control] of Object.entries(controls)) {
+      const valid = control.presets ? v => control.presets.includes(v) : Number.isFinite;
+      const current = valid(patch?.[key]) ? patch[key] : valid(previous?.[key]) ? previous[key] : control.default;
+      result[key] = control.presets ? current : clamp(current, control.min, control.max);
+    }
+    return result;
+  }
+
+  const { position, normal } = geometry.attributes;
+  const base = position.array.slice(), normals = normal.array.slice();
+  const arm = armDeltas(mesh);
+  const offset = root.position.clone();
+  const bind = skeleton.bones.map((bone,i) => ({
+    bone, position: bone.position.clone(), rotation: bone.quaternion.clone(), scale: bone.scale.clone(),
+    inverse: skeleton.boneInverses[i].clone(), shift: legs.shift.get(bone.name),
+  }));
+  const translation = new Matrix4();
+  let lastArm = 0, lastLeg = 0;
+  function apply(patch) {
+    const settings = normalize(patch);
+    const preset = figureTypes[settings.Body_Type];
+    const value = key => clamp(settings[key] + (preset[key] ?? 0), -1, 1);
+    const armSize = value('Arm_Size'), d = settings.LegLength - 1;
+    // Begin each edit in bind space. The pose editor reapplies joint, toe and finger deltas.
+    for (const [i, b] of bind.entries()) {
+      b.bone.position.copy(b.position).addScaledVector(b.shift, d);
+      b.bone.quaternion.copy(b.rotation);
+      b.bone.scale.copy(b.scale);
+      if (b.bone.name === 'head') b.bone.scale.multiplyScalar(1 + HEAD_SCALE_RANGE * value('Head_Size'));
+      skeleton.boneInverses[i].copy(b.inverse).multiply(translation.makeTranslation(0, -d * legs.bindDy[i], 0));
+    }
+    if (d !== lastLeg || lastArm !== armSize) {
+      for (let i = 0; i < base.length; i++) position.array[i] = base[i] + armSize * arm[i];
+      for (let i = 0; i < legs.dy.length; i++) position.array[i*3 + 1] += d * legs.dy[i];
+      position.needsUpdate = true;
+      if (d || armSize) geometry.computeVertexNormals();
+      else { normal.array.set(normals); normal.needsUpdate = true; }
+      geometry.boundingBox = geometry.boundingSphere = null;
+      lastLeg = d;
+      lastArm = armSize;
+    }
+    const size = 1 + .10 * value('Body_Size');
+    root.scale.set(size, 1, size).multiplyScalar(settings.Tall_Short);
+    root.position.copy(offset).multiply(root.scale);
+    weights.fill(0);
+    for (const [key, name] of Object.entries({ Shoulder_Type: 'ShoulderWidth', Hip_Wide: 'HipWidth',
+      Leg_Size: 'ThighWidth', WaistWidth: 'WaistWidth', Athletic: 'Athletic', GluteVolume: 'GluteVolume' })) {
+      weights[names[name]] = value(key);
+    }
+    if (female) {
+      const v = settings.Breast_Size;
+      const stops = [[0, 'Flat'], [.30, null], [.55, 'Full'], [.80, 'XL'], [1, 'Max']];
+      const i = stops.findIndex(([point], j) => j > 0 && point >= v);
+      const [a, from] = stops[i-1], [b, to] = stops[i];
+      const t = (v-a)/(b-a);
+      if (from) weights[names[from]] = 1-t;
+      if (to) weights[names[to]] = t;
+      for (const name of ['ChestLift','ChestRound','ChestGather']) {
+        weights[names[name]] = value(name) * (.3 + .7 * Math.min(1, v/.3));
+      }
+    } else {
+      for (const name of figureMale) weights[names[name]] = value(name);
+    }
+    root.updateMatrixWorld(true);
+  }
   return { controls, normalize, apply };
 }
 

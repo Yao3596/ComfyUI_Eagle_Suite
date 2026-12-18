@@ -1,0 +1,8 @@
+MiniMax H3 is licensed under the MiniMax H3 Community License Agreement, Copyright © 2026 MiniMax. All Rights Reserved.
+
+The unmodified prompt-writing skill and reference guides are redistributed from MiniMax-AI/MiniMax-H3, commit a107547fa669c509b8e6363fe18378d46ab3066c.
+Source: https://github.com/MiniMax-AI/MiniMax-H3/tree/a107547fa669c509b8e6363fe18378d46ab3066c/skills/h3-prompt-writing
+License source: https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/12253298adb81e36757eabebb81d2ba1c0cc70cc/LICENSE
+
+Documentation is included in the upstream Materials definition. The Community License includes territorial and use restrictions; see the accompanying LICENSE. This is not an MIT/Apache relicensing of those documents.
+Eagle Suite request routing and prompt adaptation are separate project code, not modifications to the official documents.

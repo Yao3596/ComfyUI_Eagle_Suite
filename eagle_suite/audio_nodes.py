@@ -10,21 +10,11 @@ import numpy as np
 import folder_paths
 from .logger import logger
 from .utils import get_cached_ffmpeg, ensure_dir
+from .video_sources import resolve_video_source
 
 
 def _resolve_video_path(video):
-    if video is None:
-        return None
-    if isinstance(video, str):
-        return video if os.path.isfile(video) else None
-    try:
-        if hasattr(video, "get_stream_source"):
-            source = video.get_stream_source()
-            if isinstance(source, (str, os.PathLike)) and os.path.isfile(source):
-                return str(source)
-    except Exception:
-        pass
-    return None
+    return resolve_video_source(video)
 
 
 class EagleAudioExtractor:

@@ -25,6 +25,8 @@ from comfy_api.input_impl import VideoFromFile
 from .eagle_client import eagle_client
 from .utils import parse_tags
 from .logger import logger
+from .media_inputs import split_media_inputs
+from .video_sources import resolve_video_source
 from .workflow_metadata import build_workflow_bundle, embed_workflow_in_media, persist_workflow_for_media
 
 
@@ -124,7 +126,7 @@ class EagleAdvancedVideoSaver:
             },
             "optional": {
                 # === 视频/图像输入（二选一或同时提供） ===
-                "images": ("IMAGE",),  # 图像序列（可选）
+                "images": ("IMAGE,VIDEO", {"tooltip": "接入图像帧序列或原生视频。"}),
                 "video": ("VIDEO",),   # 视频文件（可选）
                 
                 # === 音频输入 ===
@@ -175,6 +177,7 @@ class EagleAdvancedVideoSaver:
                audio_codec="aac", audio_bitrate="192k", pixel_format="yuv420p",
                eagle_tags="", eagle_annotation="",
                prompt=None, extra_pnginfo=None, unique_id=None):
+        images, video = split_media_inputs(images, video)
 
         filename_prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(filename_prefix or "video"))
         filename_prefix = filename_prefix.strip(" .") or "video"
@@ -238,9 +241,9 @@ class EagleAdvancedVideoSaver:
 
         if video is not None:
             # 优先获取原生 VIDEO 的流源。文件型视频直接转码，避免把整段视频解码进内存。
-            if hasattr(video, "get_stream_source"):
+            if video is not None:
                 try:
-                    stream_source = video.get_stream_source()
+                    stream_source = resolve_video_source(video)
                     if isinstance(stream_source, (str, Path)) and os.path.isfile(stream_source):
                         source_video_path = str(stream_source)
                         logger.debug(f"使用 VIDEO 文件流: {source_video_path}")
@@ -394,8 +397,11 @@ class EagleAdvancedVideoSaver:
         file_size_mb = file_size / (1024 * 1024)
         metadata["file_size"] = file_size
         json_path = final_path.with_suffix('.json')
+        workflow_mode = "png+json" if workflow_png else "json"
+        if embed_result["success"]:
+            workflow_mode = "native+json"
         metadata["workflow_storage"] = {
-            "mode": "native+json" if embed_result["success"] else "png+json",
+            "mode": workflow_mode,
             "embedded": embed_result["success"],
             "embedding_format": "comfyui-native-json-tags",
             "video_tags": ["workflow", "prompt", "extra_pnginfo"],
@@ -456,7 +462,10 @@ class EagleAdvancedVideoSaver:
             save_result += f"📁 本地: {local_save_path}\n"
         elif save_to_output:
             save_result += f"📁 ComfyUI 默认 output: {output_path}\n"
-        save_result += f"🧩 视频内工作流: {'成功，可直接由支持视频元数据的 ComfyUI 读取' if embed_result['success'] else '该格式不可靠，已使用 PNG 伴随文件'}\n"
+        if embed_result["success"]:
+            save_result += "🧩 视频内工作流已嵌入并校验\n"
+        else:
+            save_result += f"🧩 视频内工作流写入失败: {embed_result['message']}\n"
         if workflow_png:
             save_result += f"🖼️ 工作流 PNG: {workflow_png}\n"
         save_result += f"📄 工作流 JSON: {json_path}\n"
@@ -789,8 +798,10 @@ class EagleAdvancedVideoSaver:
             '-preset', 'veryfast',
             '-vf', 'scale=iw/2:ih/2',
             '-an',
-            str(output_path)
         ]
+        if Path(output_path).suffix.lower() in {".mp4", ".mov"}:
+            cmd.extend(["-map_metadata", "0", "-movflags", "use_metadata_tags+faststart"])
+        cmd.append(str(output_path))
         
         try:
             subprocess.run(cmd, capture_output=True, check=True, timeout=60)

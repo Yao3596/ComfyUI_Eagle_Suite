@@ -739,6 +739,8 @@ class EagleMossLayoutDirector:
                 "vae": ("VAE", {"tooltip": "将参考图编码为编辑 LoRA 所需的参考 latent。"}),
                 "edit_format": (list(MOSS_EDIT_FORMATS), {"default": MOSS_EDIT_FORMAT, "tooltip": "选择与编辑 LoRA 训练方式匹配的格式。"}),
                 "depth_map": ("IMAGE", {"tooltip": "可选。连接与画布构图对应的灰度深度图（白近黑远）；输出按画布尺寸调整。"}),
+                "api_config": ("API_CONFIG", {"forceInput": True, "lazy": True,
+                                               "tooltip": "连接 Eagle API 配置加载器。仅在工作台点击 AI 补全时使用。"}),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -756,7 +758,10 @@ class EagleMossLayoutDirector:
             keys.append((str(digest), present))
         return tuple(keys)
 
-    def execute(self, prompt=None, unique_id=None, **inputs):
+    def check_lazy_status(self, **_):
+        return []
+
+    def execute(self, prompt=None, unique_id=None, api_config=None, **inputs):
         references = []
         source = _reference_source(prompt, unique_id)
         origin = _object(_object(prompt).get(source[0][0])) if source else {}

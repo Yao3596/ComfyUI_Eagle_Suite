@@ -4,8 +4,10 @@ EaglePromptPresets - 提示词预设模板（增强版）
 支持 Obsidian 集成、Markdown 格式、自定义路径、动态变量
 """
 
+import asyncio
 import base64
 import binascii
+import asyncio
 import hashlib
 import json
 import uuid
@@ -17,7 +19,8 @@ import shutil
 import mimetypes
 import tempfile
 import threading
-from pathlib import Path
+import time
+from pathlib import Path, PureWindowsPath
 from datetime import datetime
 from typing import List, Dict, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
@@ -76,6 +79,14 @@ def _default_persistent_data_dir() -> Path:
 PERSISTENT_DATA_DIR = _default_persistent_data_dir()
 COVERS_DIR = PERSISTENT_DATA_DIR / "covers"
 _WRITE_LOCK = threading.RLock()
+
+_OBSIDIAN_SYNC_LOCK = threading.RLock()
+_OBSIDIAN_TEMPLATE_CACHE = {}
+_OBSIDIAN_RETRY_AFTER = {}
+_OBSIDIAN_INFLIGHT = {}
+_OBSIDIAN_SYNC_GENERATION = 0
+_OBSIDIAN_SUCCESS_TTL_SECONDS = 15.0
+_OBSIDIAN_FAILURE_COOLDOWN_SECONDS = 30.0
 
 _COVER_REFERENCE_PREFIX = "eagle-user://prompt-presets/covers/"
 _LEGACY_COVER_REFERENCE_PREFIX = "covers/"
@@ -259,19 +270,37 @@ DEFAULT_CONFIG = {
     "default_category": "自定义"
 }
 
-# 随插件分发少量通用示例。用户模板从独立的本地文件加载。
+# 内置模板
 PROMPT_TEMPLATES = {
     "图片编辑 (kontext)": [
         {"Label": "移除物体", "Instruction": "remove the {{target}}", "example": "remove the grapes on the left"},
         {"Label": "主体微调", "Instruction": "make the object {{adjustment}}", "example": "make the object head gigantic"},
+        {"Label": "替换主体", "Instruction": "turn the object into a {{replacement}}", "example": "turn the object into a mech"},
+        {"Label": "添加物件", "Instruction": "give the object a {{item}}", "example": "give the object a hat"},
+        {"Label": "更换背景", "Instruction": "Replace the background with a {{scene}}", "example": "Replace the background with a desert"},
+        {"Label": "添加文字", "Instruction": 'write the words "{{text}}"', "example": 'write the words "Hello World" in the bottom left'},
+        {"Label": "移除水印", "Instruction": "remove the watermark", "example": "remove the watermark"},
+        {"Label": "高清修复", "Instruction": "unblur the photo, make it more clear", "example": "unblur the photo"},
     ],
     "风格转换": [
         {"Label": "转动漫风格", "Instruction": "Make this into anime", "example": "Make this into anime"},
         {"Label": "转写实风格", "Instruction": "Make this a real photo", "example": "Make this a real photo"},
+        {"Label": "水彩画", "Instruction": "Turn this into a watercolor painting", "example": "Turn this into a watercolor painting"},
+        {"Label": "钢笔画", "Instruction": "turn this into a detailed pen and ink sketch", "example": "turn this into a detailed pen and ink sketch"},
+        {"Label": "木炭素描", "Instruction": "convert this picture to a charcoal sketch", "example": "convert this picture to a charcoal sketch"},
+        {"Label": "黑白漫画", "Instruction": "turn this into a manga panel", "example": "turn this into a manga panel"},
+        {"Label": "像素化", "Instruction": "Turn this into pixel art", "example": "Turn this into pixel art"},
+        {"Label": "3D化", "Instruction": "turn this into a low poly isometric render", "example": "turn this into a low poly 3d render"},
+        {"Label": "吉卜力风格", "Instruction": "This image in the style of Studio Ghibli", "example": "This image in the style of Studio Ghibli"},
+        {"Label": "贴纸化", "Instruction": "A sticker of this image", "example": "A sticker of this image"},
     ],
     "镜头/视角": [
         {"Label": "推进镜头", "Instruction": "Zoom in on the object closest to the camera", "example": "Zoom in on the object"},
         {"Label": "拉远镜头", "Instruction": "Zoom out to show the whole scene", "example": "Zoom out to show the whole scene"},
+        {"Label": "俯瞰镜头", "Instruction": "show me an aerial view from above", "example": "show me an aerial view from above"},
+        {"Label": "无人机视角", "Instruction": "An aerial drone shot of this scene", "example": "An aerial drone shot"},
+        {"Label": "侧视图", "Instruction": "Generate a side view of this subject", "example": "Generate a side view"},
+        {"Label": "正视图", "Instruction": "Generate a front view of this subject", "example": "Generate a front view"},
     ],
 }
 
@@ -347,6 +376,7 @@ def save_config(config: dict):
         except (TypeError, ValueError):
             director_settings["filmstrip_megapixels"] = 1.0
         _atomic_write_json(CONFIG_FILE, config)
+        _clear_obsidian_sync_state()
     except Exception as e:
         logger.error(f"保存配置失败: {e}")
         raise
@@ -696,28 +726,47 @@ def _resolve_obsidian_local_dir(obsidian: dict) -> Optional[Path]:
     vault_raw = str(obsidian.get("vault_path") or "").strip()
     if folder_raw:
         folder_path = Path(folder_raw).expanduser()
-        if folder_path.is_absolute() and folder_path.is_dir() and _is_allowed_prompt_path(folder_path):
-            return folder_path.resolve()
+        if folder_path.is_absolute() or folder_path.drive:
+            if folder_path.is_absolute() and folder_path.is_dir() and _is_allowed_prompt_path(folder_path):
+                return folder_path.resolve()
+            return None
     if vault_raw:
         vault_path = Path(vault_raw).expanduser()
         if vault_path.is_dir() and _is_allowed_prompt_path(vault_path):
-            if folder_raw and not Path(folder_raw).is_absolute():
-                candidate = vault_path / Path(folder_raw.replace("/", os.sep))
-                if candidate.is_dir():
-                    return candidate.resolve()
-            return vault_path.resolve()
+            resolved_vault = vault_path.resolve()
+            if folder_raw:
+                relative = Path(folder_raw.replace("/", os.sep))
+                if relative.drive or relative.is_absolute() or ".." in relative.parts:
+                    return None
+                candidate = (resolved_vault / relative).resolve()
+                if (
+                    candidate.is_dir()
+                    and (candidate == resolved_vault or resolved_vault in candidate.parents)
+                    and _is_allowed_prompt_path(candidate)
+                ):
+                    return candidate
+                # An explicitly configured subdirectory is authoritative. Do
+                # not silently scan the entire Vault when it is missing.
+                return None
+            return resolved_vault
     return None
 
 
-def _load_obsidian_local_templates(obsidian: dict) -> List[Dict]:
-    directory = _resolve_obsidian_local_dir(obsidian)
+def _load_obsidian_local_templates(obsidian: dict, directory: Optional[Path] = None) -> List[Dict]:
+    directory = directory or _resolve_obsidian_local_dir(obsidian)
     if not directory:
         return []
+    directory = directory.resolve()
     templates = []
     for file_path in directory.glob("**/*"):
         if not file_path.is_file() or file_path.suffix.lower() not in {".md", ".markdown", ".json"}:
             continue
         try:
+            resolved_file = file_path.resolve()
+            if directory not in resolved_file.parents:
+                logger.warning(f"跳过 Obsidian 目录外的链接文件: {file_path}")
+                continue
+            file_path = resolved_file
             if file_path.suffix.lower() == ".json":
                 data = json.loads(file_path.read_text(encoding="utf-8"))
                 entries = data if isinstance(data, list) else [data]
@@ -741,84 +790,246 @@ def _load_obsidian_local_templates(obsidian: dict) -> List[Dict]:
     return templates
 
 
-def _obsidian_api_candidates(api_url: str) -> List[str]:
+def _clear_obsidian_sync_state() -> None:
+    """Forget short-lived Obsidian results after settings change/manual recovery."""
+    global _OBSIDIAN_SYNC_GENERATION
+    with _OBSIDIAN_SYNC_LOCK:
+        _OBSIDIAN_SYNC_GENERATION += 1
+        _OBSIDIAN_TEMPLATE_CACHE.clear()
+        _OBSIDIAN_RETRY_AFTER.clear()
+        # Do not cancel requests that already have callers waiting on them, but
+        # detach them so a manual refresh can start immediately. Their captured
+        # generation prevents stale results from repopulating this state.
+        _OBSIDIAN_INFLIGHT.clear()
+
+
+def _obsidian_now() -> float:
+    return time.monotonic()
+
+
+def _obsidian_api_candidates(api_url: str, include_alternate: bool = False) -> List[str]:
     raw = str(api_url or "").strip().rstrip("/")
     if not raw:
         return []
-    parsed = urlparse(raw if "://" in raw else "https://" + raw)
+    try:
+        parsed = urlparse(raw if "://" in raw else "https://" + raw)
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return []
     allowed_hosts = {"127.0.0.1", "localhost", "::1"}
     allowed_hosts.update(filter(None, os.environ.get("EAGLE_OBSIDIAN_HOSTS", "").lower().split(",")))
-    if (parsed.hostname or "").lower() not in allowed_hosts or parsed.username or parsed.password:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or hostname not in allowed_hosts
+        or parsed.username
+        or parsed.password
+    ):
         return []
-    candidates = [urlunparse(parsed).rstrip("/")]
-    if (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}:
-        alternate = parsed._replace(scheme="https" if parsed.scheme == "http" else "http")
-        alt_url = urlunparse(alternate).rstrip("/")
-        if alt_url not in candidates:
-            candidates.append(alt_url)
+    normalized = parsed._replace(query="", fragment="")
+    candidates = [urlunparse(normalized).rstrip("/")]
+
+    # Local REST API defaults to HTTPS/27124 and HTTP/27123. Automatic sync
+    # respects the configured URL; only the explicit connection test probes
+    # the paired endpoint. Changing only the scheme while keeping 27124 was
+    # the source of misleading HTTP 502 warnings.
+    if include_alternate and hostname in {"127.0.0.1", "localhost", "::1"}:
+        alternate_scheme = None
+        alternate_port = None
+        if parsed.scheme == "https" and port == 27124:
+            alternate_scheme, alternate_port = "http", 27123
+        elif parsed.scheme == "http" and port == 27123:
+            alternate_scheme, alternate_port = "https", 27124
+        if alternate_scheme:
+            host_part = f"[{hostname}]" if ":" in hostname else hostname
+            alternate = normalized._replace(
+                scheme=alternate_scheme,
+                netloc=f"{host_part}:{alternate_port}",
+            )
+            alternate_url = urlunparse(alternate).rstrip("/")
+            if alternate_url not in candidates:
+                candidates.append(alternate_url)
     return candidates
 
 
-async def load_obsidian_templates(config: dict) -> List[Dict]:
-    """从 Obsidian Vault 加载模板"""
-    if not config['obsidian']['enabled']:
-        return []
+def _obsidian_credential_scope(api_url: str):
+    scopes = set()
+    for candidate in _obsidian_api_candidates(api_url, include_alternate=True):
+        try:
+            parsed = urlparse(candidate)
+            hostname = (parsed.hostname or "").lower()
+            host_scope = "loopback" if hostname in {"127.0.0.1", "localhost", "::1"} else hostname
+            scopes.add((host_scope, parsed.scheme, parsed.port, parsed.path.rstrip("/")))
+        except ValueError:
+            continue
+    return scopes
 
-    obsidian = config['obsidian']
-    local_templates = _load_obsidian_local_templates(obsidian)
-    if local_templates:
-        return local_templates
 
+def _obsidian_request_options(api_url: str) -> dict:
+    """Accept Local REST API's self-signed cert only on the loopback interface."""
+    parsed = urlparse(str(api_url or ""))
+    if parsed.scheme == "https" and (parsed.hostname or "").lower() in {
+        "127.0.0.1", "localhost", "::1"
+    }:
+        return {"ssl": False}
+    return {}
+
+
+def _obsidian_sync_key(obsidian: dict) -> str:
+    api_key_digest = hashlib.sha256(str(obsidian.get("api_key") or "").encode("utf-8")).hexdigest()
+    raw = "\0".join([
+        str(obsidian.get("api_url") or "").strip().rstrip("/"),
+        str(obsidian.get("prompts_folder") or "").strip().strip("/\\"),
+        api_key_digest,
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_obsidian_relative_path(value: str) -> str:
+    source = str(value or "").strip().replace("\\", "/")
+    windows_path = PureWindowsPath(source)
+    if source.startswith("/") or windows_path.drive or windows_path.root:
+        return ""
+    raw = source.rstrip("/")
+    parts = [part for part in raw.split("/") if part and part != "."]
+    if not raw or ".." in parts:
+        return ""
+    return "/".join(parts)
+
+
+async def _fetch_obsidian_api_templates(obsidian: dict):
     templates = []
-    api_key = obsidian.get('api_key', '')
-    folder = str(obsidian.get('prompts_folder') or '').strip().strip('/\\')
-    if not folder or Path(folder).is_absolute():
-        logger.warning("Obsidian API 模式需要填写 Vault 内相对目录，不能填写 Windows 绝对路径")
-        return []
+    api_key = obsidian.get("api_key", "")
+    folder = _normalize_obsidian_relative_path(obsidian.get("prompts_folder"))
+    if not folder:
+        return False, [], "API 模式需要填写安全的 Vault 内相对目录"
 
-    headers = {}
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
+    candidates = _obsidian_api_candidates(obsidian.get("api_url", ""))
+    if not candidates:
+        return False, [], "API 地址为空、不安全或格式无效"
 
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    failures = []
+    timeout = aiohttp.ClientTimeout(total=6)
     try:
-        timeout = aiohttp.ClientTimeout(total=6)
         async with aiohttp.ClientSession() as session:
-            for api_url in _obsidian_api_candidates(obsidian.get('api_url', '')):
+            for api_url in candidates:
                 try:
+                    request_options = _obsidian_request_options(api_url)
                     async with session.get(
                         f"{api_url}/vault/{quote(folder, safe='/')}/",
-                        headers=headers, timeout=timeout
+                        headers=headers,
+                        timeout=timeout,
+                        **request_options,
                     ) as resp:
                         if resp.status != 200:
-                            logger.warning(f"Obsidian API {api_url} 返回 HTTP {resp.status}")
+                            failures.append(f"{api_url} 返回 HTTP {resp.status}")
                             continue
                         files = await resp.json()
-                    for file_name in files.get('files', []):
-                        if not str(file_name).lower().endswith(('.md', '.markdown')):
+
+                    file_failures = []
+                    for file_name in files.get("files", []):
+                        relative_file = _normalize_obsidian_relative_path(file_name)
+                        if not relative_file.lower().endswith((".md", ".markdown")):
                             continue
-                        file_path = f"{folder}/{file_name}".strip('/')
+                        file_path = f"{folder}/{relative_file}".strip("/")
                         async with session.get(
                             f"{api_url}/vault/{quote(file_path, safe='/')}",
-                            headers=headers, timeout=timeout
+                            headers=headers,
+                            timeout=timeout,
+                            **request_options,
                         ) as file_resp:
-                            if file_resp.status == 200:
-                                parsed = parse_markdown_templates(
-                                    await file_resp.text(), file_path, source='obsidian'
-                                )
-                                for template in parsed:
-                                    template['source'] = 'obsidian'
-                                    template['file_path'] = file_path
-                                    templates.append(template)
-                    return templates
-                except aiohttp.ClientError as error:
-                    logger.warning(f"连接 Obsidian {api_url} 失败: {error}")
+                            if file_resp.status != 200:
+                                file_failures.append(f"{file_path} 返回 HTTP {file_resp.status}")
+                                continue
+                            parsed = parse_markdown_templates(
+                                await file_resp.text(), file_path, source="obsidian"
+                            )
+                            for template in parsed:
+                                template["source"] = "obsidian"
+                                template["file_path"] = file_path
+                                templates.append(template)
+                    if file_failures:
+                        return False, [], "；".join(file_failures)
+                    return True, templates, ""
+                except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                    failures.append(f"连接 {api_url} 失败: {error}")
+                except Exception as error:
+                    failures.append(f"读取 {api_url} 失败: {error}")
+    except Exception as error:
+        failures.append(f"创建 Obsidian API 会话失败: {error}")
+    return False, [], "；".join(failures) or "Obsidian API 未响应"
 
-    except aiohttp.ClientError as e:
-        logger.error(f"连接 Obsidian 失败: {e}")
-    except Exception as e:
-        logger.error(f"加载 Obsidian 模板失败: {e}")
 
-    return templates
+async def _sync_obsidian_api_templates(
+    obsidian: dict, cache_key: str, generation: int
+) -> List[Dict]:
+    success, templates, failure = await _fetch_obsidian_api_templates(obsidian)
+    now = _obsidian_now()
+    with _OBSIDIAN_SYNC_LOCK:
+        state_is_current = generation == _OBSIDIAN_SYNC_GENERATION
+        if state_is_current:
+            if success:
+                _OBSIDIAN_TEMPLATE_CACHE[cache_key] = (
+                    now + _OBSIDIAN_SUCCESS_TTL_SECONDS,
+                    copy.deepcopy(templates),
+                )
+                _OBSIDIAN_RETRY_AFTER.pop(cache_key, None)
+            else:
+                _OBSIDIAN_RETRY_AFTER[cache_key] = now + _OBSIDIAN_FAILURE_COOLDOWN_SECONDS
+        stale_templates = copy.deepcopy(
+            (_OBSIDIAN_TEMPLATE_CACHE.get(cache_key) or (0, []))[1]
+        )
+    if not success and state_is_current:
+        logger.warning(
+            f"Obsidian 自动同步暂不可用（{failure}）；"
+            f"{int(_OBSIDIAN_FAILURE_COOLDOWN_SECONDS)} 秒内不再自动重试"
+        )
+    return templates if success else stale_templates
+
+
+def _release_obsidian_inflight(cache_key: str, completed_task) -> None:
+    with _OBSIDIAN_SYNC_LOCK:
+        if _OBSIDIAN_INFLIGHT.get(cache_key) is completed_task:
+            _OBSIDIAN_INFLIGHT.pop(cache_key, None)
+
+
+async def load_obsidian_templates(config: dict, force: bool = False) -> List[Dict]:
+    """从 Obsidian Vault 加载模板。"""
+    obsidian = config.get("obsidian") or {}
+    if not obsidian.get("enabled"):
+        return []
+    if not force and not config.get("auto_sync", True):
+        return []
+
+    local_dir = _resolve_obsidian_local_dir(obsidian)
+    if local_dir is not None:
+        # A valid empty directory is still an authoritative local source and
+        # must not unexpectedly fall through to the REST API.
+        return _load_obsidian_local_templates(obsidian, local_dir)
+
+    cache_key = _obsidian_sync_key(obsidian)
+    now = _obsidian_now()
+    with _OBSIDIAN_SYNC_LOCK:
+        cached = _OBSIDIAN_TEMPLATE_CACHE.get(cache_key)
+        if not force and cached and cached[0] > now:
+            return copy.deepcopy(cached[1])
+        if not force and _OBSIDIAN_RETRY_AFTER.get(cache_key, 0) > now:
+            return copy.deepcopy(cached[1]) if cached else []
+
+        task = _OBSIDIAN_INFLIGHT.get(cache_key)
+        created_task = task is None or task.done()
+        if created_task:
+            generation = _OBSIDIAN_SYNC_GENERATION
+            task = asyncio.get_running_loop().create_task(
+                _sync_obsidian_api_templates(obsidian, cache_key, generation)
+            )
+            _OBSIDIAN_INFLIGHT[cache_key] = task
+            task.add_done_callback(
+                lambda completed, key=cache_key: _release_obsidian_inflight(key, completed)
+            )
+
+    return copy.deepcopy(await asyncio.shield(task))
 
 
 def merge_templates(built_in: dict, local: List[Dict], obsidian: List[Dict]) -> dict:
@@ -868,7 +1079,8 @@ async def search_template(request):
 
         config = load_config()
         local_templates = load_local_templates(config['local_paths'])
-        obsidian_templates = await load_obsidian_templates(config)
+        force_refresh = request.query.get("refresh", "") == "1"
+        obsidian_templates = await load_obsidian_templates(config, force=force_refresh)
         all_templates = merge_templates(PROMPT_TEMPLATES, local_templates, obsidian_templates)
         categories = list(all_templates.keys())
 
@@ -1076,7 +1288,7 @@ async def import_file(request):
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
-@route("GET", "/eaglePromptPresets/config")
+@route("GET", "/eaglePromptPresets/config/read")
 async def get_config(request):
     """获取配置"""
     try:
@@ -1085,13 +1297,12 @@ async def get_config(request):
         if safe_config['obsidian']['api_key']:
             safe_config['obsidian']['api_key'] = '***'
 
-        return web.json_response({"success": True, "data": safe_config})
+        return web.json_response({"success": True, "data": safe_config}, headers={"Cache-Control": "no-store"})
     except Exception as e:
         logger.error(f"get_config 错误: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
-@route("POST", "/eaglePromptPresets/config")
 async def update_config(request):
     """更新配置"""
     try:
@@ -1133,11 +1344,22 @@ async def update_config(request):
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
+@route("GET", "/eaglePromptPresets/config")
+@route("POST", "/eaglePromptPresets/config")
+async def prompt_presets_config(request):
+    # Keep one handler on the legacy URL, including on hosts dispatching by path.
+    if request.method == "POST":
+        return await update_config(request)
+    return await get_config(request)
+
+
 @route("POST", "/eaglePromptPresets/test_obsidian")
 async def test_obsidian(request):
     """测试 Obsidian 连接"""
     try:
-        body = await request.json()
+        body, request_error = await _read_json_request(request, "测试 Obsidian")
+        if request_error:
+            return web.json_response({"success": False, "error": request_error}, status=400)
         obsidian = {
             "api_url": body.get("api_url", ""),
             "api_key": body.get("api_key", ""),
@@ -1154,20 +1376,53 @@ async def test_obsidian(request):
             })
 
         api_key = obsidian["api_key"]
+        if api_key == "***":
+            saved_obsidian = load_config().get("obsidian") or {}
+            submitted_scope = _obsidian_credential_scope(obsidian["api_url"])
+            saved_scope = _obsidian_credential_scope(saved_obsidian.get("api_url", ""))
+            if not submitted_scope or not submitted_scope.intersection(saved_scope):
+                return web.json_response({
+                    "success": False,
+                    "error": "API 地址已改变，请重新输入 API Key 后再测试",
+                }, status=400)
+            api_key = str(saved_obsidian.get("api_key") or "")
 
         headers = {}
-        if api_key and api_key != '***':
+        if api_key:
             headers['Authorization'] = f'Bearer {api_key}'
 
         attempts = []
         timeout = aiohttp.ClientTimeout(total=4)
         async with aiohttp.ClientSession() as session:
-            for api_url in _obsidian_api_candidates(obsidian["api_url"]):
+            for api_url in _obsidian_api_candidates(obsidian["api_url"], include_alternate=True):
                 try:
-                    async with session.get(f"{api_url}/", headers=headers, timeout=timeout) as resp:
-                        body_preview = (await resp.text())[:120].replace("\n", " ")
+                    async with session.get(
+                        f"{api_url}/",
+                        headers=headers,
+                        timeout=timeout,
+                        **_obsidian_request_options(api_url),
+                    ) as resp:
+                        response_text = await resp.text()
+                        body_preview = response_text[:120].replace("\n", " ")
                         attempts.append(f"{api_url} → HTTP {resp.status}")
                         if 200 <= resp.status < 300:
+                            try:
+                                response_data = json.loads(response_text)
+                            except (TypeError, ValueError):
+                                response_data = None
+                            if isinstance(response_data, dict) and response_data.get("authenticated") is False:
+                                return web.json_response({
+                                    "success": False,
+                                    "error": "API 已响应但鉴权失败，请检查 API Key",
+                                    "attempts": attempts,
+                                })
+                            if not isinstance(response_data, dict) or response_data.get("authenticated") is not True:
+                                return web.json_response({
+                                    "success": False,
+                                    "error": "地址已响应，但不是可识别的 Obsidian Local REST API",
+                                    "attempts": attempts,
+                                })
+                            _clear_obsidian_sync_state()
                             return web.json_response({
                                 "success": True,
                                 "mode": "api",
@@ -1482,6 +1737,16 @@ DIRECTOR_SKILLS_FILE = DIRECTOR_SKILLS_DEFAULT_DIR / "director_skills.json"
 FILMSTRIP_DIR = DIRECTOR_SKILLS_DEFAULT_DIR / "filmstrip"
 FILMSTRIP_DIR.mkdir(exist_ok=True)
 
+# MiniMax publishes the portable skill and both guides in the same upstream directory.
+_OFFICIAL_H3_SKILL_ID = "official-minimax-h3-prompt-writing"
+_OFFICIAL_H3_COMMIT = "a107547fa669c509b8e6363fe18378d46ab3066c"
+_OFFICIAL_H3_CONTENTS_API = "https://api.github.com/repos/MiniMax-AI/MiniMax-H3/contents/skills/h3-prompt-writing/"
+_OFFICIAL_H3_FILES = {
+    "SKILL.md": (2623, "a7000443588ca3f145e3b3fd8900f14e0325dc460bd811268fac89a9dc8e56d0"),
+    "references/base-en.txt": (15773, "2cfebc096a6e08370f288d468d90b60f7f9bcb938f94bf090816e910e48e75fc"),
+    "references/ref-en.txt": (23553, "1e574f356716ad55612247ffb7bbccbcdb484ad96599d63c7dca1af186b1fab7"),
+}
+
 # 旧 prompts 路径仅作为一次性兼容迁移来源，不再作为运行时存储。
 LEGACY_PROMPTS_SKILLS_DIR = BASE_DIR / "director_skills"
 LEGACY_PROMPTS_SKILLS_FILE = LEGACY_PROMPTS_SKILLS_DIR / "skills.json"
@@ -1508,63 +1773,25 @@ def resolve_director_skills_file(config: Optional[dict] = None):
             target = Path(raw).expanduser()
             if target.suffix.lower() != ".json":
                 target = target / "director_skills.json"
-            target = target.resolve()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            return target
-    DIRECTOR_SKILLS_DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
+            return target.resolve()
     return DIRECTOR_SKILLS_FILE
 
 
 def director_skill_storage_status(config: Optional[dict] = None) -> Dict:
     """返回技能库真实读写位置；配置无效时明确说明为何回退到 Eagle。"""
-    cfg = config or load_config()
-    configured = _director_skill_source(cfg)
-    effective = configured
-    fallback_reason = ""
-
-    if configured == "obsidian":
-        target = _director_obsidian_file(cfg)
-        if target is None:
-            effective = "eagle"
-            target = DIRECTOR_SKILLS_FILE
-            fallback_reason = "Obsidian Vault 路径为空、无效或技能目录越界"
-    elif configured == "custom":
-        raw = str((cfg.get("director_skills") or {}).get("custom_path") or "").strip()
-        if not raw:
-            effective = "eagle"
-            target = DIRECTOR_SKILLS_FILE
-            fallback_reason = "自定义技能库路径为空"
-        else:
-            target = resolve_director_skills_file(cfg)
-    else:
-        target = DIRECTOR_SKILLS_FILE
-
-    target = Path(target).expanduser().resolve()
-    parent = target.parent
-    try:
-        parent.mkdir(parents=True, exist_ok=True)
-        writable = os.access(str(parent), os.W_OK)
-    except OSError:
-        writable = False
-    return {
-        "source": configured,
-        "configured_source": configured,
-        "effective_source": effective,
-        "storage_path": str(target),
-        "storage_exists": target.is_file(),
-        "storage_writable": bool(writable),
-        "fallback_reason": fallback_reason,
-    }
+    return _read_director_skill_library(config)[1]
 
 
 def _load_skill_json(path: Path) -> Dict:
-    if not path or not path.is_file():
+    if not path:
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, list):
             return {str(item.get("id") or uuid.uuid4()): item for item in data if isinstance(item, dict)}
         return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
     except Exception as error:
         logger.warning(f"读取导演技能文件失败 ({path}): {error}")
         return {}
@@ -1640,35 +1867,77 @@ def _merge_director_skill_sources(sources: List[Dict]) -> Dict:
     return {selected[key][0]: selected[key][1] for key in order}
 
 
+def _read_director_skill_library(config: Optional[dict] = None) -> tuple[Dict, Dict]:
+    """Read local skill data and report the same location for edits."""
+    config = config or load_config()
+    configured = _director_skill_source(config)
+    effective = configured
+    target = DIRECTOR_SKILLS_FILE.resolve()
+    fallback_reason = ""
+    skills = None
+
+    if configured == "obsidian":
+        try:
+            markdown_file = _director_obsidian_file(config)
+            if markdown_file is None:
+                fallback_reason = "Obsidian Vault 路径为空、无效或技能目录越界"
+            else:
+                markdown = markdown_file.read_text(encoding="utf-8-sig")
+                incoming = _director_skills_from_markdown(markdown)
+                # Deleting the last skill from a valid library is intentional.
+                explicit_empty = re.search(r"(?m)^eagle_schema: eagle-director-skills/v2\s*$", markdown) and not re.search(
+                    r"<!--\s*eagle-skill:(?:start|end)\b", markdown, re.IGNORECASE
+                )
+                if incoming or explicit_empty:
+                    eagle = _load_skill_json(DIRECTOR_SKILLS_FILE) if incoming else {}
+                    for skill_id, skill in incoming.items():
+                        original = eagle.get(skill_id)
+                        filmstrip = original.get("filmstrip") if isinstance(original, dict) else None
+                        skill.setdefault("filmstrip", list(filmstrip) if isinstance(filmstrip, list) else [])
+                    target, skills = markdown_file, incoming
+                else:
+                    fallback_reason = "Obsidian 文件中没有有效的导演技能"
+        except FileNotFoundError:
+            fallback_reason = "Obsidian 导演技能文件不存在"
+        except (OSError, ValueError, TypeError, RuntimeError) as error:
+            logger.warning(f"读取 Obsidian 导演技能失败: {error}")
+            fallback_reason = "Obsidian 导演技能文件无法读取"
+        if fallback_reason:
+            effective = "eagle"
+    elif configured == "custom":
+        if str((config.get("director_skills") or {}).get("custom_path") or "").strip():
+            target = resolve_director_skills_file(config)
+        else:
+            effective = "eagle"
+            fallback_reason = "自定义技能库路径为空"
+
+    if skills is None:
+        skills = _load_skill_json(target)
+    return skills, {
+        "source": configured,
+        "configured_source": configured,
+        "effective_source": effective,
+        "storage_path": str(target),
+        "storage_exists": target.is_file(),
+        "storage_writable": os.access(str(target.parent), os.W_OK),
+        "fallback_reason": fallback_reason,
+    }
+
+
 def load_director_skills() -> Dict:
     """加载所有导演技能"""
-    config = load_config()
-    if _director_skill_source(config) == "obsidian":
-        markdown_file = _director_obsidian_file(config)
-        if markdown_file and markdown_file.is_file():
-            incoming = _director_skills_from_markdown(markdown_file.read_text(encoding="utf-8"))
-            if incoming:
-                eagle = _load_skill_json(DIRECTOR_SKILLS_FILE)
-                for skill_id, skill in incoming.items():
-                    if eagle.get(skill_id, {}).get("filmstrip"):
-                        skill["filmstrip"] = list(eagle[skill_id].get("filmstrip") or [])
-                return incoming
-    return _load_skill_json(resolve_director_skills_file(config))
+    return _read_director_skill_library()[0]
 
 
-def save_director_skills(skills: Dict):
+def save_director_skills(skills: Dict, storage: Optional[dict] = None):
     """保存导演技能"""
     try:
-        config = load_config()
-        if _director_skill_source(config) == "obsidian":
-            markdown_file = _director_obsidian_file(config)
-            if markdown_file:
-                markdown_file.parent.mkdir(parents=True, exist_ok=True)
-                markdown_file.write_text(_director_skills_to_markdown(skills), encoding="utf-8")
-                return
-        path = resolve_director_skills_file(config)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(Path(path), skills)
+        storage = storage if storage is not None else director_skill_storage_status()
+        path = Path(storage["storage_path"])
+        if storage["effective_source"] == "obsidian":
+            _atomic_write_text(path, _director_skills_to_markdown(skills))
+        else:
+            _atomic_write_json(path, skills)
     except Exception as e:
         logger.error(f"保存导演技能失败: {e}")
         raise
@@ -1736,13 +2005,15 @@ def _director_skills_to_markdown(skills: Dict) -> str:
             lambda match: "#" * min(6, len(match.group(1)) + 3) + match.group(2),
             content,
         )
-        metadata = {
+        metadata = {key: value for key, value in skill.items() if key != "content"}
+        metadata.update({
             "id": str(skill.get("id") or uuid.uuid4()),
-            "name": heading or "未命名技能",
+            "name": str(skill.get("name") or "未命名技能"),
             "category": str(skill.get("category") or "custom"),
             "tasks": list(skill.get("tasks") or []),
             "tags": list(skill.get("tags") or []),
-        }
+            "filmstrip": list(skill.get("filmstrip") or []),
+        })
         blocks.extend([
             f"### {heading or '未命名技能'}",
             "",
@@ -1773,16 +2044,18 @@ def _director_skills_from_markdown(text: str) -> Dict:
             metadata = json.loads(meta_raw.strip())
         except Exception:
             continue
+        if not isinstance(metadata, dict):
+            continue
         skill_id = str(metadata.get("id") or uuid.uuid4())
         result[skill_id] = {
+            **metadata,
             "id": skill_id,
             "name": str(metadata.get("name") or "未命名技能"),
             "category": str(metadata.get("category") or "custom"),
             "tasks": list(metadata.get("tasks") or []),
             "tags": list(metadata.get("tags") or []),
             "content": content.strip(),
-            "filmstrip": [],
-            "updated_at": datetime.now().isoformat(),
+            "updated_at": metadata.get("updated_at") or datetime.now().isoformat(),
         }
     return result
 
@@ -1978,24 +2251,123 @@ def _migrate_director_skills_storage():
 _migrate_director_skills_storage()
 
 
-@route("GET", "/eaglePromptPresets/director_skills")
+def _official_h3_cache_directory() -> Path:
+    return PERSISTENT_DATA_DIR / "official_skills" / "h3-prompt-writing" / _OFFICIAL_H3_COMMIT
+
+
+def _decode_official_h3_document(filename: str, raw: bytes) -> str:
+    size, sha256 = _OFFICIAL_H3_FILES[filename]
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError(f"{filename} 未通过完整性校验")
+    return raw.decode("utf-8")
+
+
+def _load_official_h3_documents() -> Dict[str, str]:
+    directory = _official_h3_cache_directory()
+    try:
+        documents = {}
+        for filename, (size, _) in _OFFICIAL_H3_FILES.items():
+            with (directory / filename).open("rb") as handle:
+                documents[filename] = _decode_official_h3_document(filename, handle.read(size + 1))
+        return documents
+    except (OSError, ValueError):
+        return {}
+
+
+def _official_h3_skill(documents: Dict[str, str]) -> Dict:
+    content = ""
+    runtime_content = ""
+    if documents:
+        skill = documents["SKILL.md"]
+        references = "\n\n".join(
+            f"## `{filename}`\n\n{document}"
+            for filename, document in documents.items()
+            if filename != "SKILL.md"
+        )
+        content = f"{skill}\n\n{references}"
+        # The director uses standalone `---` to delimit task-scoped skills.
+        skill_body = re.sub(r"\A---\r?\n.*?\r?\n---\r?\n", "", skill, count=1, flags=re.DOTALL)
+        runtime_content = re.sub(r"(?m)^[ \t]*---[ \t]*\r?$", "***", f"{skill_body}\n\n{references}").strip()
+
+    return {
+        "id": _OFFICIAL_H3_SKILL_ID,
+        "name": "MiniMax H3 官方提示词 Skill",
+        "category": "h3_prompt_writing",
+        "tasks": ["shots"],
+        "tags": ["MiniMax", "H3", "T2VA", "I2VA", "FL2VA", "L2VA", "Ref2VA"],
+        "filmstrip": [],
+        "read_only": True,
+        "available": bool(documents),
+        "source_commit": _OFFICIAL_H3_COMMIT,
+        "source_url": f"https://github.com/MiniMax-AI/MiniMax-H3/tree/{_OFFICIAL_H3_COMMIT}/skills/h3-prompt-writing",
+        "license_url": "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE",
+        "content": content,
+        "runtime_content": runtime_content,
+    }
+
+
+async def _download_official_h3_document(session: aiohttp.ClientSession, filename: str) -> str:
+    size, _ = _OFFICIAL_H3_FILES[filename]
+    async with session.get(
+        _OFFICIAL_H3_CONTENTS_API + filename,
+        params={"ref": _OFFICIAL_H3_COMMIT},
+        allow_redirects=False,
+    ) as response:
+        response.raise_for_status()
+        raw = bytearray()
+        async for chunk in response.content.iter_chunked(8192):
+            raw.extend(chunk)
+            if len(raw) > size:
+                break
+    return _decode_official_h3_document(filename, raw)
+
+
+@route("GET", "/eaglePromptPresets/director_skills/list")
 async def get_director_skills(request):
     """获取所有导演技能"""
     try:
-        skills = load_director_skills()
-        config = load_config()
-        storage = director_skill_storage_status(config)
+        skills, storage = _read_director_skill_library()
+        skills[_OFFICIAL_H3_SKILL_ID] = _official_h3_skill(_load_official_h3_documents())
         return web.json_response({
             "success": True,
             "data": list(skills.values()),
             **storage,
-        })
+        }, headers={"Cache-Control": "no-store"})
     except Exception as e:
         logger.error(f"get_director_skills 错误: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
-@route("POST", "/eaglePromptPresets/director_skills")
+@route("POST", "/eaglePromptPresets/director_skills/install_official_h3")
+async def install_official_h3_skill(request):
+    """将固定版本的 MiniMax 官方技能下载到 ComfyUI 本地用户数据目录。"""
+    documents = _load_official_h3_documents()
+    if not documents:
+        try:
+            timeout = aiohttp.ClientTimeout(total=20, sock_connect=8)
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                headers={"Accept": "application/vnd.github.raw+json"},
+            ) as session:
+                contents = await asyncio.gather(*(
+                    _download_official_h3_document(session, filename) for filename in _OFFICIAL_H3_FILES
+                ))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            detail = str(error) or "连接超时"
+            return web.json_response({"success": False, "error": f"下载 MiniMax 官方技能失败：{detail}"}, status=502)
+
+        documents = dict(zip(_OFFICIAL_H3_FILES, contents))
+        directory = _official_h3_cache_directory()
+        try:
+            for filename, content in documents.items():
+                _atomic_write_text(directory / filename, content)
+        except OSError as error:
+            logger.warning(f"保存 MiniMax H3 官方技能失败：{error}")
+            return web.json_response({"success": False, "error": "无法将 MiniMax 官方技能写入本地用户数据目录"}, status=500)
+
+    return web.json_response({"success": True, "data": _official_h3_skill(documents)})
+
+
 async def save_director_skill(request):
     """保存单个导演技能"""
     try:
@@ -2009,6 +2381,8 @@ async def save_director_skill(request):
         
         if not isinstance(skill, dict) or not str(skill.get("name") or "").strip():
             return web.json_response({"success": False, "error": "缺少技能名称"}, status=400)
+        if skill.get("id") == _OFFICIAL_H3_SKILL_ID:
+            return web.json_response({"success": False, "error": "MiniMax H3 官方技能为只读"}, status=403)
         skill = copy.deepcopy(skill)
         skill["name"] = str(skill["name"]).strip()
         
@@ -2022,17 +2396,54 @@ async def save_director_skill(request):
         
         skill["updated_at"] = datetime.now().isoformat()
         
-        skills = load_director_skills()
+        skills, storage = _read_director_skill_library()
         skills[skill["id"]] = skill
-        save_director_skills(skills)
+        save_director_skills(skills, storage)
+        storage.update(storage_exists=True, storage_writable=True)
         
         return web.json_response({
             "success": True,
             "data": skill,
-            **director_skill_storage_status(),
+            **storage,
         })
     except Exception as e:
         logger.error(f"save_director_skill 错误: {e}")
+        return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@route("GET", "/eaglePromptPresets/director_skills")
+@route("POST", "/eaglePromptPresets/director_skills")
+async def director_skills(request):
+    if request.method == "POST":
+        return await save_director_skill(request)
+    return await get_director_skills(request)
+
+
+@route("POST", "/eaglePromptPresets/director_skills/rename")
+async def rename_director_skill(request):
+    """Update the name on the current record without replacing it."""
+    try:
+        body, request_error = await _read_json_request(request, "重命名导演技能")
+        if request_error:
+            return web.json_response({"success": False, "error": request_error}, status=400)
+        skill_id = body.get("id")
+        name = body.get("name")
+        if not isinstance(skill_id, str) or not skill_id.strip():
+            return web.json_response({"success": False, "error": "缺少技能 ID"}, status=400)
+        if not isinstance(name, str) or not name.strip() or len(name.strip().splitlines()) > 1:
+            return web.json_response({"success": False, "error": "请输入单行技能名称"}, status=400)
+        name = name.strip()
+        skills, storage = _read_director_skill_library()
+        skill = skills.get(skill_id)
+        if skill is None:
+            return web.json_response({"success": False, "error": "技能未找到，请刷新技能库"}, status=404)
+        if skill.get("name") != name:
+            skill = {**skill, "name": name, "updated_at": datetime.now().isoformat()}
+            skills[skill_id] = skill
+            save_director_skills(skills, storage)
+        return web.json_response({"success": True, "data": skill})
+    except Exception as e:
+        logger.error(f"rename_director_skill 错误: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
@@ -2048,21 +2459,20 @@ async def sync_director_skills_obsidian(request):
         if markdown_file is None:
             return web.json_response({"success": False, "error": "Vault 路径无效或不可访问"}, status=400)
 
-        skills = load_director_skills()
+        skills, storage = _read_director_skill_library(config)
         imported = 0
         if markdown_file.is_file():
             incoming = _director_skills_from_markdown(markdown_file.read_text(encoding="utf-8"))
             for skill_id, skill in incoming.items():
                 current = skills.get(skill_id) or {}
-                if current.get("filmstrip"):
-                    skill["filmstrip"] = list(current.get("filmstrip") or [])
+                skill.setdefault("filmstrip", list(current.get("filmstrip") or []))
                 skill.setdefault("created_at", current.get("created_at") or datetime.now().isoformat())
                 skills[skill_id] = skill
                 imported += 1
 
-        save_director_skills(skills)
-        markdown_file.parent.mkdir(parents=True, exist_ok=True)
-        markdown_file.write_text(_director_skills_to_markdown(skills), encoding="utf-8")
+        save_director_skills(skills, storage)
+        if storage["effective_source"] != "obsidian":
+            _atomic_write_text(markdown_file, _director_skills_to_markdown(skills))
         return web.json_response({
             "success": True,
             "count": len(skills),
@@ -2083,11 +2493,13 @@ async def delete_director_skill(request):
         if request_error:
             return web.json_response({"success": False, "error": request_error}, status=400)
         skill_id = str(body.get("id") or "")
-        skills = load_director_skills()
+        if skill_id == _OFFICIAL_H3_SKILL_ID:
+            return web.json_response({"success": False, "error": "MiniMax H3 官方技能为只读"}, status=403)
+        skills, storage = _read_director_skill_library()
         
         if skill_id in skills:
             del skills[skill_id]
-            save_director_skills(skills)
+            save_director_skills(skills, storage)
             return web.json_response({"success": True})
         else:
             return web.json_response({"success": False, "error": "技能未找到"}, status=404)

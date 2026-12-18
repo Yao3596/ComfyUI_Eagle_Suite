@@ -589,6 +589,15 @@ dialog::backdrop { background: #080c12ba; }
   resize: vertical;
 }
 
+#prompt-assist-fields { min-width: 0; margin: 0; padding: 0; border: 0; }
+#prompt-assist-dialog .dialog-body textarea { min-height: 72px; font-family: inherit; }
+.prompt-assist-options { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 14px; }
+.prompt-assist-options label { display: inline-flex; align-items: center; gap: 6px; }
+#prompt-assist-status { margin: 12px 0 0; }
+#prompt-assist-status[data-error] { color: #ffb9ab; }
+#prompt-assist-preview { display: grid; gap: 10px; max-height: min(240px, 30vh); overflow: auto; margin-top: 12px; padding: 11px; border: 1px solid var(--border); border-radius: 8px; }
+#prompt-assist-preview p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .toast {
   position: fixed;
   z-index: 10;

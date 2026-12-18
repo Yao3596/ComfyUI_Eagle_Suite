@@ -11,17 +11,25 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import uuid
 import wave
+from contextlib import contextmanager
+from fractions import Fraction
 
+import av
 import numpy as np
 import torch
 from aiohttp import web
 import folder_paths
 
-from comfy_api.input_impl import VideoFromFile
+from comfy_api.input_impl import VideoFromComponents, VideoFromFile
+from comfy_api.latest import VideoComponents
 
 from .batch_video_nodes import _register_video_preview, _resolve_video_path
+from .h3_pipeline.constants import H3_MANIFEST
+from .media_inputs import split_media_inputs
 from .route_registry import route
 from .utils import get_audio, get_cached_ffmpeg
 from ..tools_utils import is_trusted_browser_request
@@ -38,6 +46,8 @@ MAX_OUTPUT_FRAMES = 128
 MAX_OUTPUT_FRAME_PIXELS = 24_000_000
 MAX_SCANNED_VIDEO_FRAMES = 1200
 MAX_FRAMES_MODE_SECONDS = 300
+_MANIFESTS = {}
+_MANIFESTS_LOCK = threading.Lock()
 MAX_FRAMES_MODE_RENDER_PIXELS = 6_000_000_000
 
 
@@ -46,6 +56,7 @@ def _empty_project():
         "version": TIMELINE_VERSION,
         "assets": [],
         "video_clips": [],
+        "upstream_trims": {},
         "audio_tracks": [
             {"id": "A1", "name": "A1", "clips": []},
             {"id": "A2", "name": "A2", "clips": []},
@@ -78,6 +89,15 @@ def _load_project(raw):
     if not isinstance(source, dict):
         source = {}
     project = _empty_project()
+    trims = source.get("upstream_trims")
+    if isinstance(trims, dict):
+        for key, cut in list(trims.items())[:MAX_CLIPS]:
+            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key) or not isinstance(cut, dict):
+                continue
+            start = _safe_number(cut.get("in"), 0, 0, 86400)
+            end = _safe_number(cut.get("out"), start, 0, 86400)
+            if end > start:
+                project["upstream_trims"][key] = {"in": start, "out": end}
     assets = source.get("assets") if isinstance(source.get("assets"), list) else []
     seen = set()
     for row in assets[:MAX_ASSETS]:
@@ -427,14 +447,69 @@ def _run(command, label, timeout=1800):
         raise RuntimeError(f"{label}失败：{detail[-800:]}")
 
 
+def _manifest_clip_paths(manifest):
+    if not isinstance(manifest, dict) or not manifest.get("base_dir") or manifest.get("awaiting_review"):
+        raise ValueError("请连接 H3 循环结束节点的已完成 manifest")
+    status = manifest.get("manifest_status")
+    if status not in {"complete", "partial"} or (status == "complete" and (
+        manifest.get("stop") or int(manifest.get("current_index", 0)) < int(manifest.get("total_shots", 0))
+    )):
+        raise ValueError("H3 manifest 尚未完成或通过审片")
+    if status == "partial" and not manifest.get("assemble_partial_on_stop", True):
+        return None
+
+    # H3 registers its nodes independently. Resolve the assembly validator on demand.
+    from .h3_pipeline.nodes import _validated_assembly_clips
+
+    paths = _validated_assembly_clips(manifest, allow_partial=status == "partial")
+    ordered = {}
+    if opening := manifest.get("opening_source"):
+        path = pathlib.Path(opening["path"]).resolve()
+        if not path.is_file():
+            raise ValueError("首段原视频已找不到。请恢复源文件后再剪辑。")
+        stat = path.stat()
+        if (stat.st_size, stat.st_mtime_ns) != (opening["size"], opening["mtime_ns"]):
+            raise ValueError("首段原视频已变更。请恢复用于续接的原版本后再剪辑。")
+        resolved = str(path)
+        ordered[os.path.normcase(resolved)] = (-1, resolved)
+    for index, path in enumerate(paths):
+        resolved = str(pathlib.Path(path).resolve())
+        ordered.setdefault(os.path.normcase(resolved), (index, resolved))
+    return list(ordered.values())
+
+
+def _runtime_video(path, asset_id, name, include_audio=True):
+    with av.open(path) as container:
+        stream = next((item for item in container.streams.video if not (item.disposition & item.disposition.attached_pic)), None)
+        if stream is None:
+            raise ValueError("外接素材没有可用视频流")
+        rate = stream.average_rate or stream.guessed_rate or Fraction(24)
+        duration = float(stream.duration * stream.time_base) if stream.duration else 0.0
+        if not duration:
+            duration = float(container.duration or 0) / av.time_base
+        if not duration:
+            raise ValueError("无法确定外接视频时长")
+        asset = {
+            "id": asset_id, "name": name, "type": "video", "filename": "",
+            "duration": duration, "width": stream.width, "height": stream.height,
+            "fps": float(rate), "has_audio": bool(container.streams.audio),
+        }
+    clip = {
+        "id": asset_id, "asset_id": asset_id, "in": 0.0, "out": duration,
+        "volume": 1.0, "mute": False, "fade_in": 0.0, "fade_out": 0.0,
+        "include_audio": include_audio, "read_only": True,
+    }
+    return asset, clip, rate
+
+
 def _render_key(project, paths, settings):
     fingerprint = {"project": project, "settings": settings, "files": []}
-    for path in sorted(set(paths)):
+    for asset_id, path in sorted(paths.items()):
         try:
             stat = os.stat(path)
-            fingerprint["files"].append((path, stat.st_size, stat.st_mtime_ns))
+            fingerprint["files"].append((asset_id, path, stat.st_size, stat.st_mtime_ns))
         except OSError:
-            fingerprint["files"].append((path, 0, 0))
+            fingerprint["files"].append((asset_id, path, 0, 0))
     payload = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
@@ -453,6 +528,22 @@ def _usable_cached_media(path, stream_type):
         return bool(metadata.get(f"has_{stream_type}")) and metadata.get("duration", 0) > 0.001
     except (OSError, ValueError, wave.Error):
         return False
+
+
+@contextmanager
+def _stage_render(target, stream_type, label):
+    # Concurrent executions can share a cache key. Readers only see a complete file.
+    with tempfile.TemporaryDirectory(prefix=".render_", dir=target.parent) as directory:
+        staged = pathlib.Path(directory, target.name)
+        yield staged
+        if not _usable_cached_media(staged, stream_type):
+            raise RuntimeError(f"{label}未产生完整文件")
+        if not _usable_cached_media(target, stream_type):
+            try:
+                staged.replace(target)
+            except PermissionError:
+                if not _usable_cached_media(target, stream_type):
+                    raise
 
 
 def _decode_frames(path, frame_step=1, max_frames=0):
@@ -521,9 +612,15 @@ class EagleMediaTimelineEditor:
                 "render_revision": ("INT", {"default": 0, "min": 0, "max": 2147483647}),
             },
             "optional": {
-                "video": ("VIDEO", {"tooltip": "时间线没有视频片段时，外接视频自动成为首段。"}),
+                "video": ("VIDEO,IMAGE", {"tooltip": "时间线为空时使用外接视频或图像序列；图像默认 24 FPS。"}),
                 "audio_1": ("AUDIO", {"tooltip": "A1 为空时，外接音频从 0 秒开始。"}),
                 "audio_2": ("AUDIO", {"tooltip": "A2 为空时，外接音频从 0 秒开始。"}),
+                "manifest": (H3_MANIFEST,),
+                "auto_assemble_manifest": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "将 H3 循环结束清单中的已批准片段按顺序载入，允许调整每段出入点。",
+                }),
+                "reuse_manifest_token": ("STRING", {"default": ""}),
             },
         }
 
@@ -538,13 +635,21 @@ class EagleMediaTimelineEditor:
                width=1280, height=720, lock_aspect_ratio=True, resize_anchor="width",
                fit_mode="contain", output_fps=0.0, include_video_audio=True,
                audio_sample_rate="48000", video_crf=18, frame_step=1, max_frames=0,
-               render_revision=0, video=None, audio_1=None, audio_2=None):
+               render_revision=0, video=None, audio_1=None, audio_2=None,
+               manifest=None, auto_assemble_manifest=True, reuse_manifest_token=""):
+        if reuse_manifest_token and manifest is None:
+            with _MANIFESTS_LOCK:
+                manifest = _MANIFESTS.get(reuse_manifest_token)
+            if manifest is None:
+                raise ValueError("审片清单缓存已失效，请先载入运行的成片。")
         project = _load_project(timeline_json)
+        public_json = json.dumps(project, ensure_ascii=False, separators=(",", ":"))
         render_root = pathlib.Path(folder_paths.get_temp_directory(), "eagle_timeline_renders")
         render_root.mkdir(parents=True, exist_ok=True)
 
         assets = {item["id"]: dict(item) for item in project["assets"]}
         paths = {}
+        source_rates = {}
         for asset_id, asset in assets.items():
             path = _input_media_path(asset["filename"])
             if path:
@@ -552,29 +657,64 @@ class EagleMediaTimelineEditor:
                 probed = _probe_media(path)
                 for key in ("duration", "width", "height", "fps", "has_audio"):
                     asset[key] = probed[key]
-
-        connected_video_path = _resolve_video_path(video)
-        if connected_video_path:
-            assets["__connected_video__"] = _asset_record(
-                connected_video_path, "video", "", "外接 VIDEO", "__connected_video__"
-            )
-            paths["__connected_video__"] = connected_video_path
+                if asset["type"] == "video" and probed["fps"] > 0:
+                    source_rates[asset_id] = probed["fps"]
 
         video_clips = [dict(item) for item in project["video_clips"] if item["asset_id"] in paths]
-        if not video_clips and connected_video_path:
-            duration = assets["__connected_video__"]["duration"]
-            video_clips = [{
-                "id": "connected-video", "asset_id": "__connected_video__",
-                "in": 0.0, "out": duration, "volume": 1.0, "mute": False,
-                "fade_in": 0.0, "fade_out": 0.0, "include_audio": True,
-            }]
+        upstream = []
+        manifest_active = auto_assemble_manifest and manifest is not None
+        partial = False
+        skipped_partial = False
+        if manifest_active:
+            manifest_paths = _manifest_clip_paths(manifest)
+            partial = manifest["manifest_status"] == "partial"
+            skipped_partial = manifest_paths is None
+            compatibility = (manifest.get("plan") or {}).get("compatibility") or {}
+            for index, path in manifest_paths or []:
+                asset_id = f"__upstream_h3_{index}__"
+                asset, clip, rate = _runtime_video(
+                    path, asset_id, "已有视频 · 首段" if index < 0 else f"H3 场景 {index + 1:02d}",
+                    include_audio=compatibility.get("mute_output") is not True,
+                )
+                source = pathlib.Path(path)
+                stat = source.stat()
+                identity = f"{os.path.normcase(path)}:{stat.st_size}:{stat.st_mtime_ns}"
+                trim_key = hashlib.blake2s(identity.encode(), digest_size=16).hexdigest()
+                clip["trim_key"] = trim_key
+                if cut := project["upstream_trims"].get(trim_key):
+                    start = min(cut["in"], max(0, asset["duration"] - .01))
+                    end = min(cut["out"], asset["duration"])
+                    if end > start:
+                        clip.update({"in": start, "out": end})
+                upstream.append(clip)
+                paths[asset_id], assets[asset_id], source_rates[asset_id] = path, asset, rate
+        elif not video_clips:
+            images, source = split_media_inputs(video=video)
+            name = "外接 VIDEO"
+            if images is not None:
+                if images.ndim == 3:
+                    images = images.unsqueeze(0)
+                if images.shape[0] == 0:
+                    raise ValueError("外接 IMAGE 批次为空")
+                image_rate = Fraction(str(_safe_number(output_fps, 0, 0, 240) or 24))
+                source = VideoFromComponents(VideoComponents(images=images, frame_rate=image_rate))
+                name = "外接 IMAGE"
+            path = _resolve_video_path(source)
+            if path:
+                asset_id = "__connected_video__"
+                asset, clip, rate = _runtime_video(path, asset_id, name)
+                upstream.append(clip)
+                paths[asset_id], assets[asset_id], source_rates[asset_id] = path, asset, rate
 
-        if not video_clips and output_mode != "audio":
-            raise ValueError("剪辑时间线没有可用视频片段；请拖入视频或连接 VIDEO")
+        video_clips = upstream + video_clips
+        if not video_clips and output_mode != "audio" and not skipped_partial:
+            raise ValueError("剪辑时间线没有可用视频片段；请拖入视频或连接 VIDEO / IMAGE")
 
         first_asset = assets.get(video_clips[0]["asset_id"], {}) if video_clips else {}
-        source_width = max(2, int(first_asset.get("width") or width or 1280))
-        source_height = max(2, int(first_asset.get("height") or height or 720))
+        has_opening = first_asset.get("id") == "__upstream_h3_-1__"
+        opening_plan = compatibility if has_opening else {}
+        source_width = max(2, int(opening_plan.get("width") or first_asset.get("width") or width or 1280))
+        source_height = max(2, int(opening_plan.get("height") or first_asset.get("height") or height or 720))
         if size_mode == "follow_first":
             output_width, output_height = source_width, source_height
         else:
@@ -587,7 +727,10 @@ class EagleMediaTimelineEditor:
                     output_height = max(2, int(round(output_width / ratio / 2)) * 2)
         output_width -= output_width % 2
         output_height -= output_height % 2
-        fps = _safe_number(output_fps, 0, 0, 240) or _safe_number(first_asset.get("fps"), 24, 1, 240)
+        fps_override = _safe_number(output_fps, 0, 0, 240)
+        source_rate = opening_plan.get("fps") or source_rates.get(first_asset.get("id"))
+        fps = fps_override or float(source_rate or _safe_number(first_asset.get("fps"), 24, 1, 240))
+        fps_filter = str(source_rate) if not fps_override and source_rate else f"{fps:.6f}"
         wants_video = output_mode in {"video_audio", "video_audio_frames"}
         wants_frames = output_mode in {"video_audio_frames", "frames"}
         wants_audio = output_mode in {"video_audio", "video_audio_frames", "audio"}
@@ -634,11 +777,14 @@ class EagleMediaTimelineEditor:
         sample_rate = int(audio_sample_rate)
         settings = {
             "width": output_width, "height": output_height, "fps": fps,
-            "fit": fit_mode, "source_audio": bool(include_video_audio),
+            "fit": fit_mode, "source_audio": bool(include_video_audio), "wants_audio": wants_audio,
+            "manifest_audio": bool(manifest_active and upstream), "fps_filter": fps_filter,
+            "source_rates": source_rates,
+            "upstream": upstream,
             "sample_rate": sample_rate, "crf": int(video_crf),
             "revision": int(render_revision),
         }
-        key = _render_key(project, list(paths.values()), settings)
+        key = _render_key(project, paths, settings)
         target = render_root / key
         target.mkdir(parents=True, exist_ok=True)
         ffmpeg = get_cached_ffmpeg()
@@ -662,16 +808,19 @@ class EagleMediaTimelineEditor:
                     continue
                 segment_path = target / f"segment_{index:04d}.mp4"
                 if not _usable_cached_media(segment_path, "video"):
+                    clip_rate = source_rates.get(clip["asset_id"])
+                    # Skip redundant conversion so FFmpeg retains each segment's last frame.
+                    filters = scale if clip_rate and float(clip_rate) == fps else f"{scale},fps={fps_filter}"
                     command = [
                         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                         "-ss", f"{clip_in:.6f}", "-i", path, "-t", f"{duration:.6f}",
-                        "-map", "0:v:0", "-an", "-vf", f"{scale},fps={fps:.6f}",
+                        "-map", "0:V:0", "-an", "-vf", filters,
                         "-c:v", "libx264", "-preset", "fast", "-crf", str(int(video_crf)),
-                        "-pix_fmt", "yuv420p", str(segment_path),
+                        "-pix_fmt", "yuv420p",
                     ]
-                    _run(command, f"视频片段 {index + 1} 编码")
-                    if not _usable_cached_media(segment_path, "video"):
-                        raise RuntimeError(f"视频片段 {index + 1} 编码未产生完整文件")
+                    label = f"视频片段 {index + 1} 编码"
+                    with _stage_render(segment_path, "video", label) as staged:
+                        _run([*command, str(staged)], label)
                 segment_paths.append(str(segment_path))
                 if wants_audio and include_video_audio and clip.get("include_audio", True) and asset.get("has_audio") and not clip.get("mute"):
                     source_audio_segments.append({
@@ -684,18 +833,17 @@ class EagleMediaTimelineEditor:
         total_duration = timeline_cursor
         video_only = target / "video_only.mp4"
         if segment_paths and not _usable_cached_media(video_only, "video"):
-            concat_file = target / "concat.txt"
-            with concat_file.open("w", encoding="utf-8") as stream:
-                for path in segment_paths:
-                    escaped = path.replace("'", "'\\''")
-                    stream.write(f"file '{escaped}'\n")
-            _run([
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                "-c", "copy", "-movflags", "+faststart", str(video_only),
-            ], "视频拼接")
-            if not _usable_cached_media(video_only, "video"):
-                raise RuntimeError("视频拼接未产生完整文件")
+            with _stage_render(video_only, "video", "视频拼接") as staged:
+                concat_file = staged.with_suffix(".txt")
+                with concat_file.open("w", encoding="utf-8") as stream:
+                    for path in segment_paths:
+                        escaped = path.replace("'", "'\\''")
+                        stream.write(f"file '{escaped}'\n")
+                _run([
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                    "-c", "copy", "-movflags", "+faststart", str(staged),
+                ], "视频拼接")
 
         audio_segments = list(source_audio_segments)
         for track in (project["audio_tracks"] if wants_audio else []):
@@ -737,35 +885,36 @@ class EagleMediaTimelineEditor:
                 chain += f",adelay={delay}:all=1[a{index}]"
                 filters.append(chain)
                 labels.append(f"[a{index}]")
+            mix_duration = max(0.001, total_duration)
+            # Approved source clips are sequential. Do not attenuate speech
+            # just because the timeline contains multiple source audio inputs.
+            normalize = int(not (manifest_active and upstream and len(audio_segments) == len(source_audio_segments)))
             filters.append(
-                f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:dropout_transition=0,"
-                f"atrim=duration={max(0.001, total_duration):.6f},aresample={sample_rate}[mix]"
+                f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:dropout_transition=0:normalize={normalize},"
+                f"apad=whole_dur={mix_duration:.6f},atrim=duration={mix_duration:.6f},aresample={sample_rate}[mix]"
             )
             command.extend([
                 "-filter_complex", ";".join(filters), "-map", "[mix]",
-                "-c:a", "pcm_s16le", str(mixed_audio_path),
+                "-c:a", "pcm_s16le",
             ])
-            _run(command, "音频混音")
-            if not _usable_cached_media(mixed_audio_path, "audio"):
-                raise RuntimeError("音频混音未产生完整文件")
+            with _stage_render(mixed_audio_path, "audio", "音频混音") as staged:
+                _run([*command, str(staged)], "音频混音")
 
         final_video = target / "timeline.mp4"
         video_ready = _usable_cached_media(video_only, "video")
         audio_ready = _usable_cached_media(mixed_audio_path, "audio")
-        if wants_video and video_ready:
-            if audio_ready:
-                if not _usable_cached_media(final_video, "video"):
+        if wants_video and video_ready and not _usable_cached_media(final_video, "video"):
+            with _stage_render(final_video, "video", "音视频封装") as staged:
+                if audio_ready:
                     _run([
                         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                         "-i", str(video_only), "-i", str(mixed_audio_path),
                         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                        "-c:a", "aac", "-b:a", "192k", "-shortest",
-                        "-movflags", "+faststart", str(final_video),
+                        "-c:a", "aac", "-b:a", "192k", "-af", f"atrim=duration={timeline_cursor:.6f}",
+                        "-movflags", "+faststart", str(staged),
                     ], "音视频封装")
-            elif not _usable_cached_media(final_video, "video"):
-                shutil.copy2(video_only, final_video)
-            if not _usable_cached_media(final_video, "video"):
-                raise RuntimeError("音视频封装未产生完整文件")
+                else:
+                    shutil.copy2(video_only, staged)
 
         final_video_ready = _usable_cached_media(final_video, "video")
         frame_source = str(final_video if final_video_ready else video_only)
@@ -782,26 +931,44 @@ class EagleMediaTimelineEditor:
         audio_output = get_audio(str(mixed_audio_path)) if wants_audio and audio_ready else {
             "waveform": torch.zeros((1, 2, 1), dtype=torch.float32), "sample_rate": sample_rate,
         }
-        public_json = json.dumps(project, ensure_ascii=False, separators=(",", ":"))
         info = (
             f"视频片段 {len(segment_paths)} · 音频片段 {len(audio_segments)} · "
             f"时长 {total_duration:.3f}s · {output_width}×{output_height} · {fps:.3f}fps"
         )
+        if skipped_partial:
+            info += " · H3 已停止，按审片设置跳过部分成片"
         if wants_frames:
             info += f" · 输出帧 {image_count}"
             if frames_limited:
                 info += "（已按安全帧/内存/扫描预算截取）"
         elif wants_video and image_count:
             info += " · 图像口首帧预览"
-        preview_url = _register_video_preview(str(final_video)) if final_video_ready else ""
+        upstream_ui = [
+            {
+                "clip": clip,
+                "asset": {**assets[clip["asset_id"]], "preview_url": _register_video_preview(paths[clip["asset_id"]])},
+            }
+            for clip in upstream
+        ]
+        preview_url = _register_video_preview(str(final_video)) if wants_video and final_video_ready else ""
+        manifest_token = reuse_manifest_token
+        if manifest_active and upstream and not manifest_token:
+            manifest_token = uuid.uuid4().hex
+            with _MANIFESTS_LOCK:
+                if len(_MANIFESTS) >= 64:
+                    del _MANIFESTS[next(iter(_MANIFESTS))]
+                _MANIFESTS[manifest_token] = manifest
         return {
             "ui": {
                 "status": [info],
                 "video_url": [preview_url] if preview_url else [],
+                "upstream_clips": [upstream_ui],
+                "manifest_token": [manifest_token] if manifest_token else [],
                 "timeline_json": [public_json],
                 "render_meta": [{
                     "duration": total_duration, "width": output_width, "height": output_height,
                     "fps": fps, "video_clips": len(segment_paths), "audio_clips": len(audio_segments),
+                    "partial": partial,
                 }],
             },
             "result": (video_output, images, audio_output, public_json, info),

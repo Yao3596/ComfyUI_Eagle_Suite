@@ -75,15 +75,44 @@ def test_pose_node_returns_saved_images_and_json(tmp_path, monkeypatch, referenc
         inputs['reference_image'] = torch.ones((1, 7, 9, 3))
     result = NODE.run(**inputs)
     detect.assert_not_called()
-    assert NODE.RETURN_TYPES == ('IMAGE', 'IMAGE', 'IMAGE', 'STRING', 'STRING')
-    assert NODE.RETURN_NAMES == ('白模图', '深度图', 'OpenPose 姿态图', 'Eagle 姿态 JSON', 'OpenPose JSON')
-    assert len(result) == 5
+    assert NODE.RETURN_TYPES == ('IMAGE',) * 3 + ('STRING',) * 5
+    assert NODE.RETURN_NAMES == ('白模图', '深度图', 'OpenPose 姿态图', 'Eagle 姿态 JSON', 'OpenPose JSON',
+                                 '光照 JSON', 'MOSS JSON', '通用 JSON')
+    assert len(result) == 8
     for index, color in enumerate((20, 90, 180)):
         image = result[index]
         assert image.shape == (1, 20, 16, 3) and image.dtype == torch.float32
         assert image[0, 0, 0].tolist() == pytest.approx([color / 255, 0, 0])
     assert json.loads(result[3]) == value['pose']
     assert json.loads(result[4]) == value['pose']['openpose']
+    lighting, moss, layout = map(json.loads, result[5:])
+    assert lighting == {'schema': 'eagle-lighting', 'version': 1, 'source': 'missing', 'ambient': None, 'lights': []}
+    assert layout['light_rig'] == lighting
+    assert layout['items'][0]['bbox'] == [0, 0, 16, 20]
+    assert layout['actor']['pose_keypoints_2d'] == [3, 4, 1] * 18
+    assert moss['items'][0]['bbox'] == [-10, -8, 10, 8]
+
+
+def test_pose_recompiles_moss_from_the_saved_layout_and_preserves_lights(tmp_path, monkeypatch):
+    value, _ = workflow_state(tmp_path, monkeypatch)
+    light_rig = {'schema': 'eagle-lighting', 'version': 1, 'lights': [{'id': 'key', 'intensity': 0.75}]}
+    layout = {'schema': 'eagle-layout', 'version': 1, 'width': 16, 'height': 20,
+              'bbox_coord_space': 'abs', 'bbox_format': 'xyxy',
+              'items': [{'label': 'character', 'caption': '人物', 'bbox': [1, 4, 13, 19]}]}
+    value['pose'].update(light_rig=light_rig, universal_layout=layout, moss={'items': []})
+    result = NODE.run(json.dumps(value))
+    assert json.loads(result[5]) == light_rig
+    moss = json.loads(result[6])
+    assert moss['bbox_coord_space'] == 'abs_centralized' and moss['bbox_format'] == 'yxyx'
+    assert moss['items'][0]['bbox'] == [-6, -7, 9, 5]
+    assert json.loads(result[7]) == layout
+    layout['width'] = 17
+    with pytest.raises(ValueError, match='通用布局'):
+        NODE.run(json.dumps(value))
+    layout['width'] = 16
+    light_rig['lights'] = [None]
+    with pytest.raises(ValueError, match='光照'):
+        NODE.run(json.dumps(value))
 
 
 def test_pose_node_requires_applied_captures_valid_format_and_matching_dimensions(tmp_path, monkeypatch):
@@ -118,7 +147,7 @@ def test_empty_openpose_is_allowed_only_for_a_persisted_linked_rigless_model(tmp
     pose['openpose']['people'] = []
     digest = models._persist_model_asset(b'glTF-example')
     pose.update(model='linked-mesh', modelRigless=True, meshAsset=digest)
-    assert json.loads(NODE.run(json.dumps(value))[-1])['people'] == []
+    assert json.loads(NODE.run(json.dumps(value))[4])['people'] == []
     for bad in ({'modelRigless': False}, {'meshAsset': '2' * 64}, {'meshAsset': '../outside'}):
         value['pose'] = {**pose, **bad}
         with pytest.raises(ValueError, match='OpenPose'):
@@ -137,7 +166,7 @@ def test_empty_openpose_is_allowed_only_for_registered_local_rigless_models(tmp_
     pose = value['pose']
     pose['openpose']['people'] = []
     pose.update(model='stone-statue', modelRigless=True)
-    assert json.loads(NODE.run(json.dumps(value))[-1])['people'] == []
+    assert json.loads(NODE.run(json.dumps(value))[4])['people'] == []
     for bad in ({'model': 'rigged-person'}, {'model': 'human-female'}, {'modelRigless': False}):
         value['pose'] = {**pose, **bad}
         with pytest.raises(ValueError, match='OpenPose'):

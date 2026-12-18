@@ -1,5 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
+import { sendReviewContinuation, watchLiveReviewContinuation } from "./h3_review_continuation.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
 import {
   assertResolvedDecision,
@@ -42,8 +43,6 @@ function ensureStylesheet() {
       overscroll-behavior: contain;
     }
     .eagle-h3-review-workspace-svelte-host > main.review-workspace {
-      height: auto;
-      min-height: 100%;
       overflow: visible;
     }
   `;
@@ -296,6 +295,9 @@ app.registerExtension({
           onDecision(decision, payload) {
             return submitDecision(node, decision, payload);
           },
+          onContinuation(request, signal) {
+            return sendReviewContinuation(node, request, api.fetchApi.bind(api), signal);
+          },
         });
       } catch (error) {
         console.error("[Eagle H3 Review] Svelte mount failed", error);
@@ -330,6 +332,7 @@ app.registerExtension({
         applyReviewPayload(node, mounted, payload);
       };
       api.addEventListener("eagle_h3_review_pending", reviewListener);
+      const stopAutoReturn = watchLiveReviewContinuation(node, api, () => app.rootGraph || app.graph);
 
       const originalExecuted = node.onExecuted;
       node.onExecuted = function (message) {
@@ -360,6 +363,7 @@ app.registerExtension({
 
       const originalRemoved = node.onRemoved;
       node.onRemoved = function () {
+        stopAutoReturn();
         api.removeEventListener?.("eagle_h3_review_pending", reviewListener);
         node._eagleH3ReviewAbortController?.abort?.();
         node._eagleH3RecoveryAbortController?.abort?.();

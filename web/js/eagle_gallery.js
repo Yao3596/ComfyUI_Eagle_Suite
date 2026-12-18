@@ -3,6 +3,7 @@
  */
 import { app } from "../../../scripts/app.js";
 import { createApp, h, ref, computed, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
+import { loadGalleryWhenVisible, fetchGalleryReadJson } from "./gallery_visibility.js";
 import "./eagle_vue_theme.js";
 
 // ============================================================
@@ -92,16 +93,19 @@ var ImageGrid = {
       var cards = list.map(function(item, idx) {
         var sel = props.selectedIds && props.selectedIds.indexOf(item.id) >= 0;
         var src = props.thumbUrl ? props.thumbUrl(item.id) : "";
-        var cardStyle = props.ratio && props.ratio !== "auto" ? "aspect-ratio:" + props.ratio + ";" : "";
+        // The in-flow preview box determines each row's real height. Giving
+        // the grid item an aspect ratio instead made auto rows undersize it.
+        var naturalRatio = Number(item.width) / Number(item.height);
+        var imageRatio = props.ratio && props.ratio !== "auto" ? props.ratio :
+          String(Number.isFinite(naturalRatio) && naturalRatio > 0 ? Math.max(2 / 3, Math.min(3 / 2, naturalRatio)) : 3 / 4);
         
         return h("div", {
           key: item.id,
           class: "g-card" + (sel ? " sel" : ""),
-          style: cardStyle,
           onClick: function(e) { props.onSelect(item, idx, e); }
         }, [
-          h("div", { class: "g-img-box" }, [
-            h("img", { src: src, class: "g-img",
+          h("div", { class: "g-img-box", style: "aspect-ratio:" + imageRatio + ";" }, [
+            h("img", { src: src, class: "g-img", loading: "lazy", decoding: "async",
               onError: function(e) {
                 if (e.target._errFixed) return;
                 e.target._errFixed = true;
@@ -140,7 +144,7 @@ var SelectionBar = {
         h("div", { class: "sb-list" }, selected.map(function(item) {
           var src = item.id ? "/eagle_gallery/thumbnail?id=" + encodeURIComponent(item.id) : "";
           return h("div", { class: "sb-item", key: item.id }, [
-            h("img", { src: src, class: "sb-thumb" }),
+            h("img", { src: src, class: "sb-thumb", loading: "lazy", decoding: "async" }),
             h("button", { class: "sb-remove", onClick: function() { props.onRemove(item); }, title: "\u79FB\u9664" }, "\u2715")
           ]);
         })),
@@ -348,7 +352,7 @@ var EagleGallery = {
     var folderId = ref("_all");
     var star = ref("全部");
     var shape = ref("全部");
-    var ratioMode = ref("16/9");
+    var ratioMode = ref("auto");
     var color = ref("");
     var outMode = ref("rgb");
     var seqIdx = ref(0);
@@ -386,6 +390,8 @@ var EagleGallery = {
     var activeDragCleanup = null;
     var layoutResizeObserver = null;
     var restoreTimer = null;
+    var stopVisibleLoad = null;
+    var initialPageSize = 32;
 
     function clampLayoutValue(value, min, max) {
       return Math.max(min, Math.min(max, Number(value) || min));
@@ -506,7 +512,7 @@ var EagleGallery = {
 
     // ── API ──
     function loadSettings() {
-      fetch("/eagle_gallery/settings").then(function(r){return r.json()}).then(function(d){
+      fetchGalleryReadJson("/eagle_gallery/settings").then(function(d){
         if(d.success&&d.settings){ apiUrl.value=d.settings.eagle_url||"http://localhost:41595"; }
       }).catch(function(){});
     }
@@ -517,7 +523,7 @@ var EagleGallery = {
         }).catch(function(e){err.value="save: "+e.message;});
     }
     function loadFolders(){
-      fetch("/eagle_gallery/folders").then(function(r){return r.json()}).then(function(d){
+      fetchGalleryReadJson("/eagle_gallery/folders").then(function(d){
         if(d.success&&d.folders){
           var f=d.folders;
           if(Array.isArray(f)&&f.length>0&&f[0].id!=="_all") f.unshift({id:"_all",name:"\u5168\u90E8",children:[]});
@@ -537,10 +543,10 @@ var EagleGallery = {
       if (loading.value || !hasMore.value) return;
       loading.value = true; err.value = "";
 
-      fetch("/eagle_gallery/items", { method: "POST", headers: { "Content-Type": "application/json" },
+      fetchGalleryReadJson("/eagle_gallery/items", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           offset: offset.value,
-          limit: 100,
+          limit: initialPageSize,
           folderId: folderId.value === "_all" ? "" : folderId.value,
           keywords: query.value, star: star.value, shape: shape.value,
           color: color.value || "",
@@ -548,18 +554,14 @@ var EagleGallery = {
           format: format.value,
           tags: selectedTags.value
         })
-      }).then(function(r){return r.json()}).then(function(d){
+      }).then(function(d){
         loading.value = false;
         if (d.success) {
           var newItems = d.items || [];
           items.value = items.value.concat(newItems);
           offset.value = offset.value + newItems.length;
           total.value = d.total || items.value.length;
-          hasMore.value = newItems.length >= 100;
-          if (newItems.length > 0 && !window._egLogged) {
-            window._egLogged = true;
-            console.log("[EG] first item keys:", Object.keys(newItems[0]), "| thumbnail:", newItems[0].thumbnail, "| id:", newItems[0].id);
-          }
+          hasMore.value = newItems.length >= initialPageSize;
         } else { err.value = d.error || "fail"; }
       }).catch(function(e){ loading.value = false; err.value = e.message; });
     }
@@ -567,13 +569,13 @@ var EagleGallery = {
     // 加载标签列表（按使用数量排序）
     function loadTags() {
       tagsLoading.value = true;
-      fetch("/eagle_gallery/tags", {
+      fetchGalleryReadJson("/eagle_gallery/tags", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           folderId: folderId.value === "_all" ? "" : folderId.value,
           keywords: query.value
         })
-      }).then(function(r){return r.json();}).then(function(d){
+      }).then(function(d){
         tagsLoading.value = false;
         if (d.success && Array.isArray(d.tags)) {
           allTags.value = d.tags;
@@ -808,7 +810,9 @@ var EagleGallery = {
     props.node._eagleRestoreUiState = restoreSelection;
 
     onMounted(function() {
-      loadSettings(); loadFolders(); loadMore();
+      stopVisibleLoad = loadGalleryWhenVisible(rootElRef, function() {
+        loadSettings(); loadFolders(); loadMore();
+      });
       restoreSplitLayout();
       if (typeof ResizeObserver === "function" && rootElRef) {
         layoutResizeObserver = new ResizeObserver(function() {
@@ -821,6 +825,7 @@ var EagleGallery = {
     });
 
     onBeforeUnmount(function() {
+      stopVisibleLoad?.();
       if (restoreTimer != null) clearTimeout(restoreTimer);
       activeDragCleanup?.();
       layoutResizeObserver?.disconnect();
@@ -1036,20 +1041,20 @@ var CSS = [
   ".eg-main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:200px;min-height:0;background:#0f0f14;position:relative}",
   ".eg-err{padding:12px;color:#f66;font-size:12px;text-align:center;background:rgba(255,0,0,0.05)}",
   /* 图片网格 - 响应式列数，最小160px，使用 auto-fill 确保列数随宽度变化 */
-  ".g-wrap{display:grid;grid-template-columns:repeat(auto-fill, minmax(160px, 1fr));gap:12px;padding:16px;overflow-y:scroll;overflow-x:hidden;flex:1 1 0;height:0;align-content:start;width:100%;box-sizing:border-box;min-height:0;scrollbar-width:auto;scrollbar-color:#596273 #171920;scrollbar-gutter:stable}",
+  ".g-wrap{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,160px),1fr));grid-auto-rows:max-content;gap:12px;padding:16px;overflow-y:scroll;overflow-x:hidden;flex:1 1 0;height:0;align-content:start;align-items:start;width:100%;box-sizing:border-box;min-height:0;scrollbar-width:auto;scrollbar-color:#596273 #171920;scrollbar-gutter:stable}",
   ".g-wrap::-webkit-scrollbar{width:12px}",
   ".g-wrap::-webkit-scrollbar-track{background:#171920;border-left:1px solid #292d36}",
   ".g-wrap::-webkit-scrollbar-thumb{background:#596273;border:3px solid #171920;border-radius:8px}",
   ".g-wrap::-webkit-scrollbar-thumb:hover{background:#748097}",
   ".g-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;color:#555;font-size:14px;gap:10px}",
-  ".g-card{position:relative;border-radius:10px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:all .2s;display:flex;flex-direction:column;width:100%;min-height:80px;box-shadow:0 4px 12px rgba(0,0,0,0.3)}",
+  ".g-card{position:relative;border-radius:10px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:all .2s;display:flex;flex-direction:column;width:100%;height:auto;min-width:0;min-height:80px;box-sizing:border-box;box-shadow:0 4px 12px rgba(0,0,0,0.3)}",
   ".g-card.jump-hit{box-shadow:0 0 15px 3px #4a7de0;border-color:#4a7de0;transform:scale(1.02)}",
   ".g-idx-tag{position:absolute;top:6px;left:6px;padding:2px 5px;background:rgba(74,125,224,0.85);color:#fff;font-size:10px;border-radius:4px;font-weight:bold;z-index:5}",
   ".g-star{position:absolute;bottom:6px;left:6px;color:#fc0;font-size:10px;text-shadow:0 1px 2px rgba(0,0,0,0.8);z-index:5}",
   ".g-card:hover{border-color:#4a7de0;transform:translateY(-4px);box-shadow:0 8px 20px rgba(0,0,0,0.5);z-index:10}",
   ".g-card.sel{border-color:#4a7de0;background:#1e2a40;box-shadow:inset 0 0 0 2px #4a7de0}",
-  ".g-img-box{position:relative;width:100%;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000}",
-  ".g-img{width:100%;height:100%;object-fit:cover;display:block;background:#222;transition:opacity .3s ease}",
+  ".g-img-box{position:relative;width:100%;height:auto;aspect-ratio:3/4;flex:0 0 auto;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000}",
+  ".g-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block;background:#222;transition:opacity .3s ease}",
   ".g-badge{position:absolute;top:6px;left:6px;background:linear-gradient(135deg, #4a7de0, #2a4a8a);color:#fff;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:700;line-height:1;box-shadow:0 2px 4px rgba(0,0,0,0.3);z-index:2}",
   ".g-size{position:absolute;top:6px;right:6px;padding:2px 6px;background:rgba(0,0,0,0.8);color:#fff;font-size:10px;border-radius:4px;z-index:5;pointer-events:none;backdrop-filter:blur(2px);font-family:monospace}",
   ".g-check{position:absolute;inset:0;background:rgba(74,125,224,0.3);display:flex;align-items:center;justify-content:center;z-index:6;pointer-events:none;animation:checkPop .2s cubic-bezier(0.175, 0.885, 0.32, 1.275)}",

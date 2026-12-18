@@ -73,6 +73,7 @@ assert.doesNotMatch(
 );
 
 const danbooru = read('danbooru_search_vue.js');
+const gacha = read('danbooru_gacha.js');
 assert.doesNotMatch(
   danbooru,
   /widget\.computeSize\s*=\s*\([^)]*\)\s*=>\s*\{[\s\S]*?nodeHeight/,
@@ -93,36 +94,15 @@ assert.match(
   /\.dbte-list\s*\{[^}]*max-height:\s*145px;[^}]*overflow-y:\s*auto;/,
   'Danbooru large tag sets must scroll inside the output panel',
 );
-assert.match(
-  danbooru,
-  /library_enrichment_enabled[\s\S]*?模型补全：已启用[\s\S]*?每次工作流执行/,
-  'Danbooru model enrichment must be an explicit persistent switch',
-);
+// Background annotation opt-in, request ownership and lifecycle are exercised
+// by test_danbooru_annotation_panel.mjs rather than matching obsolete UI text.
 assert.match(
   danbooru,
   /GALLERY_SORT_OPTIONS[\s\S]*?favcount[\s\S]*?min_favorites/,
   'Danbooru gallery must expose popularity and favorite filters',
 );
-assert.match(
-  danbooru,
-  /gacha_allocation_mode[\s\S]*?智能自适应（推荐）[\s\S]*?高级精确数量/,
-  'Danbooru gacha must default to compact smart planning while retaining advanced exact quotas',
-);
-assert.match(
-  danbooru,
-  /GACHA_FACET_MODE_LABELS[\s\S]*?细分类偏好[\s\S]*?dbs-gacha-facet-grid/,
-  'Danbooru fine taxonomy must use compact grouped preference chips instead of one row per facet',
-);
-assert.match(
-  danbooru,
-  /selectedGachaFacetGroups[\s\S]*?gacha_facet_group_preferences[\s\S]*?toggleGachaFacetGroup/,
-  'Danbooru fine-taxonomy major groups must support persistent multi-selection',
-);
-assert.match(
-  danbooru,
-  /面部表情[\s\S]*?身体姿态[\s\S]*?动作交互[\s\S]*?成人内容/,
-  'Danbooru gacha must separate expressions, body poses, interactions and adult actions',
-);
+// The v2 switch controls, legacy quota migration and separate character traits
+// are behavior-tested by test_danbooru_gacha_controls.mjs and its native fixture.
 assert.match(
   danbooru,
   /内容尺度[\s\S]*?仅生活道具[\s\S]*?仅武器[\s\S]*?硬排除标签/,
@@ -139,14 +119,14 @@ assert.match(
   'Danbooru must explain empty responses instead of leaking JSON parser errors',
 );
 assert.match(
-  danbooru,
+  gacha,
   /生成式模型参与规划[\s\S]*?语义向量模型仍只负责检索/,
   'Danbooru UI must distinguish generative planning from vector search',
 );
 assert.match(
-  danbooru,
-  /本地 SQLite 词库[\s\S]*?随附 CSV 只负责首次播种/,
-  'Danbooru gacha must identify SQLite as runtime and CSV as seed/fallback only',
+  gacha,
+  /本地 SQLite 词库（零网络）/,
+  'Danbooru gacha must expose the local SQLite source on the main controls',
 );
 assert.match(
   danbooru,

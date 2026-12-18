@@ -9,16 +9,18 @@ const cases = [
     source: read("unified_media_browser.js"),
     property: "eagle_unified_media_split_layout",
     appField: "_umbApp",
+    prefix: "umb",
   },
   {
     name: "Audio Browser",
     source: read("audio_browser.js"),
     property: "eagle_audio_browser_split_layout",
     appField: "_abApp",
+    prefix: "aub",
   },
 ];
 
-for (const { name, source, property, appField } of cases) {
+for (const { name, source, property, appField, prefix } of cases) {
   assert.match(
     source,
     /if \(!this\.size \|\| Number\(this\.size\[0\]\) < 480 \|\| Number\(this\.size\[1\]\) < 260\) \{\s*this\.setSize\(\[960, 720\]\);\s*\}/,
@@ -65,7 +67,7 @@ for (const { name, source, property, appField } of cases) {
     `${name} must clean an active drag before rerender/removal`);
   assert.match(source, /_layoutResizeObserver\?\.disconnect\(\)/,
     `${name} must disconnect its layout observer`);
-  assert.match(source, /\.umb-root\{[^}]*min-width:0;[^}]*min-height:0;[^}]*overflow:hidden/,
+  assert.match(source, new RegExp(`\\.${prefix}-root\\{[^}]*min-width:0;[^}]*min-height:0;[^}]*overflow:hidden`),
     `${name} root must shrink on both axes without feeding overflow into node measurement`);
 
   assert.match(source, new RegExp(`(?:this|nodeRef)\\.${appField}\\?\\.applySplitLayout\\(\\)`),
@@ -84,5 +86,7 @@ assert.match(cases[1].source, /destroy\(\)\s*\{[\s\S]*?_eventController\?\.abort
   "Audio Browser must dispose its static listeners and delayed work");
 assert.match(cases[1].source, /this\._abApp\.destroy\(\)/,
   "Audio Browser node removal must destroy the browser controller");
+assert.doesNotMatch(cases[1].source, /\.umb-/,
+  "Audio Browser must not inject fixed-row styles into Unified Media Browser");
 
 console.log("Unified media/audio browser split and resize contracts: PASS");

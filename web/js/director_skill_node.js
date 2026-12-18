@@ -11,6 +11,14 @@ console.log("[Eagle Suite] director_skill_node.js module loaded", new Date().toI
 // 选中/编辑的技能内容实时写入 director_skill 输出端口，供 H3 导演台等连线使用。
 // ──────────────────────────────────────────────────────────────
 
+const DIRECTOR_SKILLS_CHANGED = "eagle_director_skills_changed";
+const OFFICIAL_H3_SKILL_ID = "official-minimax-h3-prompt-writing";
+const OFFICIAL_H3_SKILL_REF = `<!-- eagle-director-skill-ref:${OFFICIAL_H3_SKILL_ID} -->`;
+
+function isOfficialH3Skill(skill) {
+  return skill?.id === OFFICIAL_H3_SKILL_ID;
+}
+
 // The skill document is user-controlled and is inserted through Vue's
 // `innerHTML`.  Keep this renderer dependency-free for ComfyUI 1.x/2.x, but
 // always escape source text before adding the small, explicit GFM subset.
@@ -272,6 +280,7 @@ function loadStyles() {
     .eagle-director-skill-root .ppui-btn:hover { background:var(--ppui-hover); }
     .eagle-director-skill-root .ppui-btn.primary { background:var(--ppui-primary); border-color:var(--ppui-primary); color:#fff; }
     .eagle-director-skill-root .ppui-btn.primary:hover { filter:brightness(1.12); }
+    .eagle-director-skill-root .ppui-btn:disabled { opacity:.55; cursor:default; }
     .eagle-director-skill-root .ppui-btn-sm { padding:3px 8px; }
     .eagle-director-skill-root .pp-director-layout { display:flex; min-width:0; min-height:0; flex:1 1 auto; overflow:hidden; }
     .eagle-director-skill-root .pp-director-sidebar {
@@ -293,18 +302,21 @@ function loadStyles() {
     .eagle-director-skill-root .pp-skills-list { display:flex; flex-direction:column; gap:6px; }
     .eagle-director-skill-root .pp-skill-item {
       text-align:left; background:var(--ppui-surface); color:var(--ppui-text); border:1px solid var(--ppui-border);
-      border-radius:6px; padding:8px 32px 8px 10px; cursor:pointer; position:relative;
+      border-radius:6px; padding:8px 56px 8px 10px; cursor:pointer; position:relative;
     }
     .eagle-director-skill-root .pp-skill-item:hover { background:var(--ppui-surface-alt); }
     .eagle-director-skill-root .pp-skill-item.enabled { border-color:var(--ppui-primary); background:color-mix(in srgb, var(--ppui-primary) 28%, var(--ppui-bg) 72%); box-shadow:inset 3px 0 var(--ppui-primary); }
     .eagle-director-skill-root .pp-skill-item.enabled:hover { background:color-mix(in srgb, var(--ppui-primary) 38%, var(--ppui-bg) 62%); }
     .eagle-director-skill-root .pp-skill-item.active:not(.enabled) { border-color:#626b7a; outline:1px dashed #626b7a; outline-offset:-3px; }
-    .eagle-director-skill-root .pp-skill-name { font-weight:600; }
+    .eagle-director-skill-root .pp-skill-name { font-weight:600; overflow-wrap:anywhere; }
     .eagle-director-skill-root .pp-skill-meta { color:var(--ppui-muted); font-size:11px; margin-top:2px; }
-    .eagle-director-skill-root .pp-skill-delete {
-      position:absolute; top:6px; right:6px; width:20px; height:20px; padding:0;
+    .eagle-director-skill-root .pp-skill-actions { position:absolute; top:6px; right:6px; display:flex; gap:3px; }
+    .eagle-director-skill-root .pp-skill-actions button {
+      width:20px; height:20px; padding:0;
       display:flex; align-items:center; justify-content:center; border:0; border-radius:4px;
       background:transparent; color:#9aa0aa; font-size:15px; line-height:1; cursor:pointer;
+    }
+    .eagle-director-skill-root .pp-skill-actions .pp-skill-delete {
       opacity:0; pointer-events:none; transition:opacity .12s ease, background .12s ease, color .12s ease;
     }
     .eagle-director-skill-root .pp-skill-item:hover .pp-skill-delete,
@@ -315,6 +327,10 @@ function loadStyles() {
     .eagle-director-skill-root .pp-skill-delete:focus-visible {
       background:#b84a55; color:#fff; outline:none;
     }
+    .eagle-director-skill-root .pp-skill-rename:hover,
+    .eagle-director-skill-root .pp-skill-rename:focus-visible {
+      background:var(--ppui-primary); color:#fff;
+    }
     .eagle-director-skill-root .pp-director-main {
       flex:1 1 auto; min-width:0; min-height:0; overflow-y:auto; padding:12px;
       display:flex; flex-direction:column;
@@ -323,10 +339,27 @@ function loadStyles() {
     .eagle-director-skill-root .pp-director-preview-section {
       flex:1 1 180px; min-height:180px; margin-bottom:0; display:flex; flex-direction:column;
     }
+    .eagle-director-skill-root .pp-director-document-header {
+      display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; margin-bottom:6px;
+      color:var(--ppui-muted); font-size:12px; flex-shrink:0;
+    }
+    .eagle-director-skill-root .pp-director-document-actions {
+      margin-left:auto; display:flex; align-items:center; gap:6px;
+    }
+    .eagle-director-skill-root .pp-director-document {
+      display:flex; flex-direction:column; flex:1 1 0; min-height:0; overflow:hidden;
+      background:var(--ppui-input); border:1px solid var(--ppui-border); border-radius:6px;
+    }
+    .eagle-director-skill-root .pp-director-document:focus-within { border-color:var(--ppui-primary); }
     .eagle-director-skill-root .pp-director-section > label { display:block; margin-bottom:6px; color:var(--ppui-muted); font-size:12px; }
+    .eagle-director-skill-root .ds-official-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px; }
+    .eagle-director-skill-root .ds-official-actions span { color:var(--ppui-muted); font-size:12px; }
+    .eagle-director-skill-root .ds-official-links { display:flex; flex-wrap:wrap; gap:12px; }
+    .eagle-director-skill-root .ds-official-links a { color:var(--link-color, #77b7ff); }
     .eagle-director-skill-root .pp-director-editor {
-      width:100%; min-height:280px; resize:vertical; font-family:monospace;
-      background:var(--ppui-input); color:var(--ppui-text); border:1px solid var(--ppui-border); border-radius:6px; padding:8px;
+      flex:1 1 0; width:100%; min-height:0; resize:none; overflow:auto;
+      font:inherit; font-family:monospace; line-height:1.5;
+      background:transparent; color:var(--ppui-text); border:0; outline:none; padding:10px;
     }
     .eagle-director-skill-root .pp-filmstrip-grid {
       display:flex; flex-wrap:wrap; gap:8px; min-height:60px; padding:8px;
@@ -345,8 +378,8 @@ function loadStyles() {
       border:1px dashed #555; border-radius:6px; color:#8a8a8a; cursor:pointer; font-size:12px; text-align:center;
     }
     .eagle-director-skill-root .pp-preview-markdown {
-      background:var(--ppui-input); border:1px solid var(--ppui-border); border-radius:6px; padding:10px;
-      flex:1 1 auto; min-height:140px; max-height:none; overflow:auto; line-height:1.5; overflow-wrap:anywhere;
+      padding:10px; flex:1 1 auto; min-height:0; max-height:none;
+      overflow:auto; line-height:1.5; overflow-wrap:anywhere;
     }
     .eagle-director-skill-root .pp-preview-markdown p { margin:0 0 8px; }
     .eagle-director-skill-root .pp-preview-markdown p:last-child { margin-bottom:0; }
@@ -435,8 +468,12 @@ var DirectorSkillApp = {
     var enabledSkillIds = ref([]);
     var skillContent = ref("");
     var skillFilmstrip = ref([]);
+    var documentMode = ref("preview");
     var filmstripUploading = ref(false);
     var skillsLoading = ref(false);
+    var installingOfficialH3 = ref(false);
+    var pendingSkillLoad = Promise.resolve(false);
+    var libraryDisposed = false;
     var errorMsg = ref("");
     var infoMsg = ref("");
     var storagePath = ref("");
@@ -611,7 +648,7 @@ var DirectorSkillApp = {
       settingsLoading.value = true;
       settingsMessage.text = "";
       try {
-        var response = await getRequest("/eaglePromptPresets/config");
+        var response = await getRequest("/eaglePromptPresets/config/read");
         var data = await readJsonResponse(response, "读取设置");
         Object.assign(config, data.data || {});
         config.obsidian = Object.assign({
@@ -649,7 +686,7 @@ var DirectorSkillApp = {
         settingsMessage.text = "设置已保存";
         settingsMessage.error = false;
         showToast("导演技能库设置已保存", false);
-        await loadSkills();
+        await refreshSharedLibrary();
         if (closeAfter) settingsOpen.value = false;
         return true;
       } catch (error) {
@@ -685,7 +722,7 @@ var DirectorSkillApp = {
         if (!response.ok || !data.success) throw new Error(data.error || "同步失败");
         settingsMessage.text = (data.message || "同步完成") + "\n" + (data.path || "");
         settingsMessage.error = false;
-        await loadSkills();
+        await refreshSharedLibrary();
         showToast("Obsidian 导演技能已同步", false);
       } catch (error) {
         settingsMessage.text = error.message || String(error);
@@ -696,6 +733,11 @@ var DirectorSkillApp = {
     var selectedSkill = computed(function () {
       return skills.value.find(function (s) { return s.id === selectedSkillId.value; }) || null;
     });
+
+    function hasUnsavedChanges(skill) {
+      return skillContent.value !== (skill?.content || "") ||
+        JSON.stringify(skillFilmstrip.value) !== JSON.stringify(skill?.filmstrip || []);
+    }
 
     function persistUiState() {
       var w = nodeWidget("ui_state");
@@ -712,7 +754,9 @@ var DirectorSkillApp = {
         return enabledSkillIds.value.indexOf(skill.id) >= 0;
       });
       return active.map(function (skill) {
+        if (isOfficialH3Skill(skill)) return OFFICIAL_H3_SKILL_REF;
         var meta = [];
+        if (typeof skill.id === "string" && /^[A-Za-z0-9_.-]+$/.test(skill.id)) meta.push("id: " + skill.id);
         if (skill.category) meta.push("category: " + skill.category);
         if (Array.isArray(skill.tasks) && skill.tasks.length) meta.push("tasks: " + skill.tasks.join(", "));
         return [
@@ -742,19 +786,40 @@ var DirectorSkillApp = {
 
     function toggleSkill(skill) {
       var index = enabledSkillIds.value.indexOf(skill.id);
+      if (isOfficialH3Skill(skill) && !skill.available && index < 0) return;
       if (index >= 0) enabledSkillIds.value.splice(index, 1);
       else enabledSkillIds.value.push(skill.id);
       pushToOutput();
       persistUiState();
     }
 
-    async function loadSkills() {
-      if (skillsLoading.value) return false;
+    function loadSkills(preserveDraft) {
+      pendingSkillLoad = pendingSkillLoad.then(function () { return readSkills(preserveDraft); });
+      return pendingSkillLoad;
+    }
+
+    function onSharedSkillsChanged() {
+      loadSkills(true);
+    }
+
+    function refreshSharedLibrary() {
+      api.dispatchEvent(new Event(DIRECTOR_SKILLS_CHANGED));
+      return pendingSkillLoad;
+    }
+
+    async function readSkills(preserveDraft) {
+      if (libraryDisposed) return false;
       skillsLoading.value = true;
       try {
-        var resp = await getRequest("/eaglePromptPresets/director_skills");
+        var resp = await getRequest("/eaglePromptPresets/director_skills/list");
         var data = await readJsonResponse(resp, "加载技能");
-        skills.value = data.data || [];
+        if (libraryDisposed) return false;
+
+        var previous = selectedSkill.value;
+        var hasDraft = preserveDraft && previous && !isOfficialH3Skill(previous) && hasUnsavedChanges(previous);
+        skills.value = Array.isArray(data.data) ? data.data.slice().sort(function (first, second) {
+          return Number(isOfficialH3Skill(second)) - Number(isOfficialH3Skill(first));
+        }) : [];
         storagePath.value = data.storage_path || storagePath.value;
         storageSource.value = data.effective_source || data.source || "eagle";
         errorMsg.value = "";
@@ -763,9 +828,12 @@ var DirectorSkillApp = {
           // 空库是正常状态，给友好提示，不当作错误
           infoMsg.value = "暂无导演技能，点击「+ 新建」创建第一个技能。";
           selectedSkillId.value = "";
+          documentMode.value = "preview";
+          enabledSkillIds.value = [];
           skillContent.value = "";
           skillFilmstrip.value = [];
           pushToOutput();
+          persistUiState();
           return true;
         }
         infoMsg.value = data.fallback_reason ? ("技能库已回退到 " + storageSource.value + "：" + data.fallback_reason) : "";
@@ -773,18 +841,20 @@ var DirectorSkillApp = {
         var st = {};
         try {
           var uw = nodeWidget("ui_state");
-          st = uw && uw.value ? JSON.parse(uw.value) : {};
+          st = (uw && uw.value ? JSON.parse(uw.value) : {}) || {};
         } catch (e) { st = {}; }
+        var defaultSkill = skills.value.find(function (skill) { return !isOfficialH3Skill(skill); });
         enabledSkillIds.value = Array.isArray(st.enabledSkillIds)
           ? st.enabledSkillIds.filter(function (id) {
               return skills.value.some(function (skill) { return skill.id === id; });
             })
-          : (skills.value[0] ? [skills.value[0].id] : []);
-        var restoredId = st.selectedSkillId;
-        if (restoredId && skills.value.some(function (s) { return s.id === restoredId; })) {
-          selectSkill(skills.value.find(function (s) { return s.id === restoredId; }));
-        } else if (skills.value[0]) {
-          selectSkill(skills.value[0]);
+          : (defaultSkill ? [defaultSkill.id] : []);
+        var restored = skills.value.find(function (skill) { return skill.id === st.selectedSkillId; }) || defaultSkill || skills.value[0];
+        if (hasDraft && restored.id === previous.id) {
+          pushToOutput();
+          persistUiState();
+        } else {
+          selectSkill(restored);
         }
         return true;
       } catch (e) {
@@ -804,26 +874,42 @@ var DirectorSkillApp = {
       if (loaded) showToast("技能库已刷新，共 " + skills.value.length + " 项", false);
     }
 
-    function selectSkill(skill) {
+    function selectSkill(skill, toggleOutput) {
       if (!skill) return;
+      if (selectedSkillId.value !== skill.id) documentMode.value = "preview";
       selectedSkillId.value = skill.id;
       skillContent.value = skill.content || "";
-      skillFilmstrip.value = skill.filmstrip || [];
-      pushToOutput();
-      persistUiState();
+      skillFilmstrip.value = Array.isArray(skill.filmstrip) ? skill.filmstrip.slice() : [];
+      if (toggleOutput) toggleSkill(skill);
+      else {
+        pushToOutput();
+        persistUiState();
+      }
     }
 
     function toggleSkillFromList(skill) {
-      if (!skill) return;
-      selectedSkillId.value = skill.id;
-      skillContent.value = skill.content || "";
-      skillFilmstrip.value = skill.filmstrip || [];
-      toggleSkill(skill);
+      selectSkill(skill, !isOfficialH3Skill(skill));
+    }
+
+    async function installOfficialH3Skill() {
+      if (installingOfficialH3.value) return;
+      installingOfficialH3.value = true;
+      try {
+        var response = await jsonRequest("/eaglePromptPresets/director_skills/install_official_h3", {});
+        await readJsonResponse(response, "安装 MiniMax H3 官方技能");
+        await refreshSharedLibrary();
+        showToast("MiniMax H3 官方技能已安装", false);
+      } catch (error) {
+        showToast(error.message || String(error), true);
+      } finally {
+        installingOfficialH3.value = false;
+      }
     }
 
     function exportSkillsVue() {
       try {
-        var blob = new Blob([JSON.stringify(skills.value, null, 2)], { type: "application/json" });
+        var items = skills.value.filter(function (skill) { return !isOfficialH3Skill(skill); });
+        var blob = new Blob([JSON.stringify(items, null, 2)], { type: "application/json" });
         var url = URL.createObjectURL(blob);
         var anchor = document.createElement("a");
         anchor.href = url; anchor.download = "eagle_director_skills.json"; anchor.click();
@@ -835,21 +921,28 @@ var DirectorSkillApp = {
       if (!file) return;
       var reader = new FileReader();
       reader.onload = async function () {
+        var last = null;
+        var imported = 0;
         try {
           var list = JSON.parse(reader.result);
           if (!Array.isArray(list)) throw new Error("文件格式应为技能数组 JSON");
-          var last = null;
           for (var item of list) {
+            if (isOfficialH3Skill(item)) continue;
             var skill = Object.assign({ category: "custom", tasks: ["script", "shots", "dialogue"], tags: [], content: "", filmstrip: [] }, item || {});
             var response = await jsonRequest("/eaglePromptPresets/director_skills", { skill: skill });
             var data = await readJsonResponse(response, "导入导演技能");
-            if (!response.ok || !data.success) throw new Error(data.error || "导入失败");
             last = data.data.id;
+            imported++;
           }
-          await loadSkills();
-          if (last) selectSkill(skills.value.find(function (item) { return item.id === last; }) || skills.value[0]);
-          showToast("已导入 " + list.length + " 个技能", false);
-        } catch (error) { showToast("导入失败：" + error.message, true); }
+          showToast("已导入 " + imported + " 个技能", false);
+        } catch (error) {
+          showToast((imported ? "已导入 " + imported + " 个技能，其余导入失败：" : "导入失败：") + error.message, true);
+        } finally {
+          if (imported) {
+            await refreshSharedLibrary();
+            selectSkill(skills.value.find(function (item) { return item.id === last; }));
+          }
+        }
       };
       reader.readAsText(file);
     }
@@ -862,39 +955,52 @@ var DirectorSkillApp = {
           });
           var data = await readJsonResponse(response, "新建导演技能");
           if (!response.ok || !data.success) throw new Error(data.error || "新建失败");
-          await loadSkills();
-          selectSkill(skills.value.find(function (item) { return item.id === data.data.id; }) || skills.value[0]);
+          await refreshSharedLibrary();
+          selectSkill(skills.value.find(function (item) { return item.id === data.data.id; }));
+          documentMode.value = "source";
           showToast("已新建技能：" + name, false);
         } catch (error) { showToast("新建失败：" + error.message, true); }
       });
     }
 
     async function saveSkillWithNameVue(name) {
+      if (isOfficialH3Skill(selectedSkill.value)) return;
       try {
         var source = selectedSkill.value || {};
         var skill = {
-          id: selectedSkillId.value || undefined, name: name, category: source.category || "custom",
-          tasks: source.tasks || ["script", "shots", "dialogue"], tags: source.tags || [],
-          content: skillContent.value, filmstrip: skillFilmstrip.value
+          ...source, name: name, content: skillContent.value, filmstrip: skillFilmstrip.value.slice()
         };
         var response = await jsonRequest("/eaglePromptPresets/director_skills", { skill: skill });
         var data = await readJsonResponse(response, "保存导演技能");
         if (!response.ok || !data.success) throw new Error(data.error || "保存失败");
         selectedSkillId.value = data.data.id;
-        await loadSkills();
-        selectSkill(skills.value.find(function (item) { return item.id === data.data.id; }) || skills.value[0]);
+        await refreshSharedLibrary();
+        selectSkill(skills.value.find(function (item) { return item.id === data.data.id; }));
         showToast("导演技能已保存", false);
       } catch (error) { showToast("保存失败：" + error.message, true); }
     }
 
     function saveSkillVue() {
-      if (selectedSkill.value) saveSkillWithNameVue(selectedSkill.value.name);
+      if (selectedSkill.value) return saveSkillWithNameVue(selectedSkill.value.name);
       else openTextDialog("保存导演技能", "新技能", saveSkillWithNameVue);
+    }
+
+    function renameSkillVue(skill) {
+      openTextDialog("重命名导演技能", skill.name, async function (name) {
+        if (name === skill.name) return;
+        try {
+          var response = await jsonRequest("/eaglePromptPresets/director_skills/rename", { id: skill.id, name: name });
+          var data = await readJsonResponse(response, "重命名导演技能");
+          skills.value = skills.value.map(function (item) { return item.id === skill.id ? data.data : item; });
+          pushToOutput();
+          showToast("已重命名技能：" + data.data.name, false);
+        } catch (error) { showToast("重命名失败：" + error.message, true); }
+      });
     }
 
     function deleteSkillVue(skill) {
       skill = skill || selectedSkill.value;
-      if (!skill) return;
+      if (!skill || isOfficialH3Skill(skill)) return;
       openConfirmDialog("删除导演技能", "确定删除“" + skill.name + "”吗？", async function () {
         try {
           var response = await jsonRequest("/eaglePromptPresets/director_skills/delete", { id: skill.id });
@@ -904,19 +1010,22 @@ var DirectorSkillApp = {
           enabledSkillIds.value = enabledSkillIds.value.filter(function (id) { return id !== skill.id; });
           if (deletedSelected) {
             selectedSkillId.value = "";
+            documentMode.value = "preview";
             skillContent.value = "";
             skillFilmstrip.value = [];
           }
           persistUiState();
           pushToOutput();
-          await loadSkills();
+          await refreshSharedLibrary();
           showToast("技能已删除", false);
         } catch (error) { showToast("删除失败：" + error.message, true); }
       });
     }
 
     async function uploadFilmstripImageVue(file) {
+      if (isOfficialH3Skill(selectedSkill.value)) return;
       if (!file || !String(file.type || "").startsWith("image/")) { showToast("请选择图片文件", true); return; }
+      var filmstrip = skillFilmstrip.value;
       filmstripUploading.value = true;
       try {
         var body = new FormData();
@@ -925,7 +1034,7 @@ var DirectorSkillApp = {
         var response = await api.fetchApi("/eaglePromptPresets/upload_filmstrip", { method: "POST", body: body });
         var data = await readJsonResponse(response, "上传素材胶片");
         if (!response.ok || !data.success) throw new Error(data.error || "上传失败");
-        skillFilmstrip.value.push(data.path);
+        filmstrip.push(data.path);
         showToast(data.width && data.height
           ? "素材已处理为 " + data.width + "×" + data.height + "（" + Number(data.megapixels || 0).toFixed(2) + " MP）"
           : "素材已上传", false);
@@ -933,7 +1042,7 @@ var DirectorSkillApp = {
       finally { filmstripUploading.value = false; }
     }
 
-    function applyToOutputVue() { pushToOutput(); showToast("已写入 director_skill 输出端口", false); }
+    function applyToOutputVue() { pushToOutput(); showToast("已更新技能输出端口", false); }
 
     function removeFilmstripImage(index) { skillFilmstrip.value.splice(index, 1); }
 
@@ -946,22 +1055,34 @@ var DirectorSkillApp = {
       return "/eaglePromptPresets/filmstrip?path=" + encodeURIComponent(path);
     }
 
+    function officialSourceLink(url, label) {
+      return /^https:\/\//i.test(url || "") ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, label) : null;
+    }
+
     onMounted(function () {
       loadStyles();
       props.node._dsReloadSkills = loadSkills;
+      api.addEventListener(DIRECTOR_SKILLS_CHANGED, onSharedSkillsChanged);
       loadSkills();
       loadSettings();
     });
 
     onBeforeUnmount(function () {
+      libraryDisposed = true;
+      api.removeEventListener(DIRECTOR_SKILLS_CHANGED, onSharedSkillsChanged);
       stopSplitDrag();
       clearTimeout(toastTimer);
       toastTimer = 0;
       if (props.node._dsStopSplitDrag === stopSplitDrag) delete props.node._dsStopSplitDrag;
       if (props.node._dsRestoreSplitLayout === restoreSplitLayout) delete props.node._dsRestoreSplitLayout;
+      if (props.node._dsReloadSkills === loadSkills) delete props.node._dsReloadSkills;
     });
 
     return function () {
+      var officialSkill = isOfficialH3Skill(selectedSkill.value) ? selectedSkill.value : null;
+      var officialEnabled = officialSkill && enabledSkillIds.value.includes(officialSkill.id);
+      var documentDirty = !officialSkill && hasUnsavedChanges(selectedSkill.value);
+      var sourceMode = documentMode.value === "source";
       return h("div", {
         class: "ppui-root eagle-director-skill-root",
         style: "height:100%;display:flex;flex-direction:column;overflow:hidden;"
@@ -969,9 +1090,9 @@ var DirectorSkillApp = {
         h("div", { class: "ppui-toolbar" }, [
           h("h3", { style: { margin: "0 8px 0 0", fontSize: "14px" } }, "🎬 导演技能库"),
           h("button", { class: "ppui-btn ppui-btn-sm primary", onClick: createSkillVue }, "+ 新建"),
-          h("button", { class: "ppui-btn", onClick: saveSkillVue }, "💾 保存"),
           h("span", { style: { color: "#8a8a8a", fontSize: "11px" } }, "已组合 " + enabledSkillIds.value.length + " 项"),
-          h("button", { class: "ppui-btn primary", onClick: applyToOutputVue }, "输出到端口"),
+          h("button", { class: "ppui-btn primary", onClick: applyToOutputVue,
+            title: "director_skill 接 Eagle 节点，any 传递 Markdown 正文，也可连接 Qwen TE 的「skill加载器」" }, "输出到端口"),
           h("span", { style: { flex: "1 1 auto" } }),
           h("button", {
             class: "ppui-btn",
@@ -983,7 +1104,10 @@ var DirectorSkillApp = {
           h("button", { class: "ppui-btn", onClick: function () { if (exportInput.value) exportInput.value.click(); } }, "⬆ 导入"),
           h("input", {
             ref: exportInput, type: "file", accept: "application/json,.json", style: "display:none",
-            onChange: function (e) { importSkillsVue(e.target.files && e.target.files[0]); }
+            onChange: function (e) {
+              importSkillsVue(e.target.files && e.target.files[0]);
+              e.target.value = "";
+            }
           }),
           h("button", { class: "ppui-btn", title: "设置与 Obsidian 同步", onClick: openSettings }, "⚙ 设置")
         ]),
@@ -1002,7 +1126,9 @@ var DirectorSkillApp = {
                   h("div", { class: "pp-skills-list" },
                   skills.value.map(function (skill) {
                     var enabled = enabledSkillIds.value.indexOf(skill.id) >= 0;
+                    var official = isOfficialH3Skill(skill);
                     return h("div", {
+                      key: skill.id,
                       role: "button",
                       tabindex: "0",
                       class: [
@@ -1010,7 +1136,7 @@ var DirectorSkillApp = {
                         selectedSkillId.value === skill.id ? "active" : "",
                         enabled ? "enabled" : ""
                       ],
-                      title: enabled ? "已启用；点击取消" : "未启用；点击加入输出",
+                      title: official ? "查看 MiniMax H3 官方技能" : (enabled ? "已启用，点击取消" : "未启用，点击加入输出"),
                       onClick: function () { toggleSkillFromList(skill); },
                       onKeydown: function (event) {
                         if (event.key === "Enter" || event.key === " ") {
@@ -1020,22 +1146,26 @@ var DirectorSkillApp = {
                       }
                     }, [
                       h("div", { class: "pp-skill-name" }, skill.name || "未命名技能"),
-                      h("div", { class: "pp-skill-meta" }, [
+                      h("div", { class: "pp-skill-meta" }, official ? (skill.available ? "官方原文 · 已安装" : "官方原文 · 待安装") : [
                         (skill.filmstrip ? skill.filmstrip.length : 0) + " 个素材",
                         " · ",
                         skill.updated_at ? new Date(skill.updated_at).toLocaleDateString() : ""
                       ]),
-                      h("button", {
-                        type: "button",
-                        class: "pp-skill-delete",
-                        title: "删除“" + (skill.name || "未命名技能") + "”",
-                        "aria-label": "删除“" + (skill.name || "未命名技能") + "”",
-                        onClick: function (event) {
-                          event.stopPropagation();
-                          deleteSkillVue(skill);
-                        },
-                        onKeydown: function (event) { event.stopPropagation(); }
-                      }, "×")
+                      official ? null : h("div", { class: "pp-skill-actions" }, [
+                        h("button", {
+                          type: "button", class: "pp-skill-rename",
+                          title: "重命名技能", "aria-label": "重命名“" + (skill.name || "未命名技能") + "”",
+                          onClick: function (event) { event.stopPropagation(); renameSkillVue(skill); },
+                          onKeydown: function (event) { event.stopPropagation(); }
+                        }, "✎"),
+                        h("button", {
+                          type: "button", class: "pp-skill-delete",
+                          title: "删除“" + (skill.name || "未命名技能") + "”",
+                          "aria-label": "删除“" + (skill.name || "未命名技能") + "”",
+                          onClick: function (event) { event.stopPropagation(); deleteSkillVue(skill); },
+                          onKeydown: function (event) { event.stopPropagation(); }
+                        }, "×")
+                      ])
                     ]);
                   })
                 )
@@ -1055,16 +1185,24 @@ var DirectorSkillApp = {
                 }
               }),
               h("div", { class: "pp-director-main" }, [
-                h("div", { class: "pp-director-section" }, [
-                  h("label", {}, "📄 技能文档（Markdown）"),
-                  h("textarea", {
-                    class: "ppui-search pp-director-editor",
-                    value: skillContent.value,
-                    placeholder: "输入导演技能说明，支持 Markdown 格式...",
-                    onInput: function (e) { skillContent.value = e.target.value; }
-                  })
-                ]),
-                h("div", { class: "pp-director-section" }, [
+                officialSkill ? h("div", { class: "pp-director-section" }, [
+                  h("div", { class: "ds-official-actions" }, [
+                    h("span", {}, officialSkill.available ? "已本地安装 · 只读" : "安装后可离线预览和使用"),
+                    !officialSkill.available ? h("button", {
+                      class: "ppui-btn primary", disabled: installingOfficialH3.value, onClick: installOfficialH3Skill
+                    }, installingOfficialH3.value ? "安装中…" : "安装官方 Skill") : null,
+                    officialSkill.available || officialEnabled ? h("button", {
+                      class: ["ppui-btn", officialEnabled ? "" : "primary"],
+                      "aria-pressed": !!officialEnabled,
+                      onClick: function () { toggleSkill(officialSkill); }
+                    }, officialEnabled ? "取消输出" : "加入输出") : null
+                  ]),
+                  h("div", { class: "ds-official-links" }, [
+                    officialSourceLink(officialSkill.source_url, "官方原文"),
+                    officialSourceLink(officialSkill.license_url, "许可条款")
+                  ])
+                ]) : null,
+                officialSkill ? null : h("div", { class: "pp-director-section" }, [
                   h("label", {}, "🎞️ 素材胶片"),
                   h("div", {
                     class: "pp-filmstrip-grid",
@@ -1094,14 +1232,41 @@ var DirectorSkillApp = {
                     ])
                   ])
                 ]),
-                h("div", { class: "pp-director-section pp-director-preview-section" }, [
-                  h("label", {}, "👁️ Markdown 预览"),
-                  h("div", {
-                    class: "pp-preview-markdown",
-                    innerHTML: selectedSkillMarkdown()
-                      ? renderMarkdown(selectedSkillMarkdown())
-                      : '<span style="color:#777">当前技能暂无可预览内容</span>'
-                  })
+                officialSkill && !officialSkill.available ? null : h("div", { class: "pp-director-section pp-director-preview-section" }, [
+                  h("div", { class: "pp-director-document-header" }, [
+                    h("span", {}, "技能文档（Markdown）"),
+                    documentDirty ? h("span", { role: "status" }, "未保存") : null,
+                    h("div", { class: "pp-director-document-actions" }, [
+                      h("button", {
+                        type: "button", class: ["ppui-btn ppui-btn-sm", sourceMode ? "primary" : ""],
+                        "aria-pressed": sourceMode,
+                        onClick: function () { documentMode.value = "source"; }
+                      }, "源码"),
+                      h("button", {
+                        type: "button", class: ["ppui-btn ppui-btn-sm", sourceMode ? "" : "primary"],
+                        "aria-pressed": !sourceMode,
+                        onClick: function () { documentMode.value = "preview"; }
+                      }, "预览"),
+                      h("button", {
+                        type: "button", class: ["ppui-btn ppui-btn-sm", documentDirty ? "primary" : ""],
+                        disabled: !!officialSkill, onClick: saveSkillVue
+                      }, "保存")
+                    ])
+                  ]),
+                  h("div", { class: "pp-director-document", key: selectedSkillId.value }, [
+                    sourceMode ? h("textarea", {
+                      class: "pp-director-editor", value: skillContent.value,
+                      readonly: !!officialSkill, spellcheck: false,
+                      "aria-label": "技能文档源码",
+                      placeholder: "输入导演技能说明，支持 Markdown 格式…",
+                      onInput: officialSkill ? undefined : function (event) { skillContent.value = event.target.value; }
+                    }) : h("div", {
+                      class: "pp-preview-markdown",
+                      innerHTML: selectedSkillMarkdown()
+                        ? renderMarkdown(selectedSkillMarkdown())
+                        : '<span style="color:var(--ppui-muted)">当前技能暂无可预览内容</span>'
+                    })
+                  ])
                 ])
               ])
               ])
@@ -1202,7 +1367,7 @@ var DirectorSkillApp = {
           h("div", { class: "ds-modal compact", onClick: function (event) { event.stopPropagation(); } }, [
             h("div", { class: "ds-modal-head" }, [h("h3", {}, dialog.title), h("button", { class: "ppui-btn", onClick: function () { dialog.visible = false; } }, "×")]),
             h("div", { class: "ds-modal-body" }, dialog.mode === "text"
-              ? [h("label", { class: "ds-field" }, [h("span", {}, "名称"), h("input", { class: "ds-input", autofocus: true, value: dialog.value, onInput: function (event) { dialog.value = event.target.value; }, onKeydown: function (event) { if (event.key === "Enter") confirmDialog(); } })])]
+              ? [h("label", { class: "ds-field" }, [h("span", {}, "名称"), h("input", { class: "ds-input", autofocus: true, value: dialog.value, onInput: function (event) { dialog.value = event.target.value; }, onKeydown: function (event) { if (event.key === "Enter" && !event.isComposing) confirmDialog(); } })])]
               : [h("p", { style: { margin: 0, lineHeight: 1.6 } }, dialog.message)]),
             h("div", { class: "ds-modal-foot" }, [
               h("button", { class: "ppui-btn", onClick: function () { dialog.visible = false; } }, "取消"),
@@ -1344,8 +1509,33 @@ function mountDirectorSkillNode(node) {
 }
 
 
+// 旧版第三个输出并入 any。保留前两个端口的标签和连线，同步更新工作流的连线表。
+function migrateDirectorSkillOutputs(graph) {
+  const migrated = new Set();
+  for (const node of graph.nodes || []) {
+    if (node.type !== "EagleDirectorSkillNode") continue;
+    const outputs = node.outputs;
+    if (outputs?.length !== 3 || outputs[2]?.type !== "QWEN_TE_SKILL") continue;
+    const links = [...(outputs[1].links || []), ...(outputs[2].links || [])];
+    outputs[1].links = links.length ? [...new Set(links)] : null;
+    outputs.pop();
+    migrated.add(String(node.id));
+  }
+  if (migrated.size) {
+    for (const link of [...(graph.links || []), ...(graph.floatingLinks || [])]) {
+      if (Array.isArray(link)) {
+        if (link[2] === 2 && migrated.has(String(link[1]))) link[2] = 1;
+      } else if (link?.origin_slot === 2 && migrated.has(String(link.origin_id))) {
+        link.origin_slot = 1;
+      }
+    }
+  }
+  for (const subgraph of graph.definitions?.subgraphs || []) migrateDirectorSkillOutputs(subgraph);
+}
+
 app.registerExtension({
   name: "EagleSuite.DirectorSkill",
+  beforeConfigureGraph: migrateDirectorSkillOutputs,
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "EagleDirectorSkillNode") return;

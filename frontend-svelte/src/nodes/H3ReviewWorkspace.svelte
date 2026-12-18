@@ -1,5 +1,6 @@
 <script>
   import { onDestroy } from "svelte";
+  import { continuationFrameRequest } from "../../../web/js/h3_review_continuation.js";
   import {
     currentReviewTake,
     normalizeReview,
@@ -22,6 +23,8 @@
   export let onWorkspaceChange = () => {};
   /** @type {(decision: string, payload: Record<string, any>) => Promise<Record<string, any> | void>} */
   export let onDecision = async () => {};
+  /** @type {((request: import("../../../web/js/h3_review_continuation.js").ContinuationFrameRequest, signal: AbortSignal) => Promise<void>) | undefined} */
+  export let onContinuation = undefined;
 
   let review = normalizeReview(initialReview);
   let workspace = workspaceForPendingReview(normalizeWorkspace(initialWorkspace), review, true);
@@ -31,7 +34,13 @@
   let currentTime = 0;
   let duration = 0;
   let localStatus = "";
+  let continuationStatus = "";
+  /** @type {AbortController | undefined} */
+  let continuationAbort;
   let lockedToken = "";
+  let remainingSeconds = 0;
+  /** @type {number | undefined} */
+  let countdownTimer;
 
   $: history = /** @type {Array<Record<string, any>>} */ (review.history || []);
   $: currentTake = currentReviewTake(review);
@@ -43,9 +52,14 @@
   $: currentClip = review.preview_clip || review.clip_path || "";
   $: clipPath = selectedTake?.clip_path || currentClip;
   $: previewUrl = resolveVideoUrl(clipPath, selectedTake?.preview_url || (clipPath === currentClip ? review.preview_url : ""));
+  $: continuationRequest = continuationFrameRequest(review, selectedTake);
   $: phase = reviewPhase(review);
   $: decisionLocked = Boolean(lockedToken && lockedToken === String(review.token || ""));
   $: decisionDisabled = busy || decisionLocked || phase !== "reviewing";
+  $: reviewDeadline = phase === "reviewing" && review.token && !decisionLocked
+    && Number.isFinite(review.review_deadline_ms) ? review.review_deadline_ms : 0;
+  $: updateCountdown(reviewDeadline);
+  $: timeoutSeconds = Number((workspace.timeoutMinutes * 60).toPrecision(15));
   $: rawReviewLength = phase === "reviewing" ? Number(review.length ?? currentTake?.length ?? 0) : 0;
   $: reviewFps = Math.max(1, Number(review.fps || review.output_fps || 24));
   $: retrySeconds = workspace.retryLength > 0 ? workspace.retryLength / reviewFps : 0;
@@ -75,6 +89,10 @@
     const nextReview = normalizeReview(value);
     const previousPending = pendingReviewIdentity(review);
     const nextPending = pendingReviewIdentity(nextReview);
+    if (nextReview.run_name !== review.run_name || nextReview.awaiting_review) {
+      continuationAbort?.abort();
+      continuationStatus = "";
+    }
     review = nextReview;
     if (nextPending && nextPending === previousPending) return;
 
@@ -114,7 +132,22 @@
     player = undefined;
   }
 
-  onDestroy(disposeMedia);
+  onDestroy(() => {
+    clearTimeout(countdownTimer);
+    continuationAbort?.abort();
+    disposeMedia();
+  });
+
+  /** @param {number} deadline */
+  function updateCountdown(deadline) {
+    clearTimeout(countdownTimer);
+    if (!deadline) return;
+    const remainingMs = Math.max(0, deadline - Date.now());
+    remainingSeconds = Math.ceil(remainingMs / 1000);
+    if (remainingMs > 0) {
+      countdownTimer = window.setTimeout(() => updateCountdown(deadline), remainingMs % 1000 || 1000);
+    }
+  }
 
   function persist() {
     onWorkspaceChange?.(serializeWorkspace(workspace));
@@ -170,6 +203,25 @@
     return `${String(minutes).padStart(2, "0")}:${seconds}`;
   }
 
+  async function sendContinuation() {
+    const request = continuationRequest;
+    if (!request || continuationAbort || !onContinuation) return;
+    const label = `场景 ${request.index + 1} · r${String(request.revision).padStart(4, "0")}`;
+    const controller = new AbortController();
+    continuationAbort = controller;
+    continuationStatus = "正在回传尾帧…";
+    try {
+      await onContinuation(request, controller.signal);
+      if (!controller.signal.aborted) continuationStatus = `${label} 的尾帧已送回导演台`;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        continuationStatus = `尾帧回传失败。${error instanceof Error ? error.message : String(error)}`;
+      }
+    } finally {
+      continuationAbort = undefined;
+    }
+  }
+
   /** @param {string} decision */
   async function decide(decision) {
     const submittedReview = pendingReviewIdentity(review);
@@ -217,7 +269,7 @@
         <p>场景 {selectedScene} · r{String(selectedRevision).padStart(4, "0")}{historicalTake ? " · 历史版本" : ""}</p>
       {/if}
     </div>
-    <span class="phase">{phaseLabel}</span>
+    <span class="phase">{phaseLabel}{reviewDeadline ? ` · 剩余 ${remainingSeconds} 秒` : ""}</span>
   </header>
 
   {#if history.length > 0}
@@ -249,6 +301,13 @@
     {/if}
   </section>
 
+  {#if onContinuation && continuationRequest}
+    <div class="continuation">
+      <button type="button" aria-disabled={Boolean(continuationAbort)} on:click={sendContinuation}>尾帧送回导演台</button>
+      <span role="status">{continuationStatus}</span>
+    </div>
+  {/if}
+
   {#if review.summary}
     <p class="summary">{review.summary}</p>
   {/if}
@@ -267,9 +326,9 @@
         value={workspace.retryLength} disabled={decisionDisabled} on:change={changeRetryLength} />
         <small>{workspace.retryLength ? `约 ${retrySeconds.toFixed(2)} 秒 @ ${reviewFps}fps` : "0 = 沿用当前帧长"}</small>
         {#if rawReviewLength > 0}<small>当前待审原始帧数 {rawReviewLength}</small>{/if}</label>
-      <label><span>下次等待自动通过（分）</span><input type="number" min="0" max="1440" step="0.5" value={workspace.timeoutMinutes}
-        on:change={(event) => patchWorkspace({ timeoutMinutes: Number(event.currentTarget.value) })} />
-        <small>仅对下一次进入审片等待生效</small></label>
+      <label><span>下次等待自动通过（秒）</span><input type="number" min="0" max="86400" step="1" value={timeoutSeconds}
+        on:change={(event) => patchWorkspace({ timeoutMinutes: Number(event.currentTarget.value) / 60 })} />
+        <small>0 = 无限等待 · 仅对下次等待生效</small></label>
     </div>
     <div class="toggles">
       <label><input type="checkbox" checked={workspace.assemblePartial}
@@ -293,11 +352,16 @@
 </main>
 
 <style>
-  .review-workspace{--bg:var(--comfy-menu-bg,var(--bg-color,#0d1016));--panel:color-mix(in srgb,var(--bg) 91%,white 9%);--panel2:color-mix(in srgb,var(--bg) 84%,white 16%);--fg:var(--fg-color,#e8ebf2);--muted:var(--descrip-text,#95a0b3);--border:var(--border-color,#354055);--primary:var(--p-primary-color,#397fd1);box-sizing:border-box;width:100%;height:100%;min-height:570px;padding:10px;display:flex;flex-direction:column;gap:9px;background:var(--bg);color:var(--fg);font:12px/1.4 system-ui,"Segoe UI",sans-serif;overflow:hidden}.review-workspace :is(header,nav,section,footer,div,label,button,input,textarea,video,time,p,h3,span,strong,small){box-sizing:border-box}
+  .review-workspace{--bg:var(--comfy-menu-bg,var(--bg-color,#0d1016));--panel:color-mix(in srgb,var(--bg) 91%,white 9%);--panel2:color-mix(in srgb,var(--bg) 84%,white 16%);--fg:var(--fg-color,#e8ebf2);--muted:var(--descrip-text,#95a0b3);--border:var(--border-color,#354055);--primary:var(--p-primary-color,#397fd1);box-sizing:border-box;width:100%;height:100%;min-height:0;padding:10px;display:flex;flex-direction:column;gap:9px;background:var(--bg);color:var(--fg);font:12px/1.4 system-ui,"Segoe UI",sans-serif;overflow:hidden}.review-workspace :is(header,nav,section,footer,div,label,button,input,textarea,video,time,p,h3,span,strong,small){box-sizing:border-box}
+  .review-workspace > :not(.player-card){flex:none}
   header{display:flex;align-items:center;justify-content:space-between;gap:10px}h3{margin:0;font-size:15px}header p{margin:2px 0 0;color:var(--muted);font-size:10px}.phase{padding:4px 9px;border:1px solid var(--border);border-radius:999px;background:var(--panel);font-weight:700}.review-workspace[data-phase="reviewing"] .phase{color:#ffd267;border-color:#856c2c}.review-workspace[data-phase="approved"] .phase{color:#79dda0;border-color:#377d50}.review-workspace[data-phase="error"] .phase,.review-workspace[data-phase="stopped"] .phase{color:#ff9797;border-color:#814040}
   .takes{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px}.takes button{flex:0 0 auto;display:flex;gap:5px;align-items:center;padding:5px 9px;border:1px solid var(--border);border-radius:6px;background:var(--panel);color:var(--fg);cursor:pointer}.takes button.active{background:var(--primary);border-color:var(--primary);color:white}.takes span{font-size:10px;opacity:.8}
-  .player-card{min-height:250px;display:flex;flex-direction:column;justify-content:center;border:1px solid var(--border);border-radius:8px;background:#05070b;overflow:hidden}.player-card video{display:block;width:100%;height:260px;object-fit:contain;background:#000}.empty{display:grid;place-items:center;min-height:250px;color:var(--muted)}.scrubber{display:grid;grid-template-columns:58px 1fr 58px;align-items:center;gap:7px;padding:7px 10px;background:#0c111a}.scrubber time{font:10px ui-monospace,monospace;color:#c4cede}.scrubber time:last-child{text-align:right}.scrubber input{width:100%;accent-color:var(--primary)}
+  .player-card{flex:1 0 190px;min-height:190px;display:flex;flex-direction:column;border:1px solid var(--border);border-radius:8px;background:#05070b;overflow:hidden}.player-card video{display:block;flex:1 1 0;min-height:0;width:100%;object-fit:contain;background:#000}.empty{flex:1;display:grid;place-items:center;color:var(--muted)}.scrubber{flex:none;display:grid;grid-template-columns:58px 1fr 58px;align-items:center;gap:7px;padding:7px 10px;background:#0c111a}.scrubber time{font:10px ui-monospace,monospace;color:#c4cede}.scrubber time:last-child{text-align:right}.scrubber input{width:100%;accent-color:var(--primary)}
   .summary{margin:0;padding:7px 9px;border-left:3px solid var(--primary);background:var(--panel);color:var(--muted);white-space:pre-wrap;max-height:62px;overflow:auto}.form-card{display:flex;flex-direction:column;gap:8px;padding:9px;border:1px solid var(--border);border-radius:8px;background:var(--panel)}label span{display:block;margin-bottom:3px;color:var(--muted);font-size:10px}.prompt textarea,input{width:100%;border:1px solid var(--border);border-radius:5px;background:var(--bg);color:var(--fg);font:inherit}.prompt textarea{height:62px;padding:7px;resize:vertical}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.grid input{height:29px;padding:4px 7px}.grid small{display:block;margin-top:3px;color:var(--muted);font-size:9px}.toggles{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted)}.toggles label{display:flex;align-items:center;gap:5px}.toggles input{width:auto;accent-color:var(--primary)}
+  .continuation{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--muted)}
+  .continuation button{min-height:28px;padding:3px 9px;border:1px solid var(--border);border-radius:6px;background:var(--panel2);color:var(--fg);font:inherit;cursor:pointer}
+  .continuation button:hover{border-color:var(--primary)}
+  .continuation button[aria-disabled="true"]{opacity:.42;cursor:not-allowed}
   footer{display:flex;flex-wrap:wrap;gap:7px}footer button{flex:1 1 110px;min-height:31px;padding:5px 9px;border:1px solid var(--border);border-radius:6px;background:var(--panel2);color:var(--fg);font:inherit;font-weight:650;cursor:pointer}footer button:hover:not(:disabled){border-color:var(--primary)}footer button:disabled{opacity:.42;cursor:not-allowed}footer .approve{background:#225d3b;border-color:#358158;color:#e9fff0}footer .stop{background:#5a2831;border-color:#8e4552;color:#ffecef}.status{min-height:18px;color:var(--muted);font-size:10px}
-  @media(max-width:520px){.grid{grid-template-columns:1fr}.player-card video{height:210px}.toggles{flex-direction:column;gap:5px}}
+  @media(max-width:520px){.grid{grid-template-columns:1fr}.toggles{flex-direction:column;gap:5px}}
 </style>

@@ -88,9 +88,28 @@ export async function queueNodeTask(app, node, options = {}) {
   pauseReviewAutoQueue(app);
   const downstream = options.downstream ? downstreamOutputIds(node) : [];
   const targets = downstream.length ? downstream : [String(node.id)];
-  const accepted = await app.queuePrompt(0, 1, targets);
-  if (!accepted) throw new Error("ComfyUI 未接受本次提交");
-  return true;
+  const api = options.api;
+  let requestId;
+  let acknowledged = false;
+  const onQueueing = ({ detail }) => {
+    if (detail?.batchCount === 1) requestId ??= detail.requestId;
+  };
+  const onQueued = ({ detail }) => {
+    if ((detail?.batchCount ?? 1) !== 1) return;
+    if (requestId != null ? detail?.requestId === requestId : detail?.requestId == null && (detail?.number ?? 0) === 0) {
+      acknowledged = true;
+    }
+  };
+  api?.addEventListener("promptQueueing", onQueueing);
+  api?.addEventListener("promptQueued", onQueued);
+  try {
+    const accepted = await app.queuePrompt(0, 1, targets);
+    if (!acknowledged && (requestId != null || !accepted)) throw new Error("ComfyUI 未接受本次提交");
+    return true;
+  } finally {
+    api?.removeEventListener("promptQueueing", onQueueing);
+    api?.removeEventListener("promptQueued", onQueued);
+  }
 }
 
 /** Repeat only after this gate's own approved downstream execution succeeds. */

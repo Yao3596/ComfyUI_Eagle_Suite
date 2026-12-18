@@ -5,7 +5,7 @@ from .video_nodes import EagleImagesToVideo, EagleVideoConverter
 from .audio_nodes import EagleAudioExtractor, EagleAudioMixer
 from .eagle_loader import EagleLoader
 from .eagle_saver import EagleSaver
-from .review_gate import EagleReviewGate, EagleReviewGateEager, EagleReviewGateResume
+from .review_gate import EagleReviewGate, EagleReviewGateEager, EagleReviewGateResume, EagleReviewGateEdit
 from .execution_isolation import EagleExecutionAnchor
 from .batch_video_nodes import (
     EagleBatchVideoLoader, EagleVideoFrameExtractor, EagleVideoInfo,
@@ -16,6 +16,8 @@ from .local_llm_node import EagleLocalLLMLoader, EagleLocalLLMNode, EagleLocalLL
 from .gif_compressor import GifCompressorNode
 from .local_loader import LocalImageLoader
 from .image_mask_editor import EagleImageMaskEditor
+from .image_region_edit import EagleLocalInpaintCrop, EagleLocalInpaintStitch
+from .collage_node import EagleImageCollage
 from .wallhaven_gallery import WallhavenGalleryNode
 from .text_nodes import NODE_CLASS_MAPPINGS_TEXT, NODE_DISPLAY_NAME_MAPPINGS_TEXT
 from .eagle_gallery import EagleGalleryNode
@@ -46,6 +48,7 @@ from .svelte_character_pv import EagleSvelteCharacterPVNode
 from .director_skill_node import EagleDirectorSkillNode
 from .memory_node import EagleMemoryReleaseNode
 from .moss_layout_node import EagleMossLayoutDirector
+from .moss_prompt_assist import EagleMossPromptAssist
 from .pose_studio_node import EaglePoseStudio
 from .pose_model_node import EagleHunyuan3DGenerate, EaglePosePreviewMesh
 from . import moss_layout_routes  # noqa: F401
@@ -75,6 +78,9 @@ NODE_CLASS_MAPPINGS = {
     "EagleReviewGate": EagleReviewGate,
     "LocalImageLoader": LocalImageLoader,
     "EagleImageMaskEditor": EagleImageMaskEditor,
+    "EagleLocalInpaintCrop": EagleLocalInpaintCrop,
+    "EagleLocalInpaintStitch": EagleLocalInpaintStitch,
+    "EagleImageCollage": EagleImageCollage,
 
     # 批量视频处理
     "EagleBatchVideoLoader":    EagleBatchVideoLoader,
@@ -107,13 +113,13 @@ NODE_CLASS_MAPPINGS = {
     "EagleDirectorSkillNode": EagleDirectorSkillNode,
     "EagleMemoryReleaseNode": EagleMemoryReleaseNode,
     "EagleMossLayoutDirector": EagleMossLayoutDirector,
+    "EagleMossPromptAssist": EagleMossPromptAssist,
     "EaglePoseStudio": EaglePoseStudio,
     "EagleHunyuan3DGenerate": EagleHunyuan3DGenerate,
     "EaglePosePreviewMesh": EaglePosePreviewMesh,
 
     # Danbooru
     "DanbooruVueSearchNode": DanbooruVueSearchNode,
-    "EagleDanbooruAnnotationBatch": EagleDanbooruAnnotationBatch,
 
     # 文本
     "EagleTextSwitchMulti": EagleTextSwitchMulti,
@@ -133,6 +139,8 @@ NODE_CLASS_MAPPINGS.update(NODE_CLASS_MAPPINGS_H3_REVIEW_SVELTE)
 NODE_CLASS_MAPPINGS["EagleExecutionAnchor"] = EagleExecutionAnchor
 NODE_CLASS_MAPPINGS["EagleReviewGateEager"] = EagleReviewGateEager
 NODE_CLASS_MAPPINGS["EagleReviewGateResume"] = EagleReviewGateResume
+NODE_CLASS_MAPPINGS["EagleReviewGateEdit"] = EagleReviewGateEdit
+NODE_CLASS_MAPPINGS["EagleDanbooruAnnotationBatch"] = EagleDanbooruAnnotationBatch
 
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -151,6 +159,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleReviewGate": "🦅 预览确认",
     "LocalImageLoader": "🦅 本地图片加载",
     "EagleImageMaskEditor": "🦅 遮罩编辑器&放大",
+    "EagleLocalInpaintCrop": "🦅 局部重绘裁切",
+    "EagleLocalInpaintStitch": "🦅 局部重绘回填",
+    "EagleImageCollage": "🦅 图像拼贴工作台",
 
     # 批量视频处理
     "EagleBatchVideoLoader":    "🦅 批量视频加载",
@@ -183,6 +194,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleDirectorSkillNode": "🦅 导演技能库",
     "EagleMemoryReleaseNode": "🦅 模型显存释放",
     "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
+    "EagleMossPromptAssist": "MOSS AI 补全",
     "EaglePoseStudio": "🦅 角色姿势工作台",
     "EagleHunyuan3DGenerate": "🦅 混元 3D 角色网格生成",
     "EaglePosePreviewMesh": "Eagle Pose Mesh Preview",
@@ -212,15 +224,6 @@ NODE_DISPLAY_NAME_MAPPINGS.update(NODE_DISPLAY_NAME_MAPPINGS_H3_REVIEW_SVELTE)
 MENU_ROOT = "🦅 Eagle Suite"
 
 _CATEGORY_GROUPS = {
-    f"{MENU_ROOT}/图像": (
-        EagleLoader,
-        EagleSaver,
-        EagleReviewGate,
-        EagleImageMaskEditor,
-        EagleMossLayoutDirector,
-        EaglePoseStudio,
-        EagleHunyuan3DGenerate,
-    ),
     f"{MENU_ROOT}/画廊": (
         EagleGalleryNode,
         EagleLoraGalleryNode,
@@ -266,6 +269,18 @@ _CATEGORY_GROUPS = {
     f"{MENU_ROOT}/工具": (
         EagleMemoryReleaseNode,
         EagleLatentSwitchMulti,
+    ),
+    f"{MENU_ROOT}/图像": (
+        EagleLoader,
+        EagleSaver,
+        EagleReviewGate,
+        EagleImageMaskEditor,
+        EagleLocalInpaintCrop,
+        EagleLocalInpaintStitch,
+        EagleImageCollage,
+        EagleMossLayoutDirector,
+        EaglePoseStudio,
+        EagleHunyuan3DGenerate,
     ),
     f"{MENU_ROOT}/H3 导演台": (
         EagleH3DirectorNode,

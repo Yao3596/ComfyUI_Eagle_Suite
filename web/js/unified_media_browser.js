@@ -3,6 +3,7 @@
  * 支持图片/视频混合加载，滑动双栏文件树，懒加载
  */
 import { app } from "../../../scripts/app.js";
+import { loadGalleryWhenVisible } from "./gallery_visibility.js";
 
 // ── CSS ────────────────────────────────────────────────────
 var CSS = `
@@ -31,8 +32,16 @@ var CSS = `
 .umb-folder-hd{padding:8px 10px;border-bottom:1px solid #2a2a32}
 .umb-folder-srch{width:100%;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;box-sizing:border-box}
 .umb-folder-srch:focus{outline:none;border-color:#4a7de0}
-.umb-main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:180px;min-height:0;background:#0f0f14}
-.umb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));grid-auto-rows:120px;gap:8px;padding:10px;overflow-y:auto;flex:1;min-height:0;align-content:start}
+.umb-main{position:relative;flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:180px;min-height:0;background:#0f0f14;container-type:inline-size}
+.umb-preview-scale{display:flex;align-items:center;gap:5px;flex:0 0 auto;min-width:0;padding:6px 8px;border-bottom:1px solid #2a2a32;color:#aeb7c8;font-size:11px}
+.umb-preview-scale[hidden]{display:none}
+.umb-preview-scale-label{flex:0 0 auto;white-space:nowrap}
+.umb-preview-scale-range{flex:1 1 110px;min-width:30px;max-width:160px;margin:0;accent-color:#6495ed;cursor:pointer}
+.umb-preview-scale-value{flex:0 0 34px;text-align:right;font-variant-numeric:tabular-nums}
+.umb-preview-scale-reset{flex:0 0 24px;width:24px;padding:0;border:1px solid #3b4352;border-radius:4px;background:#1c1c26;color:#c8c8cc;font-size:16px;line-height:22px;cursor:pointer}
+.umb-preview-scale-reset:disabled{opacity:.4;cursor:default}
+/* Zero flex basis bounds the Nodes 2 viewport; content-sized rows then scroll inside it. */
+.umb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,calc(max(90px,calc((100% - 24px)/4))*var(--umb-card-scale,1))),1fr));grid-auto-rows:max-content;gap:8px;padding:10px;overflow-y:auto;overflow-x:hidden;flex:1 1 0;height:0;width:100%;box-sizing:border-box;min-height:0;align-content:start;align-items:start}
 .umb-grid::-webkit-scrollbar{width:8px}
 .umb-grid::-webkit-scrollbar-track{background:transparent}
 .umb-grid::-webkit-scrollbar-thumb{background:#3a3a45;border-radius:4px}
@@ -42,18 +51,23 @@ var CSS = `
 .umb-list-row:hover{background:#20202a;border-color:#343442;color:#eee}
 .umb-list-row.sel{background:#23365b;border-color:#4a7de0;color:#fff}
 .umb-list-check{width:18px;text-align:center;color:#7da8ff;flex-shrink:0}
+.umb-list-thumb{display:block;width:40px;height:40px;flex:0 0 40px;object-fit:contain;background:#111;border-radius:4px}
 .umb-list-kind{width:42px;color:#9a9aa8;font-size:10px;text-transform:uppercase;flex-shrink:0}
 .umb-list-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .umb-list-size{width:72px;text-align:right;color:#777;font-size:10px;flex-shrink:0}
 .umb-list-path{max-width:36%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#666;font-size:10px}
+@container (max-width:520px){.umb-list-path{display:none}}
+@container (max-width:340px){.umb-list-kind,.umb-list-size{display:none}.umb-list-row{gap:6px;padding:6px}}
+.umb-hover-preview{position:absolute;right:8px;z-index:20;box-sizing:border-box;border:1px solid #4a5266;border-radius:8px;overflow:hidden;background:#111118;box-shadow:0 4px 18px #0009;pointer-events:none}
+.umb-hover-preview img{display:block;width:100%;height:100%;object-fit:contain}
 .umb-empty{display:flex;align-items:center;justify-content:center;height:100%;color:#555;font-size:14px}
 .umb-loading{grid-column:1/-1;padding:30px;color:#777;text-align:center}
-.umb-card{position:relative;width:100%;height:120px;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}
+.umb-card{position:relative;width:100%;height:auto;min-width:0;box-sizing:border-box;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}
 .umb-card:hover{border-color:#4a7de0;box-shadow:0 5px 14px rgba(0,0,0,0.42);z-index:10}
 .umb-card.sel{border-color:#4a7de0;background:#1e2a40;box-shadow:inset 0 0 0 2px #4a7de0}
-.umb-img-box{position:relative;width:100%;height:80px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}
-.umb-img{width:100%;height:100%;object-fit:cover;display:block;background:#111}
-.umb-card-info{position:relative;flex:1;background:#16161e;padding:4px 6px}
+.umb-img-box{position:relative;width:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}
+.umb-img{width:100%;height:auto;min-height:calc(92px*var(--umb-card-scale,1));max-height:calc(236px*var(--umb-card-scale,1));object-fit:contain;display:block;background:#111}
+.umb-card-info{position:relative;flex:0 0 auto;min-width:0;background:#16161e;padding:4px 6px}
 .umb-name{font-size:11px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .umb-size-badge{position:absolute;top:4px;right:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(0,0,0,0.7);color:#ddd;font-size:9px;font-weight:600}
 .umb-type-badge{position:absolute;top:4px;left:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(200,80,200,0.85);color:#fff;font-size:11px}
@@ -66,7 +80,7 @@ var CSS = `
 .umb-sel-empty{padding:20px 10px;color:#666;text-align:center;font-size:11px}
 .umb-sel-list{flex:1;min-height:0;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px}
 .umb-sel-item{display:flex;align-items:center;gap:8px;padding:6px;background:#1a1a24;border-radius:6px;border:1px solid #2a2a32}
-.umb-sel-thumb{width:40px;height:40px;border-radius:4px;object-fit:cover;background:#000;flex-shrink:0}
+.umb-sel-thumb{width:40px;height:40px;border-radius:4px;object-fit:contain;background:#000;flex-shrink:0}
 .umb-sel-info{flex:1;min-width:0}
 .umb-sel-name{font-size:11px;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .umb-sel-type{font-size:9px;color:#888;margin-top:2px}
@@ -108,6 +122,15 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+function thumbnailUrl(path, size = 256) {
+  return `/unified_media_browser/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
+}
+
+function normalizePreviewScale(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.max(70, Math.min(180, Math.round(number / 5) * 5)) : 100;
+}
+
 // ── 主应用类 ────────────────────────────────────────────
 class UnifiedMediaBrowser {
   constructor(container, node) {
@@ -118,11 +141,19 @@ class UnifiedMediaBrowser {
     this._restoreRetries = 0;
     this._eventController = null;
     this._debouncedHandlers = new Set();
-    this._fetchController = new AbortController();
+    this._directoryController = null;
+    this._listController = null;
+    this._authorizingDirectory = false;
     this._splitDragCleanup = null;
     this._layoutResizeObserver = null;
+    this._visibleLoadCleanup = null;
+    this._isVisible = false;
+    this._hoverPreviewRow = null;
+    this._hoverPreviewTimer = null;
+    this._hoverPreview = null;
     this._sideRatio = 0.19;
     this._selectedRatio = 0.22;
+    this._previewScale = normalizePreviewScale(node.properties?.eagle_media_preview_scale);
 
     // 状态
     this.state = {
@@ -170,11 +201,13 @@ class UnifiedMediaBrowser {
   destroy() {
     if (this._disposed) return;
     this._disposed = true;
+    this.clearThumbnailPreview();
     this._eventController?.abort();
     this._eventController = null;
     for (const handler of this._debouncedHandlers) handler.cancel?.();
     this._debouncedHandlers.clear();
-    this._fetchController?.abort();
+    this._directoryController?.abort();
+    this.cancelItemRequest();
     for (const timer of this._timers) clearTimeout(timer);
     this._timers.clear();
     this._stateReloadTimer = null;
@@ -182,6 +215,8 @@ class UnifiedMediaBrowser {
     this._splitDragCleanup = null;
     this._layoutResizeObserver?.disconnect();
     this._layoutResizeObserver = null;
+    this._visibleLoadCleanup?.();
+    this._visibleLoadCleanup = null;
   }
 
   clampLayoutValue(value, min, max) {
@@ -316,6 +351,26 @@ class UnifiedMediaBrowser {
     return this.node.widgets?.find(widget => widget.name === name);
   }
 
+  applyPreviewScale() {
+    const grid = this.container.querySelector?.('[data-container="grid"]');
+    grid?.style.setProperty("--umb-card-scale", String(this._previewScale / 100));
+    const input = this.container.querySelector?.('[data-input="preview-scale"]');
+    const output = this.container.querySelector?.('[data-display="preview-scale"]');
+    const reset = this.container.querySelector?.('[data-action="reset-preview-scale"]');
+    if (input) input.value = String(this._previewScale);
+    if (output) output.textContent = `${this._previewScale}%`;
+    if (reset) reset.disabled = this._previewScale === 100;
+  }
+
+  setPreviewScale(value, notifyGraph = false) {
+    this._previewScale = normalizePreviewScale(value);
+    this.node.properties ||= {};
+    this.node.properties.eagle_media_preview_scale = this._previewScale;
+    this.applyPreviewScale();
+    this.node.setDirtyCanvas?.(true, true);
+    if (notifyGraph) this.node.graph?.change?.();
+  }
+
   restoreStateFromNode() {
     if (this._disposed) return false;
     // 如果 widgets 还没初始化，有界重试。节点被删除后不得每 50ms
@@ -330,6 +385,7 @@ class UnifiedMediaBrowser {
       return false;
     }
     this._restoreRetries = 0;
+    this._previewScale = normalizePreviewScale(this.node.properties?.eagle_media_preview_scale);
 
     const directory = String(this.getWidget("directory")?.value || "").trim();
     const activeDirectory = String(this.getWidget("active_directory")?.value || "").trim();
@@ -403,11 +459,15 @@ class UnifiedMediaBrowser {
     }
     this._stateReloadTimer = this.schedule(() => {
       this._stateReloadTimer = null;
+      const previousDirectory = this.state.directory;
       this.restoreStateFromNode();
       this.render();
       this.renderSelected();
       this.updateCounts();
       this.attachEvents();
+      if (this._isVisible && this.state.directory && this.state.directory !== previousDirectory) {
+        this.authorizeAndLoadDirectory();
+      }
     }, 0);
   }
 
@@ -421,15 +481,17 @@ class UnifiedMediaBrowser {
     // ✅ 增加延迟时间，确保 DOM 和事件都准备好
     this.schedule(() => {
       this.attachEvents();
-      // ✅ 如果工作流中有保存的目录，自动加载
-      if (this.state.directory) {
-        console.log("[UnifiedMediaBrowser] 自动加载目录:", this.state.directory);
-        this.authorizeAndLoadDirectory();
-      }
+      // Off-screen browser nodes should not scan directories on workflow load.
+      this._visibleLoadCleanup = loadGalleryWhenVisible(this.container, () => {
+        if (this._disposed) return;
+        this._isVisible = true;
+        if (this.state.directory) this.authorizeAndLoadDirectory();
+      });
     }, 100);
   }
 
   render() {
+    this.clearThumbnailPreview();
     this._splitDragCleanup?.();
     this.container.innerHTML = `
       <div class="umb-root">
@@ -481,6 +543,12 @@ class UnifiedMediaBrowser {
           </div>
           <div class="umb-splitter" data-splitter="side" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整目录栏宽度"></div>
           <div class="umb-main">
+            <div class="umb-preview-scale" role="group" aria-label="缩略图大小" ${this.state.viewMode === "list" ? "hidden" : ""}>
+              <span class="umb-preview-scale-label">缩略图</span>
+              <input class="umb-preview-scale-range" type="range" min="70" max="180" step="5" value="${this._previewScale}" data-input="preview-scale" aria-label="缩略图大小" title="调整缩略图大小，100% 默认四列">
+              <output class="umb-preview-scale-value" data-display="preview-scale">${this._previewScale}%</output>
+              <button class="umb-preview-scale-reset" type="button" data-action="reset-preview-scale" title="恢复默认大小" aria-label="恢复默认缩略图大小" ${this._previewScale === 100 ? "disabled" : ""}>↺</button>
+            </div>
             <div class="umb-grid" data-container="grid">
               <div class="umb-empty">请先选择目录</div>
             </div>
@@ -494,6 +562,7 @@ class UnifiedMediaBrowser {
       </div>
     `;
     this.applySplitLayout();
+    this.applyPreviewScale();
   }
 
 
@@ -521,6 +590,12 @@ class UnifiedMediaBrowser {
       listen(splitter, "pointerdown", event => this.beginSplitDrag(event, kind));
       listen(splitter, "keydown", event => this.nudgeSplitter(event, kind));
     }
+    const previewScaleInput = root.querySelector('[data-input="preview-scale"]');
+    listen(previewScaleInput, "pointerdown", event => event.stopPropagation());
+    listen(previewScaleInput, "keydown", event => event.stopPropagation());
+    listen(previewScaleInput, "input", event => this.setPreviewScale(event.target.value));
+    listen(previewScaleInput, "change", event => this.setPreviewScale(event.target.value, true));
+    listen(root.querySelector('[data-action="reset-preview-scale"]'), "click", () => this.setPreviewScale(100, true));
 
     // 目录使用持久化路径框；浏览器不能可靠返回本机绝对路径，因此回车/按钮加载最稳定。
     const directoryInput = root.querySelector('[data-input="directory"]');
@@ -554,7 +629,7 @@ class UnifiedMediaBrowser {
       });
     }
 
-    // 列表模式完全不创建缩略图 <img>，用于大目录低资源浏览。
+    // List rows use small lazy poster thumbnails; larger hover previews remain on demand.
     const viewModeBtn = root.querySelector('[data-action="view-mode"]');
     if (viewModeBtn) {
       listen(viewModeBtn, "click", () => {
@@ -581,6 +656,7 @@ class UnifiedMediaBrowser {
     // 搜索
     const searchInput = root.querySelector('[data-input="search"]');
     if (searchInput) {
+      listen(searchInput, "input", () => this.clearThumbnailPreview());
       listen(searchInput, "input", debounce((e) => {
         this.state.keyword = e.target.value.trim();
         this.state.offset = 0;
@@ -617,6 +693,16 @@ class UnifiedMediaBrowser {
     // 滚动加载更多
     const grid = root.querySelector('[data-container="grid"]');
     if (grid) {
+      listen(grid, "pointerover", event => {
+        const row = event.target.closest?.(".umb-list-row");
+        if (event.pointerType !== "touch" && row) this.queueThumbnailPreview(row);
+      });
+      listen(grid, "pointerout", event => {
+        const row = this._hoverPreviewRow;
+        if (row?.contains(event.target) && !row.contains(event.relatedTarget)) this.clearThumbnailPreview();
+      });
+      listen(grid, "pointerleave", () => this.clearThumbnailPreview());
+      listen(grid, "scroll", () => this.clearThumbnailPreview());
       listen(grid, "scroll", debounce(() => {
         if (this.state.loading || !this.state.hasMore) return;
         if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 200) {
@@ -648,47 +734,64 @@ class UnifiedMediaBrowser {
     });
   }
 
+  cancelItemRequest() {
+    this._listController?.abort();
+    this._listController = null;
+    this.state.loading = false;
+  }
+
   async authorizeAndLoadDirectory() {
-    if (this._disposed || !this.state.directory) return false;
+    const directory = this.state.directory;
+    if (this._disposed || !directory) return false;
+    this.clearThumbnailPreview();
+    this.cancelItemRequest();
+    this._directoryController?.abort();
+    const controller = new AbortController();
+    this._directoryController = controller;
+    this._authorizingDirectory = true;
+    this.state.folders = [];
+    this.renderFolders();
     const grid = this.container.querySelector('[data-container="grid"]');
     if (grid) grid.innerHTML = '<div class="umb-loading">正在验证媒体目录...</div>';
     try {
       const res = await fetch("/unified_media_browser/authorize_root", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ directory: this.state.directory }),
-        signal: this._fetchController.signal,
+        body: JSON.stringify({ directory }),
+        signal: controller.signal,
       });
       const data = await res.json();
+      if (controller.signal.aborted) return false;
       if (!res.ok || !data.success) {
         if (grid) grid.innerHTML = `<div class="umb-empty">错误: ${escapeHtml(data.error || "目录授权失败")}</div>`;
         return false;
       }
-      await Promise.all([this.loadFolders(), this.loadItems()]);
-      return true;
+      this._authorizingDirectory = false;
+      await Promise.all([this.loadFolders(directory, controller.signal), this.loadItems()]);
+      return !controller.signal.aborted;
     } catch (err) {
-      if (this._disposed || err?.name === "AbortError") return false;
+      if (controller.signal.aborted || err?.name === "AbortError") return false;
       console.error("[UnifiedMediaBrowser] 目录授权失败:", err);
       if (grid) grid.innerHTML = '<div class="umb-empty">目录授权失败</div>';
       return false;
+    } finally {
+      if (this._directoryController === controller) this._authorizingDirectory = false;
     }
   }
 
-  async loadFolders() {
-    if (this._disposed || !this.state.directory) return;
-
+  async loadFolders(directory, signal) {
     try {
-      const res = await fetch(`/unified_media_browser/folders?directory=${encodeURIComponent(this.state.directory)}`, {
-        signal: this._fetchController.signal,
+      const res = await fetch(`/unified_media_browser/folders?directory=${encodeURIComponent(directory)}`, {
+        signal,
       });
       const data = await res.json();
 
-      if (data.success) {
+      if (!signal.aborted && data.success) {
         this.state.folders = data.folders;
         this.renderFolders();
       }
     } catch (err) {
-      if (this._disposed || err?.name === "AbortError") return;
+      if (signal.aborted || err?.name === "AbortError") return;
       console.error("[UnifiedMediaBrowser] 加载文件夹失败:", err);
     }
   }
@@ -775,15 +878,16 @@ class UnifiedMediaBrowser {
   }
 
   async loadItems(append = false) {
+    this.clearThumbnailPreview();
     const scanDirectory = this.state.currentDirectory || this.state.directory;
-    if (this._disposed || !scanDirectory || this.state.loading) return;
+    if (this._disposed || !scanDirectory || this._authorizingDirectory || (append && this.state.loading)) return;
 
-    this.state.loading = true;
     const grid = this.container.querySelector('[data-container="grid"]');
-    if (!grid) {
-      this.state.loading = false;
-      return;
-    }
+    if (!grid) return;
+    this._listController?.abort();
+    const controller = new AbortController();
+    this._listController = controller;
+    this.state.loading = true;
 
     if (!append) {
       grid.innerHTML = '<div class="umb-loading">加载中...</div>';
@@ -809,10 +913,11 @@ class UnifiedMediaBrowser {
           offset: this.state.offset,
           limit: this.state.limit,
         }),
-        signal: this._fetchController.signal,
+        signal: controller.signal,
       });
 
       const data = await res.json();
+      if (controller.signal.aborted) return;
 
       if (data.success) {
         if (append) {
@@ -831,19 +936,25 @@ class UnifiedMediaBrowser {
         grid.innerHTML = `<div class="umb-empty">错误: ${escapeHtml(data.error || "未知")}</div>`;
       }
     } catch (err) {
-      if (this._disposed || err?.name === "AbortError") return;
+      if (controller.signal.aborted || err?.name === "AbortError") return;
       console.error("[UnifiedMediaBrowser] 加载失败:", err);
       grid.innerHTML = `<div class="umb-empty">加载失败</div>`;
     } finally {
-      this.state.loading = false;
+      if (this._listController === controller) {
+        this._listController = null;
+        this.state.loading = false;
+      }
     }
   }
 
   renderItems() {
+    this.clearThumbnailPreview();
     const grid = this.container.querySelector('[data-container="grid"]');
     if (!grid) return;
 
     grid.classList.toggle("list-mode", this.state.viewMode === "list");
+    const scaleBar = this.container.querySelector(".umb-preview-scale");
+    if (scaleBar) scaleBar.hidden = this.state.viewMode === "list";
 
     if (!this.state.items.length) {
       grid.innerHTML = '<div class="umb-empty">无文件</div>';
@@ -851,12 +962,12 @@ class UnifiedMediaBrowser {
     }
 
     if (this.state.viewMode === "list") {
-      // 省资源模式：此分支没有任何 <img>，因此浏览器不会发起缩略图请求。
-      grid.innerHTML = this.state.items.map(item => {
+      grid.innerHTML = this.state.items.map((item, index) => {
         const isSelected = this.state.selectedItems.has(item.id);
         return `
-          <div class="umb-list-row ${isSelected ? 'sel' : ''}" data-item-id="${encodeURIComponent(item.id)}">
+          <div class="umb-list-row ${isSelected ? 'sel' : ''}" data-item-id="${encodeURIComponent(item.id)}" data-item-index="${index}">
             <span class="umb-list-check">${isSelected ? '☑' : '☐'}</span>
+            <img class="umb-list-thumb" src="${thumbnailUrl(item.path, 96)}" width="40" height="40" loading="lazy" decoding="async" alt="">
             <span class="umb-list-kind">${item.type === 'video' ? 'VIDEO' : 'IMAGE'}</span>
             <span class="umb-list-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</span>
             <span class="umb-list-path" title="${escapeHtml(item.rel)}">${escapeHtml(item.rel)}</span>
@@ -867,13 +978,12 @@ class UnifiedMediaBrowser {
     } else {
       grid.innerHTML = this.state.items.map(item => {
         const isSelected = this.state.selectedItems.has(item.id);
-        const thumbUrl = `/unified_media_browser/thumbnail?path=${encodeURIComponent(item.path)}&size=256`;
         const typeIcon = item.type === "video" ? '<span class="umb-type-badge">🎬</span>' : '';
 
         return `
           <div class="umb-card ${isSelected ? 'sel' : ''}" data-item-id="${encodeURIComponent(item.id)}">
             <div class="umb-img-box">
-              <img class="umb-img" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
+              <img class="umb-img" src="${thumbnailUrl(item.path)}" loading="lazy" decoding="async" alt="${escapeHtml(item.name)}">
               ${typeIcon}
               <span class="umb-size-badge">${formatSize(item.size)}</span>
             </div>
@@ -914,6 +1024,59 @@ class UnifiedMediaBrowser {
     });
   }
 
+  clearThumbnailPreview() {
+    clearTimeout(this._hoverPreviewTimer);
+    this._timers.delete(this._hoverPreviewTimer);
+    this._hoverPreviewTimer = null;
+    this._hoverPreviewRow = null;
+    this._hoverPreview?.firstElementChild?.removeAttribute("src");
+    this._hoverPreview?.remove();
+    this._hoverPreview = null;
+  }
+
+  queueThumbnailPreview(row) {
+    if (row === this._hoverPreviewRow) return;
+    this.clearThumbnailPreview();
+    const item = this.state.items[Number(row.dataset.itemIndex)];
+    if (this.state.viewMode !== "list" || !item?.path) return;
+
+    this._hoverPreviewRow = row;
+    this._hoverPreviewTimer = this.schedule(() => {
+      this._hoverPreviewTimer = null;
+      if (!row.isConnected) return;
+      const pane = row.closest(".umb-main");
+      if (!pane?.clientHeight || !pane.clientWidth) return;
+      const paneRect = pane.getBoundingClientRect();
+      if (!paneRect.height) return;
+      const rowRect = row.getBoundingClientRect();
+      // Canvas zoom transforms screen coordinates, but CSS offsets are in widget pixels.
+      const scaleY = paneRect.height / pane.clientHeight;
+      const rowTop = (rowRect.top - paneRect.top) / scaleY;
+      const rowBottom = (rowRect.bottom - paneRect.top) / scaleY;
+      const gap = 8;
+      const width = Math.min(224, pane.clientWidth - 2 * gap);
+      const height = Math.min(236, pane.clientHeight - 2 * gap);
+      if (width <= 0 || height <= 0) return;
+      const top = rowBottom + height + 2 * gap <= pane.clientHeight
+        ? rowBottom + gap : Math.max(gap, Math.min(rowTop - height - gap, pane.clientHeight - height - gap));
+
+      const preview = document.createElement("div");
+      preview.className = "umb-hover-preview";
+      preview.setAttribute("aria-hidden", "true");
+      Object.assign(preview.style, { top: `${top}px`, width: `${width}px`, height: `${height}px` });
+      const image = document.createElement("img");
+      image.alt = "";
+      image.decoding = "async";
+      image.addEventListener("error", () => {
+        if (this._hoverPreview === preview) this.clearThumbnailPreview();
+      }, { once: true });
+      preview.append(image);
+      pane.append(preview);
+      this._hoverPreview = preview;
+      image.src = thumbnailUrl(item.path);
+    }, 180);
+  }
+
   renderSelected() {
     const container = this.container.querySelector('[data-container="selected"]');
     if (!container) return;
@@ -927,10 +1090,9 @@ class UnifiedMediaBrowser {
     }
 
     container.innerHTML = items.map(item => {
-      const thumbUrl = `/unified_media_browser/thumbnail?path=${encodeURIComponent(item.path)}&size=96`;
       return `
         <div class="umb-sel-item" data-id="${encodeURIComponent(item.id)}">
-          <img class="umb-sel-thumb" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
+          <img class="umb-sel-thumb" src="${thumbnailUrl(item.path, 96)}" loading="lazy" decoding="async" alt="${escapeHtml(item.name)}">
           <div class="umb-sel-info">
             <div class="umb-sel-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
             <div class="umb-sel-type">${escapeHtml(item.type)} • ${formatSize(item.size)}</div>

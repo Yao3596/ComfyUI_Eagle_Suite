@@ -12,10 +12,12 @@
 import { app } from "../../../scripts/app.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
 import { loadGalleryWhenVisible } from "./gallery_visibility.js";
-import { createLatestRequest, createSharedJsonReader, gridWindow } from "./danbooru_runtime.js";
+import { createLatestRequest, createSharedJsonReader, galleryImageSources, layoutGalleryPosts, uniqueGalleryPosts, visibleGalleryPosts } from "./danbooru_runtime.js";
 import { displayDanbooruTag } from "./danbooru_tag_format.js";
+import { normalizeGachaConfig, gachaRequest, createGachaControls, keepGachaTags, upgradeGachaWorkflow } from "./danbooru_gacha.js";
+import { createExclusionInput } from "./danbooru_exclusions.js";
 import { observeAnnotationProgress, annotationProgressView, annotationProgressBadge, createAnnotationProgressClock } from "./danbooru_progress.js";
-import { createApp, h, ref, reactive, computed, onMounted, onBeforeUnmount, watch } from "../lib/vue.esm-browser.js";
+import { createApp, h, ref, reactive, computed, nextTick, onMounted, onBeforeUnmount, watch } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -112,19 +114,8 @@ const PROMPT_KIND_LABELS = {
   environment: "环境", composition: "构图", lighting: "光照",
 };
 
-const GACHA_FACET_GROUPS = [
-  { key: "character", label: "人物锁定", prefixes: ["identity", "body", "hair", "face"] },
-  { key: "styling", label: "换装", prefixes: ["clothing"] },
-  { key: "expression", label: "面部表情", prefixes: ["expression"] },
-  { key: "pose", label: "身体姿态", prefixes: ["pose"] },
-  { key: "interaction", label: "动作交互", prefixes: ["action"], excludeKeys: ["action.self_contact", "action.intimate"] },
-  { key: "adult", label: "成人内容", keys: ["action.self_contact", "action.intimate"] },
-  { key: "world", label: "场景环境", prefixes: ["scene", "environment"] },
-  { key: "visual", label: "镜头画面", prefixes: ["camera", "lighting", "style"] },
-];
-
-const GACHA_MODE_LABELS = { auto: "自动", required: "必选", off: "禁用" };
-const GACHA_FACET_MODE_LABELS = { "": "自动", prefer: "偏好", required: "必选", off: "禁用" };
+const GachaControls = createGachaControls({ h });
+const ExclusionInput = createExclusionInput({ h, ref, watch, onBeforeUnmount });
 
 const TAG_MAJOR_GROUPS = [
   { key: "character", label: "人物" },
@@ -325,6 +316,9 @@ function normalizeTagItem(value, defaults = {}) {
     nsfw: normalizeNsfwTriState(Object.prototype.hasOwnProperty.call(raw, "nsfw") ? raw.nsfw : defaults.nsfw),
     facets: Array.isArray(raw.facets) ? raw.facets.slice() : [],
     facet_labels: raw.facet_labels || {},
+    pinned: raw.pinned === true,
+    trait_slot: typeof raw.trait_slot === "string" ? raw.trait_slot : "",
+    trait_slots: Array.isArray(raw.trait_slots) ? raw.trait_slots.filter(value => typeof value === "string") : [],
     source: raw.source || defaults.source || "manual",
     // Weight is intentionally not clamped. Advanced prompt syntaxes may use
     // values outside the usual -2..2 range; only reject non-finite values.
@@ -511,6 +505,7 @@ const TagSearchPanel = {
     const results = ref([]);
     const keywords = ref([]);
     const searchSummary = ref("");
+    const searchElapsed = ref(null);
     const selected = ref([]);
     const related = ref([]);
     const relatedLoading = ref(false);
@@ -526,8 +521,10 @@ const TagSearchPanel = {
     async function doSearch() {
       if (!query.value.trim()) return;
       const request=searchRequests.begin();
+      const startedAt = performance.now();
       loading.value = true;
       errorMsg.value = "";
+      searchElapsed.value = null;
 
       try {
         const res = await fetch("/danbooru_search/search", {
@@ -553,6 +550,7 @@ const TagSearchPanel = {
             ? `；向量 ${source.semantic}${source.semantic_rows ? ` ${Number(source.semantic_rows).toLocaleString()} 条` : ""}`
             : "";
           searchSummary.value = `检索来源：精确 ${source.direct || "未知"}${semanticText}`;
+          searchElapsed.value = Math.round(performance.now() - startedAt);
         } else {
           errorMsg.value = data.error || "搜索失败";
           results.value = [];
@@ -695,11 +693,12 @@ const TagSearchPanel = {
         h("div", { class: "dbs-search-box" }, [
           h("textarea", {
             class: "dbs-input",
+            "aria-label": "标签搜索词",
             placeholder: "本地标签库查词（中/英文），例如：一个在雨中奔跑的少女",
             value: query.value,
             onInput: e => { query.value = e.target.value; },
             onKeydown: e => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 doSearch();
               }
@@ -709,12 +708,14 @@ const TagSearchPanel = {
           h("div", { class: "dbs-toolbar" }, [
             h("select", {
               class: "dbs-select",
+              "aria-label": "标签搜索方式",
               value: mode.value,
               onChange: e => { mode.value = e.target.value; },
             }, MODE_OPTIONS.map(o => h("option", { value: o.value }, o.label))),
 
             h("select", {
               class: "dbs-select",
+              "aria-label": "标签搜索类别",
               value: category.value,
               onChange: e => { category.value = e.target.value; },
             }, CATEGORY_OPTIONS.map(o => h("option", { value: o.value }, o.label))),
@@ -730,23 +731,27 @@ const TagSearchPanel = {
 
             h("button", {
               class: "dbs-btn primary",
+              disabled: !query.value.trim(),
               onClick: doSearch,
             }, loading.value ? "搜索中…" : "🔍 搜索"),
           ]),
 
-          keywords.value.length > 0
-            ? h("div", { class: "dbs-keywords" }, "分词: " + keywords.value.join(" / "))
-            : null,
-          searchSummary.value ? h("div", { class: "dbs-keywords" }, searchSummary.value) : null,
+          searchElapsed.value !== null ? h("div", {
+            class: "dbs-search-meta", role: "status",
+            title: [searchSummary.value, ...keywords.value].filter(Boolean).join("\n"),
+          }, [
+            h("span", { class: "dbs-search-terms" }, keywords.value.join(" / ")),
+            h("span", {}, `${results.value.length} 条 · ${searchElapsed.value < 1000 ? searchElapsed.value + " 毫秒" : (searchElapsed.value / 1000).toFixed(1) + " 秒"}`),
+          ]) : null,
         ]),
 
-        h("div", { class: "dbs-results" }, [
+        h("div", { class: "dbs-results", "aria-busy": loading.value }, [
           errorMsg.value
             ? h("div", { class: "dbs-error" }, errorMsg.value)
             : loading.value
             ? h("div", { class: "dbs-empty" }, "🔄 搜索中…")
             : results.value.length === 0
-            ? h("div", { class: "dbs-empty" }, "输入描述并回车搜索")
+            ? h("div", { class: "dbs-empty" }, searchElapsed.value === null ? "输入描述并回车搜索" : "未找到匹配标签")
             : h("div", { class: "dbs-table" }, results.value.map(r => {
                 return h("div", {
                   class: ["dbs-row", selectedTags.value[r.tag] ? "selected" : ""],
@@ -1078,7 +1083,7 @@ const GalleryPanel = {
     const posts = ref([]);
     const loading = ref(false);
     const loadingMore = ref(false);
-    const hasMore = ref(true);
+    const hasMore = ref(false);
     const errorMsg = ref("");
     const selected = reactive(new Set());
     const selectedPosts = ref([]);
@@ -1097,6 +1102,10 @@ const GalleryPanel = {
     const galleryRequests=createLatestRequest();
     const poolRequests=createLatestRequest();
     const gridMetrics=reactive({width:0,height:400,scrollTop:0});
+    const galleryLayout = computed(() => layoutGalleryPosts(posts.value, gridMetrics.width));
+    const seenPosts = new Set();
+    let activeQuery;
+    let skippedPages = 0;
     let gridObserver=null,stopVisibleGalleryLoad=null,galleryAlive=true;
     function measureGrid() {
       const element=gridRef.value;
@@ -1132,6 +1141,7 @@ const GalleryPanel = {
         loadingMore.value = true;
       }
       errorMsg.value = "";
+      let skipEmptyPage = false;
 
       try {
         const res = await fetch("/danbooru_search/api/posts", {
@@ -1139,13 +1149,9 @@ const GalleryPanel = {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            tags: tags.value,
+            ...activeQuery,
             page: pageNum,
             limit: pageLimit.value,
-            rating_filter: ratingFilter.value,
-            sort_order: sortOrder.value,
-            min_score: Math.max(0, Number(minScore.value) || 0),
-            min_favorites: Math.max(0, Number(minFavorites.value) || 0),
           }),
         });
 
@@ -1153,18 +1159,18 @@ const GalleryPanel = {
         if(!request.isCurrent())return;
 
         if (data.success) {
-          const incoming = data.posts || [];
-          if (replace) {
-            posts.value = incoming;
-          } else {
-            // 去重追加
-            const existIds = new Set(posts.value.map(p => String(p.id)));
-            const merged = incoming.filter(p => !existIds.has(String(p.id)));
-            posts.value = posts.value.concat(merged);
-          }
+          const incoming = Array.isArray(data.posts) ? data.posts : [];
+          if (replace) seenPosts.clear();
+          const uniquePosts = uniqueGalleryPosts(incoming, seenPosts);
+          posts.value = replace ? uniquePosts : posts.value.concat(uniquePosts);
           hasMore.value = typeof data.has_more === "boolean"
             ? data.has_more
             : incoming.length >= pageLimit.value;
+          // A remote page may contain only hidden or previously seen results.
+          // Try a few more pages without creating an endless request chain.
+          if (uniquePosts.length) skippedPages = 0;
+          skipEmptyPage = hasMore.value && !uniquePosts.length && skippedPages < 2;
+          if (skipEmptyPage) skippedPages++;
         } else {
           errorMsg.value = data.error || "搜索失败";
           if (replace) posts.value = [];
@@ -1179,12 +1185,21 @@ const GalleryPanel = {
         if(request.isCurrent()) {
           loading.value = false;
           loadingMore.value = false;
+          if (skipEmptyPage) nextTick(() => { if (request.isCurrent()) loadMore(); });
         }
       }
     }
 
     function doSearch() {
+      activeQuery = {
+        tags: tags.value,
+        rating_filter: ratingFilter.value,
+        sort_order: sortOrder.value,
+        min_score: Math.max(0, Number(minScore.value) || 0),
+        min_favorites: Math.max(0, Number(minFavorites.value) || 0),
+      };
       page.value = 1;
+      skippedPages = 0;
       hasMore.value = true;
       fetchPage(1, true);
     }
@@ -1245,6 +1260,7 @@ const GalleryPanel = {
           file_url: post.file_url,
           large_file_url: post.large_file_url,
           preview_file_url: post.preview_file_url,
+          gallery_preview_url: post.gallery_preview_url,
           tags: flattenEffectiveTags(post),
           tag_groups: getEffectiveTags(post),
           rating: post.rating,
@@ -1331,7 +1347,8 @@ const GalleryPanel = {
     });
 
     return () => {
-      const viewport=gridWindow({count:errorMsg.value?0:posts.value.length,...gridMetrics});
+      const layout = galleryLayout.value;
+      const visiblePosts = visibleGalleryPosts(layout, gridMetrics.scrollTop, gridMetrics.height);
       return h("div", { class: "dbg-panel" }, [
         h("div", { class: "dbg-search-bar" }, [
           h("input", {
@@ -1395,22 +1412,24 @@ const GalleryPanel = {
           ref: gridRef,
           onScroll: onScroll,
         }, [
-          posts.value.length&&viewport.top ? h("div",{class:"dbg-spacer",style:{height:viewport.top+"px"},"aria-hidden":"true"}) : null,
           errorMsg.value
             ? h("div", { class: "dbg-error" }, errorMsg.value)
             : loading.value && posts.value.length === 0
             ? h("div", { class: "dbg-loading" }, "🔄 加载中…")
             : posts.value.length === 0
-            ? h("div", { class: "dbg-empty" }, "输入标签搜索 Danbooru 图库")
-            : h("div",{class:"dbg-window",style:{gridTemplateColumns:`repeat(${viewport.columns},minmax(0,1fr))`}},posts.value.slice(viewport.start,viewport.end).map(post => {
+            ? h("div", { class: "dbg-empty" }, hasMore.value ? "本页没有新增图片" : "输入标签搜索 Danbooru 图库")
+            : h("div", { class: "dbg-window", style: { height: layout.height + "px" } },
+              visiblePosts.map(({ post, top, left, height, index }) => {
                 const id = String(post.id);
                 const isSelected = selected.has(id);
                 const edited = isPostEdited(post);
+                const sources = galleryImageSources(post).map(proxiedImageUrl);
 
                 return h("div", {
                   class: ["dbg-card", isSelected ? "selected" : ""],
                   "data-post-id":id,
-                  key: id,
+                  key: post.id == null ? "index-" + index : "post-" + id,
+                  style: { top: top + "px", left: left + "px", height: height + "px", width: layout.cardWidth + "px" },
                   onClick: () => toggleSelect(post),
                   onContextmenu: e => { e.preventDefault(); e.stopPropagation(); openDetail(post, e); },
                 }, [
@@ -1419,13 +1438,15 @@ const GalleryPanel = {
                   h("div", { class: "dbg-img-box" }, [
                     h("img", {
                       class: "dbg-img",
-                      src: proxiedImageUrl(post.preview_file_url || post.large_file_url),
+                      src: sources[0],
+                      alt: "Danbooru #" + id,
+                      decoding: "async",
                       loading: lazyLoadImages.value ? "lazy" : "eager",
                       onError: e => {
-                        if (!e.target._errFixed) {
-                          e.target._errFixed = true;
-                          e.target.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='150'%3E%3Crect fill='%23333'/%3E%3Ctext x='75' y='80' text-anchor='middle' fill='%23666' font-size='12'%3E加载失败%3C/text%3E%3C/svg%3E";
-                        }
+                        const image = e.currentTarget;
+                        const previous = sources.indexOf(image.getAttribute("src"));
+                        if (previous < 0) return;
+                        image.src = sources[previous + 1] || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='150' height='150'%3E%3Crect fill='%23333'/%3E%3Ctext x='75' y='80' text-anchor='middle' fill='%23666' font-size='12'%3E加载失败%3C/text%3E%3C/svg%3E";
                       },
                     }),
                     // 悬浮编辑按钮
@@ -1452,12 +1473,12 @@ const GalleryPanel = {
                   isSelected ? h("div", { class: "dbg-check" }) : null,
                 ]);
               })),
-          posts.value.length&&viewport.bottom ? h("div",{class:"dbg-spacer",style:{height:viewport.bottom+"px"},"aria-hidden":"true"}) : null,
-
           // 底部加载提示
-          posts.value.length > 0
+          !loading.value && (posts.value.length > 0 || hasMore.value)
             ? h("div", { class: "dbg-load-more" },
-                loadingMore.value ? "🔄 加载更多…" : (hasMore.value ? "" : "— 没有更多了 —"))
+                loadingMore.value ? "🔄 加载更多…" : (hasMore.value
+                  ? h("button", { class: "dbs-btn small", onClick: loadMore }, "加载更多")
+                  : "— 没有更多了 —"))
             : null,
         ]),
 
@@ -1484,6 +1505,7 @@ const GalleryPanel = {
 // keydown arrives too late in Nodes 2.0, so only the most recently selected
 // tag strip may claim the shortcut during the window capture phase.
 let activeTagDeleteOwner = null;
+let tagInspectorSequence = 0;
 
 function shouldConsumeTagDelete(event, selectionCount, owner, region) {
   if (!region?.isConnected || owner !== region || !selectionCount) return false;
@@ -1507,6 +1529,7 @@ const TagEditor = {
     tags: Array, collapsed: Boolean, onChange: Function, onAdd: Function,
     onToggleCollapse: Function, onGacha: Function, onClearGacha: Function,
     onOpenSettings: Function, gachaName: String, gachaLoading: Boolean,
+    gachaBackendReady: Boolean, gachaCompatibilityMessage: String,
     autoGacha: Boolean, onAutoGacha: Function, onClearAll: Function,
     reverseEnabled: Boolean, onReverseToggle: Function,
     onEnrichSelected: Function, enrichmentBusy: Boolean, enrichmentStatus: String,
@@ -1514,8 +1537,11 @@ const TagEditor = {
   },
   setup(props) {
     const input = ref("");
-    const editingIndex = ref(-1);
-    const hoverIndex = ref(-1);
+    const inspectorOpen = ref(false);
+    const inspectedKey = ref("");
+    const inspectorToggle = ref(null);
+    const inspectorClose = ref(null);
+    const inspectorId = "dbte-inspector-" + ++tagInspectorSequence;
     const dragIndex = ref(-1);
     const dropIndex = ref(-1);
     const selectedKeys = ref(new Set());
@@ -1527,9 +1553,25 @@ const TagEditor = {
     const activeSub = ref("");
     function itemKey(item) { return String(item?.tag || "") + "\u0000" + String(item?.source || ""); }
     function setSelected(keys) { selectedKeys.value = new Set(keys); }
+    function showInspector(item) {
+      if (item) inspectedKey.value = itemKey(item);
+      inspectorOpen.value = true;
+      nextTick(() => inspectorClose.value?.focus({ preventScroll: true }));
+    }
+    function hideInspector() {
+      inspectorOpen.value = false;
+      nextTick(() => (inspectorToggle.value || listElement.value)?.focus({ preventScroll: true }));
+    }
+    watch(() => props.tags?.length || 0, count => {
+      if (!count) {
+        inspectorOpen.value = false;
+        inspectedKey.value = "";
+      }
+    });
     function selectChip(index, event) {
       const items = props.tags || [];
       const key = itemKey(items[index]);
+      inspectedKey.value = key;
       const next = new Set(selectedKeys.value);
       if (event.shiftKey && selectionAnchor.value >= 0) {
         if (!event.ctrlKey && !event.metaKey) next.clear();
@@ -1602,8 +1644,8 @@ const TagEditor = {
       emit((props.tags || []).filter(item => !selectedKeys.value.has(itemKey(item))));
       setSelected([]);
       activeTagDeleteOwner = null;
-      editingIndex.value = -1;
-      hoverIndex.value = -1;
+      inspectorOpen.value = false;
+      inspectedKey.value = "";
     }
     function releaseDeleteOwner(event) {
       if (activeTagDeleteOwner === listElement.value && !editorElement.value?.contains(event.target)) activeTagDeleteOwner = null;
@@ -1632,8 +1674,6 @@ const TagEditor = {
       const insertAt = Math.max(0, remaining.findIndex(item => itemKey(item) === targetKey));
       remaining.splice(insertAt, 0, ...moving);
       emit(remaining);
-      editingIndex.value = -1;
-      hoverIndex.value = Math.min(insertAt, remaining.length - 1);
     }
     function finishDrag() {
       dragIndex.value = -1;
@@ -1650,8 +1690,11 @@ const TagEditor = {
       const visibleEntries = grouped
         ? (majorGroup?.entries || []).filter(entry => !currentSub || entry.sub === currentSub)
         : (props.tags || []).map((item, index) => ({ item, index }));
-      const inspectorIndex = editingIndex.value >= 0 ? editingIndex.value : hoverIndex.value;
-      const inspectorItem = (props.tags || [])[inspectorIndex];
+      const items = props.tags || [];
+      const inspectedIndex = items.findIndex(item => itemKey(item) === inspectedKey.value);
+      const selectedIndex = items.findIndex(item => selectedKeys.value.has(itemKey(item)));
+      const inspectorIndex = inspectedIndex >= 0 ? inspectedIndex : Math.max(0, selectedIndex);
+      const inspectorItem = inspectorOpen.value ? items[inspectorIndex] : null;
       const inspectorCn = inspectorItem ? resolveTranslation(inspectorItem.tag, inspectorItem.translation) : "";
       const inspectorWeight = inspectorItem ? Number(inspectorItem.weight == null ? 1 : inspectorItem.weight) : 1;
       const inspectorWeightText = Number.isInteger(inspectorWeight) ? inspectorWeight.toFixed(1) : String(Math.round(inspectorWeight * 100) / 100);
@@ -1661,11 +1704,12 @@ const TagEditor = {
         h("span", { class: "dbte-spacer" }),
         h("button", { class: ["dbs-btn", props.collapsed ? "primary" : ""], onClick: props.onToggleCollapse }, props.collapsed ? "展开画廊" : "折叠画廊"),
         h("button", {
-          class: "dbs-btn gacha", disabled: props.gachaLoading || props.autoGacha, onClick: props.onGacha,
-          title: props.autoGacha ? "自动换卡由工作流执行时生成；关闭自动换卡后可手动抽取并编辑" : "手动抽取一组可编辑标签",
-        }, props.gachaLoading ? "匹配中…" : props.autoGacha ? "自动换卡已开启" : "🎴 抽取角色外内容"),
+          class: "dbs-btn gacha", disabled: props.gachaLoading || props.autoGacha || !props.gachaBackendReady, onClick: props.onGacha,
+          title: !props.gachaBackendReady ? props.gachaCompatibilityMessage : props.autoGacha ? "自动换卡由工作流执行时生成；关闭自动换卡后可手动抽取并编辑" : "手动抽取一组可编辑标签",
+        }, props.gachaLoading ? "匹配中…" : props.autoGacha ? "自动换卡已开启" : "🎴 抽取搭配"),
         h("label", { class: "dbte-auto", title: "开启后 ComfyUI 每次执行都会根据前置 character_tags 更换组合" }, [
-          h("input", { type: "checkbox", checked: !!props.autoGacha, onChange: e => props.onAutoGacha && props.onAutoGacha(e.target.checked) }),
+          h("input", { type: "checkbox", checked: !!props.autoGacha, disabled: !props.gachaBackendReady && !props.autoGacha,
+            onChange: e => props.onAutoGacha && props.onAutoGacha(e.target.checked) }),
           "每次执行换卡",
         ]),
         h("label", { class: "dbte-auto", title: "开启后每次执行使用已连接模型识别参考图并把中文描述映射为英文标签；可能调用外部 API" }, [
@@ -1690,13 +1734,20 @@ const TagEditor = {
           const weight = Number(item.weight == null ? 1 : item.weight);
           return Math.abs(weight - 1) < 0.0001 ? tag : "(" + tag + ":" + (Math.round(weight * 100) / 100) + ")";
         }).join(", ")).catch(() => {}) }, "复制全部") : null,
-        (props.tags || []).length ? h("button", { class: "dbs-btn small danger", onClick: props.onClearAll }, "清空") : null,
-        h("button", { class: "dbs-btn", title: "Danbooru / 抽卡模型设置", onClick: props.onOpenSettings }, "⚙"),
+        items.length ? h("button", { class: "dbs-btn small danger", onClick: props.onClearAll }, "清空") : null,
+        items.length ? h("button", {
+          type: "button", class: ["dbs-btn small dbte-inspector-toggle", inspectorItem ? "primary" : ""],
+          ref: inspectorToggle, "aria-expanded": !!inspectorItem,
+          "aria-controls": inspectorItem ? inspectorId : undefined,
+          title: inspectorItem ? "向右收起标签详情" : "展开标签详情，也可右键标签直接打开",
+          onClick: () => inspectorItem ? hideInspector() : showInspector(),
+        }, ["标签详情 ", h("span", { "aria-hidden": "true" }, inspectorItem ? "›" : "‹")]) : null,
+        h("button", { class: "dbs-btn", title: "Danbooru / 模型连接设置", onClick: props.onOpenSettings }, "⚙"),
       ]),
       h("div", { class: ["dbte-body", inspectorItem ? "has-inspector" : ""] }, [
       h("div", { class: "dbte-tags-pane" }, [
       h("div", { class: "dbte-add" }, [
-        h("span", { class: "dbte-tip" }, "character_tags 固定角色特征优先合并，不被抽卡改写"),
+        h("span", { class: "dbte-tip" }, "角色默认固定；可在随机搭配页启用外貌变化"),
         h("input", { class: "dbs-input-line", placeholder: "手动添加标签，逗号分隔", value: input.value,
           onInput: e => { input.value = e.target.value; }, onKeydown: e => { if (e.key === "Enter") addManual(); } }),
         h("button", { class: "dbs-btn", onClick: addManual }, "+ 添加"),
@@ -1731,10 +1782,9 @@ const TagEditor = {
           key: (item.tag || "tag") + "-" + index,
           "data-tag-key": key,
           draggable: true,
-          title: "空白处拖框多选；Ctrl/Shift 追加；拖动任一已选标签可整组移动",
+          title: "右键打开标签详情。空白处拖框多选，Ctrl/Shift 追加，拖动可整组移动。",
           onPointerdown: e => { listElement.value?.focus?.({ preventScroll: true }); selectChip(index, e); },
-          onMouseenter: () => { if (editingIndex.value < 0) hoverIndex.value = index; },
-          onContextmenu: e => { e.preventDefault(); e.stopPropagation(); editingIndex.value = editingIndex.value === index ? -1 : index; },
+          onContextmenu: e => { e.preventDefault(); e.stopPropagation(); showInspector(item); },
           onDblclick: () => updateAt(index, { enabled: item.enabled === false }),
           onDragstart: e => {
             e.stopPropagation();
@@ -1755,14 +1805,22 @@ const TagEditor = {
             danbooruUiSettings.tagDisplayLanguage === "bilingual" ? h("span", { class: "dbte-cn" }, cn || "未翻译") : null,
           ]),
           Math.abs(weight - 1) > 0.0001 ? h("span", { class: "dbte-weight-badge" }, weightText) : null,
+          item.pinned ? h("span", { class: "dbte-trait-badge", title: "抽卡时锁定此特征" }, "🔒") : null,
         ]);
       }).concat(marquee.value ? [h("div", { class: "dbte-marquee", style: { left: marquee.value.x + "px", top: marquee.value.y + "px", width: marquee.value.w + "px", height: marquee.value.h + "px" } })] : []) : [h("div", { class: "dbte-empty" }, (props.tags || []).length ? "当前分类暂无标签" : "从语义搜索、图片详情高亮或角色抽卡加入标签")]),
       ]),
-      inspectorItem ? h("div", { class: ["dbte-inspector", editingIndex.value >= 0 ? "pinned" : ""] }, [
+      inspectorItem ? h("section", { class: "dbte-inspector", id: inspectorId, "aria-label": "标签详情" }, [
         h("div", { class: "dbte-pop-head" }, [
           h("strong", { title: inspectorItem.tag }, displayDanbooruTag(inspectorItem.tag)),
           h("span", { class: "dbte-source" }, "来源: " + (inspectorItem.source || "manual")),
-          editingIndex.value >= 0 ? h("button", { class: "dbte-toggle", onClick: () => { editingIndex.value = -1; } }, "取消固定") : h("span", { class: "dbte-source" }, "右键标签可固定"),
+          h("button", { class: "dbte-toggle dbte-trait-lock", "aria-pressed": !!inspectorItem.pinned,
+            title: "抽卡时保留此标签，角色变化也不替换同槽特征",
+            onClick: () => updateAt(inspectorIndex, { pinned: !inspectorItem.pinned }) }, inspectorItem.pinned ? "解除锁定" : "锁定特征"),
+          h("button", {
+            type: "button", class: "dbte-toggle dbte-inspector-close", ref: inspectorClose,
+            "aria-label": "收起标签详情", title: "向右收起",
+            onClick: hideInspector,
+          }, "›"),
         ]),
         h("div", { class: "dbte-pop-row" }, [
           h("label", {}, ["用途 ", h("select", { class: "dbte-kind-select", value: inspectorItem.kind || "general", onChange: e => updateAt(inspectorIndex, { kind: e.target.value, kind_manual: true }) },
@@ -1790,7 +1848,7 @@ const TagEditor = {
           h("button", { class: "dbte-toggle", onClick: () => navigator.clipboard?.writeText(displayDanbooruTag(inspectorItem.tag)).catch(() => {}) }, "复制"),
           h("button", { class: "dbte-toggle", onClick: () => updateAt(inspectorIndex, { weight: 1 }) }, "重置权重"),
           h("span", { class: "dbte-drag-note" }, "⠿ 直接拖动上方标签排序"),
-          h("button", { class: "dbte-remove", onClick: () => { removeAt(inspectorIndex); editingIndex.value = -1; hoverIndex.value = -1; } }, "删除"),
+          h("button", { class: "dbte-remove", onClick: () => { removeAt(inspectorIndex); hideInspector(); } }, "删除"),
         ]),
       ]) : null,
       ]),
@@ -1912,7 +1970,7 @@ const SelectionBar = {
           return h("div", { class: "dbsb-item", key: sel.id }, [
             h("img", {
               class: "dbsb-thumb",
-              src: proxiedImageUrl(sel.preview_file_url || sel.large_file_url),
+              src: proxiedImageUrl(galleryImageSources(sel)[0]),
             }),
             h("span", { class: "dbsb-name" }, "#" + sel.id),
             h("button", {
@@ -2243,10 +2301,8 @@ const TagLibraryPanel = {
           ? `本地标签 ${data.status.total || 0} 条 · 中文译名 ${data.status.translated || 0} 条 · 已生效注释 ${data.status.annotations?.approved || 0} 条`
           : "正在读取本地标签库…"),
         h("p", {class:"dbs-setting-desc"}, "中文注释保存后自动生效，无需逐条审核。遇到不准确的内容，可在使用标签时修订，或在下方查找并纠正；人工修订优先保留。"),
+        h("p", {class:"dbs-setting-desc dbs-background-unlimited"}, "连续处理全部待补全标签，运行总量不限；每批保存后自动继续，直到完成或手动暂停。"),
         h("div", {class:"dbs-setting-checks"}, [
-          h("label", {}, ["翻译单批 ",h("input", {type:"number",min:1,max:50,step:1,value:batch.value,disabled:!!backgroundRunning,
-            style:{width:"80px"},onInput:event=>{batch.value=libraryBatchSize(event.target.value);},
-            onChange:()=>{try {saveBatch();} catch(e) {error.value=e.message;}}})]),
           backgroundRunning ? h("button", {class:"dbs-btn danger",disabled:busy.value || background.status==="pausing",onClick:pauseBackground},
             background.status==="pausing" ? "等待当前批次结束后暂停" : "暂停后台补全") :
             h("button", {class:"dbs-btn primary",disabled:busy.value || !!data?.job?.running,
@@ -2254,11 +2310,21 @@ const TagLibraryPanel = {
               background?.can_resume || background?.needs_reattach || ["paused","needs_resume","error"].includes(background?.status) && background?.job_id ? "继续后台补全" : "开始后台连续补全"),
           h("button", {class:"dbs-btn",onClick:()=>refresh()}, "刷新状态"),
         ]),
+        h("details", {class:"dbs-background-request-options"}, [
+          h("summary", {}, "高级请求设置"),
+          h("label", {}, ["单次请求上限 ",h("input", {type:"number","aria-label":"单次请求上限",min:1,max:50,step:1,value:batch.value,disabled:!!backgroundRunning,
+            style:{width:"80px"},onInput:event=>{batch.value=libraryBatchSize(event.target.value);},
+            onChange:()=>{try {saveBatch();} catch(e) {error.value=e.message;}}})]),
+          h("p", {class:"dbs-setting-desc"}, "仅控制一次发给模型的标签数量，不限制总量。格式错误时自动缩小批次，网络问题会延迟重试。连接或配置错误会明确提示。"),
+        ]),
         background ? h("div", {class:"dbs-status-card","data-background-status":background.status,role:"status"}, [
           h("strong", {}, `后台中文注释 · ${{idle:"尚未开始",queued:"等待模型",running:"运行中",retrying:"正在退避重试",pausing:"准备暂停",paused:"已暂停",needs_resume:"等待重新挂接模型",completed:"已完成",error:"已停止"}[background.status] || background.status}`),
           h("strong", {class:"dbs-background-total"}, `整体进度 ${backgroundProgress.percentText} · 已处理 ${backgroundProgress.processed} / ${backgroundProgress.total || "统计中"} · 已保存 ${backgroundProgress.saved}`),
           h("progress", {max:Math.max(1,Number(background.total)||1),value:Math.max(0,Number(background.processed)||0),"aria-label":"后台补全进度"}),
           h("span", {class:"dbs-background-stage"}, `${backgroundProgress.batchText} · ${backgroundProgress.phaseText} · ${backgroundProgress.elapsedText}`),
+          backgroundProgress.batchSizeText ? h("span", {class:"dbs-background-batch-size"}, backgroundProgress.batchSizeText) : null,
+          backgroundProgress.retryText ? h("strong", {class:"dbs-background-retry"}, backgroundProgress.retryText) : null,
+          backgroundProgress.errorFieldText ? h("span", {class:"dbs-background-error-field"}, backgroundProgress.errorFieldText) : null,
           backgroundProgress.active ? h("progress", {class:"dbs-background-activity","aria-label":"当前批次活动"}) : null,
           backgroundProgress.active ? h("small", {}, "本批完成后计入整体进度；活动条不表示精确完成比例。") : null,
           backgroundProgress.previousBatchText ? h("span", {}, backgroundProgress.previousBatchText) : null,
@@ -2334,7 +2400,7 @@ const SettingsDialog = {
     node: { type: Object, required: true },
   },
   setup(props) {
-    const activeTab = ref(props.initialTab || "general");
+    const activeTab = ref(props.initialTab === "gacha" ? "models" : (props.initialTab || "general"));
     const tagDisplayLanguage = ref("bilingual");
     const groupOutputTags = ref(false);
     const includeSelectedImageTags = ref(true);
@@ -2364,20 +2430,7 @@ const SettingsDialog = {
     const semanticLibraryMinPostCount = ref(100);
     const semanticTestStatus = ref("");
     const testingSemantic = ref(false);
-    const gachaProvider = ref("database");
-    const gachaCounts = ref({ outfit: 2, action: 2, expression: 1, scene: 2, environment: 2, composition: 1, lighting: 1 });
-    const gachaFacetCounts = ref({});
-    const gachaAllocationMode = ref("smart");
-    const gachaDensity = ref("balanced");
-    const gachaCategoryModes = ref(Object.fromEntries(Object.keys(PROMPT_KIND_LABELS).map(key => [key, "auto"])));
-    const gachaFacetModes = ref({});
-    const gachaModelPlanning = ref(true);
-    const selectedGachaFacetGroups = ref(["styling"]);
     const libraryModelProvider = ref("comfyui_model");
-    const gachaAvoidDuplicates = ref(true);
-    const gachaSeed = ref(-1);
-    const gachaOnlineQuery = ref("");
-    const gachaMinPostCount = ref(5000);
     const gachaApiProfile = ref("");
     const gachaLocalUrl = ref("http://127.0.0.1:11434/v1");
     const gachaLocalModel = ref("");
@@ -2420,7 +2473,7 @@ const SettingsDialog = {
 
     const tabs = [
       ["general", "通用"], ["connection", "Danbooru 连接"], ["search", "搜索与匹配"],
-      ["data", "标签数据"], ["gacha", "抽卡"], ["models", "模型"], ["workspace", "工作区与性能"],
+      ["data", "标签数据"], ["models", "模型"], ["workspace", "工作区与性能"],
     ];
 
     function applySettings(s) {
@@ -2452,22 +2505,7 @@ const SettingsDialog = {
       semanticLibraryLimit.value = Number(s.semantic_library_limit || 60000);
       semanticLibraryMinPostCount.value = Number(s.semantic_library_min_post_count ?? 100);
       enableModelCalls.value = s.enable_model_calls === true;
-      gachaProvider.value = s.gacha_provider || "database";
-      gachaCounts.value = { ...gachaCounts.value, ...(s.gacha_category_counts || {}) };
-      gachaFacetCounts.value = { ...(s.gacha_facet_counts || {}) };
-      gachaAllocationMode.value = s.gacha_allocation_mode || "smart";
-      gachaDensity.value = s.gacha_density || "balanced";
-      gachaCategoryModes.value = { ...gachaCategoryModes.value, ...(s.gacha_category_modes || {}) };
-      gachaFacetModes.value = { ...(s.gacha_facet_modes || {}) };
-      selectedGachaFacetGroups.value = Array.isArray(s.gacha_facet_group_preferences)
-        ? [...new Set(s.gacha_facet_group_preferences.filter(key => GACHA_FACET_GROUPS.some(group => group.key === key)))]
-        : ["styling"];
-      gachaModelPlanning.value = s.gacha_model_planning !== false;
       libraryModelProvider.value = s.library_model_provider || "comfyui_model";
-      gachaAvoidDuplicates.value = s.gacha_avoid_duplicates !== false;
-      gachaSeed.value = Number(s.gacha_seed ?? -1);
-      gachaOnlineQuery.value = s.gacha_online_query || "";
-      gachaMinPostCount.value = Number(s.gacha_min_post_count || 5000);
       gachaApiProfile.value = s.gacha_api_profile || "";
       gachaLocalUrl.value = s.gacha_local_url || "http://127.0.0.1:11434/v1";
       gachaLocalModel.value = s.gacha_local_model || "";
@@ -2501,15 +2539,8 @@ const SettingsDialog = {
         semantic_use_library: semanticUseLibrary.value,
         semantic_library_limit: semanticLibraryLimit.value,
         semantic_library_min_post_count: semanticLibraryMinPostCount.value,
-        enable_model_calls: enableModelCalls.value, gacha_provider: gachaProvider.value,
-        gacha_category_counts: gachaCounts.value, gacha_avoid_duplicates: gachaAvoidDuplicates.value,
-        gacha_facet_counts: gachaFacetCounts.value, library_model_provider: libraryModelProvider.value,
-        gacha_allocation_mode: gachaAllocationMode.value, gacha_density: gachaDensity.value,
-        gacha_category_modes: gachaCategoryModes.value, gacha_facet_modes: gachaFacetModes.value,
-        gacha_facet_group_preferences: selectedGachaFacetGroups.value,
-        gacha_model_planning: gachaModelPlanning.value,
-        gacha_seed: gachaSeed.value, gacha_online_query: gachaOnlineQuery.value,
-        gacha_min_post_count: gachaMinPostCount.value, gacha_api_profile: gachaApiProfile.value,
+        enable_model_calls: enableModelCalls.value, library_model_provider: libraryModelProvider.value,
+        gacha_api_profile: gachaApiProfile.value,
         gacha_local_url: gachaLocalUrl.value, gacha_local_model: gachaLocalModel.value,
         gacha_comfy_model: gachaComfyModel.value, gacha_comfy_device: gachaComfyDevice.value,
         gacha_comfy_dtype: gachaComfyDtype.value, exclusive_model_memory: exclusiveModelMemory.value,
@@ -2658,37 +2689,6 @@ const SettingsDialog = {
       event.target.value = "";
     }
 
-    function cycleGachaCategory(kind) {
-      const current = gachaCategoryModes.value[kind] || "auto";
-      const next = current === "auto" ? "required" : current === "required" ? "off" : "auto";
-      gachaCategoryModes.value = { ...gachaCategoryModes.value, [kind]: next };
-    }
-
-    function cycleGachaFacet(key) {
-      const current = gachaFacetModes.value[key] || "";
-      const next = current === "" ? "prefer" : current === "prefer" ? "required" : current === "required" ? "off" : "";
-      const updated = { ...gachaFacetModes.value };
-      if (next) updated[key] = next;
-      else delete updated[key];
-      gachaFacetModes.value = updated;
-    }
-
-    function facetsForGroup(groupKey) {
-      const group = GACHA_FACET_GROUPS.find(item => item.key === groupKey) || GACHA_FACET_GROUPS[0];
-      return Object.entries(libraryFacetLabels).filter(([key]) => {
-        if (Array.isArray(group.keys)) return group.keys.includes(key);
-        const matches = (group.prefixes || []).includes(String(key).split(".", 1)[0]);
-        return matches && !(group.excludeKeys || []).includes(key);
-      });
-    }
-
-    function toggleGachaFacetGroup(groupKey) {
-      const current = selectedGachaFacetGroups.value;
-      selectedGachaFacetGroups.value = current.includes(groupKey)
-        ? current.filter(key => key !== groupKey)
-        : [...current, groupKey];
-    }
-
     watch(() => props.visible, (visible) => {
       if (visible) loadSettings();
     }, { immediate: true });
@@ -2767,83 +2767,6 @@ const SettingsDialog = {
           semanticTestStatus.value ? h("p", { class: "dbs-setting-desc", role: "status" }, semanticTestStatus.value) : null,
         ], "检测会验证模型能否产生有限、归一化的中英文文本向量，并显示维度与跨语言相似度；不会在检测时重建完整标签索引。纯 CLIP/T5 通常不兼容 SentenceTransformer。"),
       ];
-      else if (activeTab.value === "gacha") panel = [
-        section("智能组合规划", [
-          row("分配方式", select(gachaAllocationMode.value, v => { gachaAllocationMode.value = v; }, [
-            ["smart", "智能自适应（推荐）"], ["exact", "高级精确数量"],
-          ]), gachaAllocationMode.value === "smart" ? "每次按语境与密度在范围内动态分配，不机械凑满每个分类" : "用于严格复现旧工作流或专项数据测试"),
-          gachaAllocationMode.value === "smart" ? row("提示词密度", select(gachaDensity.value, v => { gachaDensity.value = v; }, [
-            ["compact", "精简 · 约 4–6 个"], ["balanced", "均衡 · 约 7–10 个"], ["rich", "丰富 · 约 11–15 个"],
-          ]), "这是复杂度范围，不是强制精确数量") : null,
-          gachaAllocationMode.value === "smart" ? h("div", { class: "dbs-gacha-intent" }, [
-            h("div", { class: "dbs-gacha-intent-head" }, [h("strong", {}, "大类意图"), h("small", {}, "点击循环：自动 → 必选 → 禁用")]),
-            h("div", { class: "dbs-gacha-mode-grid" }, Object.entries(PROMPT_KIND_LABELS).map(([kind, label]) => {
-              const mode = gachaCategoryModes.value[kind] || "auto";
-              return h("button", { class: ["dbs-gacha-mode", "mode-" + mode], onClick: () => cycleGachaCategory(kind) }, [
-                h("span", {}, label), h("small", {}, GACHA_MODE_LABELS[mode] || "自动"),
-              ]);
-            })),
-          ]) : null,
-          gachaAllocationMode.value === "smart" ? row("生成式模型参与规划", h("input", { type: "checkbox", checked: gachaModelPlanning.value, onChange: e => { gachaModelPlanning.value = e.target.checked; } }), "仅在总开关、enable_language_model 与左侧模型端口同时启用时使用；优先级 local_model > clip > api_config，clip 需生成型 CLIP（Qwen3-VL等）；语义向量模型仍只负责检索") : null,
-        ], "规则规划器会根据人物描述、画面密度、必选/禁用类别计算动态范围；生成式模型可进一步处理服装、动作、场景和镜头之间的兼容性。"),
-        gachaAllocationMode.value === "smart" ? section("细分类偏好", [
-          h("div", { class: "dbs-gacha-facet-tabs" }, GACHA_FACET_GROUPS.map(group => h("button", {
-            class: selectedGachaFacetGroups.value.includes(group.key) ? "active" : "",
-            onClick: () => { toggleGachaFacetGroup(group.key); },
-          }, (selectedGachaFacetGroups.value.includes(group.key) ? "✓ " : "") + group.label))),
-          selectedGachaFacetGroups.value.length
-            ? h("div", { class: "dbs-gacha-facet-blocks" }, selectedGachaFacetGroups.value.map(groupKey => {
-                const group = GACHA_FACET_GROUPS.find(item => item.key === groupKey);
-                const facets = facetsForGroup(groupKey);
-                return h("div", { class: "dbs-gacha-facet-block", key: groupKey }, [
-                  h("div", { class: "dbs-gacha-facet-group-title" }, group?.label || groupKey),
-                  h("div", { class: "dbs-gacha-facet-grid" }, facets.length
-                    ? facets.map(([key, label]) => {
-                        const mode = gachaFacetModes.value[key] || "";
-                        const shortLabel = String(label).split("/").slice(1).join("/") || label;
-                        return h("button", { class: ["dbs-gacha-facet", mode ? "mode-" + mode : ""], onClick: () => cycleGachaFacet(key), title: label }, [
-                          h("span", {}, shortLabel), h("small", {}, GACHA_FACET_MODE_LABELS[mode]),
-                        ]);
-                      })
-                    : [h("span", { class: "dbs-settings-note" }, "该组尚无已审核细分类；完成词库分类审核后会自动出现。")]),
-                ]);
-              }))
-            : h("div", { class: "dbs-settings-note", style: "padding:10px 12px" }, "未选择细分类大类：将完全由智能规划器自动分配。"),
-          h("div", { class: "dbs-setting-actions" }, [
-            h("span", { class: "dbs-settings-note" }, "上方大类可多选并参与规划权重；下方细项点击循环：自动 → 偏好 → 必选 → 禁用。角色特征已连接时仍跳过人物身份类。"),
-            h("button", { class: "dbs-btn small", onClick: () => { gachaFacetModes.value = {}; selectedGachaFacetGroups.value = []; } }, "清空偏好"),
-          ]),
-        ]) : null,
-        section("抽卡来源", [
-          row("生成方式", select(gachaProvider.value, v => { gachaProvider.value = v; }, [
-            ["database", "本地 SQLite 词库 · 智能组合（零网络）"],
-            ["danbooru_random", "Danbooru 真实共现组合（零模型）"],
-            ["gallery", "已选画廊图片（可选来源）"],
-            ["api_profile", "生成式 LLM · API Profile", !enableModelCalls.value],
-            ["local_openai", "生成式 LLM · 本地兼容服务", !enableModelCalls.value],
-            ["comfyui_model", "生成式 LLM · ComfyUI 本地模型", !enableModelCalls.value],
-          ])),
-          gachaProvider.value === "danbooru_random" ? row("在线基础标签", h("input", { class: "dbs-input-line", value: gachaOnlineQuery.value, placeholder: "可留空；匿名访问建议最多填写 1 个标签", onInput: e => { gachaOnlineQuery.value = e.target.value; } })) : null,
-          row("最低标签热度", numberInput(gachaMinPostCount.value, v => { gachaMinPostCount.value = Math.max(0, v || 0); }, 0, 1000000, 100), "仅影响本地标签库，过滤冷门噪声标签"),
-          row("避免近期重复", h("input", { type: "checkbox", checked: gachaAvoidDuplicates.value, onChange: e => { gachaAvoidDuplicates.value = e.target.checked; } })),
-          row("随机种子", numberInput(gachaSeed.value, v => { gachaSeed.value = Number.isFinite(v) ? v : -1; }, -1, 2147483647), "-1 每次随机；固定值便于复现"),
-        ], "运行时统一从 tags.sqlite3 取词；随附 CSV 只负责首次播种及数据库不可用时回退。真实共现保留同一作品中的自然搭配；生成式 LLM 规划后仍由本地词库校验。"),
-        gachaAllocationMode.value === "exact" ? section("高级精确配额", [
-          h("details", { open: true, class: "dbs-gacha-exact" }, [
-            h("summary", {}, "大类精确数量"),
-            h("div", { class: "dbs-gacha-counts" }, Object.entries(PROMPT_KIND_LABELS).map(([kind, label]) => h("label", {}, [
-              h("span", {}, label), numberInput(gachaCounts.value[kind] ?? 0, v => { gachaCounts.value = { ...gachaCounts.value, [kind]: Math.max(0, Math.min(5, v || 0)) }; }, 0, 5),
-            ]))),
-          ]),
-          h("details", { class: "dbs-gacha-exact" }, [
-            h("summary", {}, `已审核细分类数量 · ${Object.keys(libraryFacetLabels).length} 项`),
-            h("div", { class: "dbs-gacha-facet-counts" }, Object.entries(libraryFacetLabels).map(([key, label]) => h("label", {}, [
-              h("span", { title: label }, label), numberInput(gachaFacetCounts.value[key] || 0, v => { gachaFacetCounts.value = { ...gachaFacetCounts.value, [key]: Math.max(0, Math.min(10, v || 0)) }; }, 0, 10),
-            ]))),
-          ]),
-          h("button", { class: "dbs-btn", onClick: () => { gachaFacetCounts.value = {}; } }, "清空细分类精确数量"),
-        ], "只有精确模式读取这些数字；任意细分类数量大于 0 时沿用旧行为并替代大类数量。") : null,
-      ];
       else if (activeTab.value === "models") panel = [
         section("调用总开关", [
           row("允许 LLM / API", h("input", { type: "checkbox", checked: enableModelCalls.value, onChange: e => { enableModelCalls.value = e.target.checked; } }), "工作流执行时还必须把节点 enable_language_model 端口设为 true"),
@@ -2882,7 +2805,7 @@ const SettingsDialog = {
           class: "dbs-modal dbs-settings-modal",
           onClick: e => e.stopPropagation(),
         }, [
-          h("div", { class: "dbs-settings-head" }, [h("div", {}, [h("h3", {}, "⚙ Danbooru 标签搜索设置"), h("small", {}, "搜索、抽卡、模型与工作区资源独立管理")]), h("button", { class: "dbs-btn", onClick: props.onClose }, "×")]),
+          h("div", { class: "dbs-settings-head" }, [h("div", {}, [h("h3", {}, "⚙ Danbooru 标签搜索设置"), h("small", {}, "连接、模型与工作区资源；抽卡约束在随机搭配页调整")]), h("button", { class: "dbs-btn", onClick: props.onClose }, "×")]),
           h("div", { class: "dbs-settings-shell" }, [
             h("nav", { class: "dbs-settings-nav" }, tabs.map(tab => h("button", { class: activeTab.value === tab[0] ? "active" : "", onClick: () => { activeTab.value = tab[0]; } }, tab[1]))),
             h("main", { class: "dbs-settings-content" }, panel),
@@ -2930,11 +2853,57 @@ const DanbooruSearchApp = {
     const reverseEnabled = ref(false);
     const reverseScopes = ref([...DEFAULT_REVERSE_SCOPES]);
     const reverseResult = ref(null);
-    const gachaContext = ref("");
-    const gachaContentLevel = ref(0);
-    const gachaHoldingMode = ref("none");
-    const gachaExcludedTags = ref("");
+    let gachaDefaults = {};
+    function savedGachaControls() {
+      try { return JSON.parse((props.node.widgets || []).find(w => w.name === "selection_data")?.value || "{}"); }
+      catch (_) { return {}; }
+    }
+    const gachaConfig = ref(normalizeGachaConfig(savedGachaControls()));
+    function ensureGachaHistory() {
+      const widget = (props.node.widgets || []).find(item => item.name === "selection_data");
+      if (!widget) return;
+      const saved = savedGachaControls();
+      let config = normalizeGachaConfig(saved);
+      const duplicate = (props.node.graph?._nodes || []).some(node => {
+        if (node === props.node) return false;
+        try { return JSON.parse((node.widgets || []).find(item => item.name === "selection_data")?.value || "{}").gacha_history_id === config.gacha_history_id; }
+        catch (_) { return false; }
+      });
+      if (duplicate) config = normalizeGachaConfig({ ...saved, gacha_history_id: "" });
+      gachaConfig.value = { ...gachaConfig.value, gacha_history_id: config.gacha_history_id };
+      // Allocate the ID before settings arrive, but leave legacy controls
+      // unmarked so global defaults can still be migrated on the first read.
+      if (saved.gacha_history_id !== config.gacha_history_id) {
+        widget.value = JSON.stringify({ ...saved, gacha_history_id: config.gacha_history_id });
+        props.node.graph?.change?.();
+      }
+    }
+    function persistGachaControls() {
+      const widget = (props.node.widgets || []).find(item => item.name === "selection_data");
+      if (!widget) return;
+      widget.value = JSON.stringify(upgradeGachaWorkflow(savedGachaControls(), gachaConfig.value));
+      props.node.graph?.change?.();
+    }
+    ensureGachaHistory();
+    const gachaModelsEnabled = ref(false);
+    const gachaBackendVersion = ref(null);
+    const gachaCompatibilityMessage = () => gachaBackendVersion.value === null
+      ? "正在读取抽卡接口状态…"
+      : "抽卡新版用途开关尚未加载。请在当前任务结束后正常重启 ComfyUI，再按 Ctrl+F5 刷新。";
+    const gachaField = key => computed({ get: () => gachaConfig.value[key], set: value => { gachaConfig.value = { ...gachaConfig.value, [key]: value }; } });
+    const gachaContext = gachaField("gacha_context");
+    const gachaContentLevel = gachaField("gacha_content_level");
+    const gachaHoldingMode = gachaField("gacha_holding_mode");
+    const gachaExcludedTags = gachaField("gacha_excluded_tags");
     const releaseModelAfterOutput = ref(false);
+    props.node._dbsReceiveGacha = card => {
+      selectedOutputTags.value = mergeTagItems(keepGachaTags(selectedOutputTags.value, card.replaced_tags), card.tags, { source: "gacha" });
+      lastGachaCard.value = card.name || "新搭配";
+      gachaStatus.value = card.warning || "本轮搭配已更新";
+      // This is the executed result, not a new user draft. Keep its revision
+      // so the matching output snapshot remains current.
+      syncSelection({ fromExecution: true });
+    };
     const modelReleaseRequest = ref("");
     const enrichmentBusy = ref(false);
     const enrichmentStatus = ref("");
@@ -3266,6 +3235,7 @@ const DanbooruSearchApp = {
     watch(approvedMetadataCache, applyApprovedMetadata, { deep: true });
 
     async function drawGacha() {
+      if (!(gachaBackendVersion.value >= 2)) { gachaStatus.value = gachaCompatibilityMessage(); return; }
       if (gachaLoading.value) return;
       gachaLoading.value = true;
       gachaStatus.value = "";
@@ -3277,8 +3247,11 @@ const DanbooruSearchApp = {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            character_tags: [gachaContext.value, currentContext].filter(Boolean).join(", "),
+            node_id: String(props.node.id),
+            character_tags: currentContext,
+            selected_tags: selectedOutputTags.value,
             selections: selectedPosts.value,
+            ...gachaRequest(gachaConfig.value),
             gacha_context: gachaContext.value,
             gacha_content_level: gachaContentLevel.value,
             gacha_holding_mode: gachaHoldingMode.value,
@@ -3293,8 +3266,9 @@ const DanbooruSearchApp = {
           throw new Error("服务返回了非 JSON 内容：" + (raw || "空响应").slice(0, 180));
         }
         if (!response.ok || !data.success) throw new Error(data.error || ("HTTP " + response.status));
+        if (Number(data.gacha_controls_version) !== 2) throw new Error("抽卡接口尚未加载新版用途开关；请正常重启 ComfyUI 后按 Ctrl+F5 刷新。");
         lastGachaCard.value = data.name || "新组合";
-        const kept = selectedOutputTags.value.filter(item => !isGachaItem(item));
+        const kept = keepGachaTags(selectedOutputTags.value, data.replaced_tags);
         selectedOutputTags.value = mergeTagItems(kept, data.tags || [], { source: "gacha" });
         const providerLabels = { database: "本地 SQLite 标签库", danbooru_random: "Danbooru 在线共现", gallery: "已选画廊标签组合", rules: "旧版规则卡" };
         const sourceLabels = { sqlite: "SQLite 数据库", csv: "随附 CSV 回退", parquet: "Parquet 回退" };
@@ -3414,12 +3388,13 @@ const DanbooruSearchApp = {
       }
     }
 
-    function syncSelection() {
+    function syncSelection(options = {}) {
       const nodeId = String(props.node.id);
       // Carry this editor version through execution, including the first run.
       // A late result must never mark edits made while it was running as clean.
-      const draftRevision = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-      if (outputSnapshot.value) {
+      const fromExecution = options?.fromExecution === true;
+      const draftRevision = fromExecution ? (savedGachaControls().draft_revision || "") : (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
+      if (outputSnapshot.value && !fromExecution) {
         outputDirty.value = true;
         props.node.properties.eagle_danbooru_output_dirty = true;
       }
@@ -3433,6 +3408,7 @@ const DanbooruSearchApp = {
         auto_gacha: autoGacha.value,
         reverse_enabled: reverseEnabled.value,
         reverse_scopes: reverseScopes.value,
+        ...normalizeGachaConfig(gachaConfig.value),
         gacha_context: gachaContext.value,
         gacha_content_level: gachaContentLevel.value,
         gacha_holding_mode: gachaHoldingMode.value,
@@ -3459,6 +3435,7 @@ const DanbooruSearchApp = {
           auto_gacha: autoGacha.value,
           reverse_enabled: reverseEnabled.value,
           reverse_scopes: reverseScopes.value,
+          ...normalizeGachaConfig(gachaConfig.value),
           gacha_context: gachaContext.value,
           gacha_content_level: gachaContentLevel.value,
           gacha_holding_mode: gachaHoldingMode.value,
@@ -3486,6 +3463,7 @@ const DanbooruSearchApp = {
     }
 
     function restoreSelection() {
+      ensureGachaHistory();
       const nodeId = String(props.node.id);
       let workflowPayload = null;
 
@@ -3493,15 +3471,9 @@ const DanbooruSearchApp = {
       try {
         const widget = (props.node.widgets || []).find(w => w.name === "selection_data");
         const saved = JSON.parse(widget?.value || "{}");
-        if (saved && typeof saved === "object" && (
-          Array.isArray(saved.selections) || Array.isArray(saved.selected_tags) ||
-          Object.prototype.hasOwnProperty.call(saved, "gallery_collapsed") ||
-          Object.prototype.hasOwnProperty.call(saved, "auto_gacha") ||
-          Object.prototype.hasOwnProperty.call(saved, "reverse_enabled") ||
-          Object.prototype.hasOwnProperty.call(saved, "gacha_context") ||
-          Object.prototype.hasOwnProperty.call(saved, "gacha_content_level") ||
-          Object.prototype.hasOwnProperty.call(saved, "gacha_holding_mode")
-        )) workflowPayload = saved;
+        // An empty new-node object is authoritative too. A reused numeric
+        // node ID must not import another workflow's previous configuration.
+        if (widget && saved && typeof saved === "object" && !Array.isArray(saved)) workflowPayload = saved;
         if (Array.isArray(saved.selections)) selectedPosts.value = saved.selections;
         if (Array.isArray(saved.selected_tags)) selectedOutputTags.value = saved.selected_tags.map(item => normalizeTagItem(item)).filter(Boolean);
         applyApprovedMetadata();
@@ -3509,11 +3481,8 @@ const DanbooruSearchApp = {
         autoGacha.value = !!saved.auto_gacha;
         reverseEnabled.value = !!saved.reverse_enabled;
         reverseScopes.value = validReverseScopes(saved.reverse_scopes);
-        if (autoGacha.value) selectedOutputTags.value = selectedOutputTags.value.filter(item => !isGachaItem(item));
-        gachaContext.value = saved.gacha_context || "";
-        gachaContentLevel.value = Math.max(0, Math.min(3, Number(saved.gacha_content_level) || 0));
-        gachaHoldingMode.value = ["none", "daily", "weapon", "any"].includes(saved.gacha_holding_mode) ? saved.gacha_holding_mode : "none";
-        gachaExcludedTags.value = saved.gacha_excluded_tags || "";
+        if (autoGacha.value) selectedOutputTags.value = keepGachaTags(selectedOutputTags.value);
+        gachaConfig.value = normalizeGachaConfig(saved, gachaDefaults);
         releaseModelAfterOutput.value = !!saved.release_model_after_output;
         modelReleaseRequest.value = saved.model_release_request || "";
         restoreTask();
@@ -3535,6 +3504,7 @@ const DanbooruSearchApp = {
             auto_gacha: autoGacha.value,
             reverse_enabled: reverseEnabled.value,
             reverse_scopes: reverseScopes.value,
+            ...normalizeGachaConfig(gachaConfig.value),
             gacha_context: gachaContext.value,
             gacha_content_level: gachaContentLevel.value,
             gacha_holding_mode: gachaHoldingMode.value,
@@ -3557,7 +3527,8 @@ const DanbooruSearchApp = {
             if (typeof data.auto_gacha === "boolean") autoGacha.value = data.auto_gacha;
             if (typeof data.reverse_enabled === "boolean") reverseEnabled.value = data.reverse_enabled;
             reverseScopes.value = validReverseScopes(data.reverse_scopes);
-            if (autoGacha.value) selectedOutputTags.value = selectedOutputTags.value.filter(item => !isGachaItem(item));
+            if (autoGacha.value) selectedOutputTags.value = keepGachaTags(selectedOutputTags.value);
+            gachaConfig.value = normalizeGachaConfig(data, gachaDefaults);
             if (typeof data.gacha_context === "string") gachaContext.value = data.gacha_context;
             if (Number.isFinite(Number(data.gacha_content_level))) gachaContentLevel.value = Math.max(0, Math.min(3, Number(data.gacha_content_level)));
             if (["none", "daily", "weapon", "any"].includes(data.gacha_holding_mode)) gachaHoldingMode.value = data.gacha_holding_mode;
@@ -3581,13 +3552,15 @@ const DanbooruSearchApp = {
           readSharedDanbooruJson("/danbooru_search/library"),
         ]);
         if (!appAlive) return;
+        gachaBackendVersion.value = Number(data.capabilities?.gacha_controls_version) || 0;
         if (data.success && data.settings) {
           applyDanbooruUiSettings(data.settings);
           let saved = {};
           try { saved = JSON.parse((props.node.widgets || []).find(w => w.name === "selection_data")?.value || "{}"); } catch (_) {}
-          if (!("gacha_content_level" in saved)) gachaContentLevel.value = Math.max(0, Math.min(3, Number(data.settings.gacha_content_level) || 0));
-          if (!("gacha_holding_mode" in saved)) gachaHoldingMode.value = ["none", "daily", "weapon", "any"].includes(data.settings.gacha_holding_mode) ? data.settings.gacha_holding_mode : "none";
-          if (!("gacha_excluded_tags" in saved)) gachaExcludedTags.value = data.settings.gacha_excluded_tags || "";
+          gachaDefaults = data.settings;
+          gachaModelsEnabled.value = data.settings.enable_model_calls === true;
+          gachaConfig.value = normalizeGachaConfig(saved, gachaDefaults);
+          persistGachaControls();
         }
         applyLibraryInfo(libraryData);
         if (libraryData.success && Object.hasOwn(libraryData, "background") && !props.node._dbsLibraryBackgroundExpected) {
@@ -3595,6 +3568,7 @@ const DanbooruSearchApp = {
         }
         if (libraryData.success) libraryBootstrap.value = libraryData.bootstrap || null;
       } catch (_) {
+        gachaBackendVersion.value = 0;
         // 设置读取失败不阻断节点加载，使用模块内默认值。
       }
       });
@@ -3618,6 +3592,7 @@ const DanbooruSearchApp = {
         delete props.node._eagleRestoreUiState;
       }
       delete props.node._dbsReceiveReverse;
+      delete props.node._dbsReceiveGacha;
       delete props.node._dbsReceiveAnnotation;
       delete props.node._dbsReceiveOutput;
       delete props.node._dbsRestoreOutput;
@@ -3650,6 +3625,8 @@ const DanbooruSearchApp = {
             onOpenSettings: () => { settingsTab.value = "general"; settingsOpen.value = true; },
             gachaName: lastGachaCard.value,
             gachaLoading: gachaLoading.value,
+            gachaBackendReady: gachaBackendVersion.value >= 2,
+            gachaCompatibilityMessage: gachaCompatibilityMessage(),
             autoGacha: autoGacha.value,
             reverseEnabled: reverseEnabled.value,
             onReverseToggle: value => {
@@ -3658,9 +3635,10 @@ const DanbooruSearchApp = {
               syncSelection();
             },
             onAutoGacha: value => {
+              if (value && !(gachaBackendVersion.value >= 2)) { gachaStatus.value = gachaCompatibilityMessage(); return; }
               autoGacha.value = value;
               if (value) {
-                selectedOutputTags.value = selectedOutputTags.value.filter(item => !isGachaItem(item));
+                selectedOutputTags.value = keepGachaTags(selectedOutputTags.value);
                 lastGachaCard.value = "";
                 gachaStatus.value = "已启用：每次执行根据 character_tags 动态生成，界面不显示过期抽卡标签";
               }
@@ -3742,8 +3720,12 @@ const DanbooruSearchApp = {
 
         h("div", { class: "dbs-collapsed-tools dbs-workspace-gacha", style: { display: taskMode.value === "gacha" ? "block" : "none" } }, [
           h("section", { class: "dbs-collapsed-panel dbs-gacha-context" }, [
-            h("div", { class: "dbs-collapsed-title" }, "抽卡匹配约束"),
-            h("p", { class: "dbs-workspace-hint" }, "配置后点击上方“抽取角色外内容”手动查看搭配，或勾选“每次执行换卡”。"),
+            h("div", { class: "dbs-collapsed-title" }, "随机搭配 · 当前节点"),
+            !(gachaBackendVersion.value >= 2) ? h("p", { class: "dbs-gacha-compatibility", role: "status" }, gachaCompatibilityMessage()) : null,
+            h("p", { class: "dbs-workspace-hint dbs-gacha-flow" }, "角色设置 → 搭配条件 → 抽取与校验 → 输出"),
+            h(GachaControls, { modelValue: gachaConfig.value, enableModelCalls: gachaModelsEnabled.value,
+              onChange: value => { gachaConfig.value = value; syncSelection(); } }),
+            h("p", { class: "dbs-workspace-hint" }, "配置后点击上方“抽取搭配”查看结果，或勾选“每次执行换卡”。"),
             h("textarea", {
               class: "dbs-query-input",
               value: gachaContext.value,
@@ -3768,13 +3750,10 @@ const DanbooruSearchApp = {
                   h("option", { value: "any" }, "不限（按搭配）"),
                 ]),
               ]),
-              h("label", { class: "dbs-runtime-field grow" }, [
+              h("div", { class: "dbs-runtime-field grow" }, [
                 h("span", {}, "硬排除标签 / 通配符"),
-                h("input", {
-                  class: "dbs-input-line", value: gachaExcludedTags.value,
-                  placeholder: "例如：holding_*, knife, weapon",
-                  onInput: e => { gachaExcludedTags.value = e.target.value; }, onChange: syncSelection,
-                }),
+                h(ExclusionInput, { modelValue: gachaExcludedTags.value,
+                  onChange: value => { gachaExcludedTags.value = value; syncSelection(); } }),
               ]),
             ]),
             h("div", { class: "dbs-runtime-model" }, [
@@ -3788,7 +3767,7 @@ const DanbooruSearchApp = {
                 : "可连接 reference_image；图像会从 image_passthrough 原样输出。"),
             ]),
             h(TagCategoryManager, { tags: selectedOutputTags.value, onChange: updateOutputTags }),
-            h("div", { class: "dbs-settings-note" }, "character_tags 中已有身份、体型、造型、服装和物品会作为锁定条件；本地 SQLite 严格执行尺度、持物、禁用分类与标签通配符，生成式模型额外理解上方自由文本。"),
+            h("div", { class: "dbs-settings-note" }, "角色默认固定；启用角色变化后只替换实际生成的特征，手工固定标签保留。内容尺度、持物和排除条件始终生效。"),
             gachaStatus.value ? h("div", { class: ["dbs-gacha-status", gachaStatus.value.startsWith("抽卡失败") ? "error" : ""] }, gachaStatus.value) : null,
           ]),
         ]),
@@ -3857,7 +3836,7 @@ const DanbooruSearchApp = {
               initialTab: settingsTab.value,
               node: props.node,
               onClose: () => { settingsOpen.value = false; },
-              onSaved: applyDanbooruUiSettings,
+              onSaved: value => { applyDanbooruUiSettings(value); gachaModelsEnabled.value = value.enable_model_calls === true; },
             })
           : null,
       ]);
@@ -3955,12 +3934,13 @@ const CSS = `
 .dbte.expanded { min-height: 0; }
 .dbte-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .dbte-body { min-width:0; display:block; }
-.dbte-body.has-inspector { display:grid; grid-template-columns:minmax(0,1fr) minmax(340px,.55fr); gap:8px; align-items:start; }
+.dbte-body.has-inspector { display:flex; flex-wrap:wrap; gap:8px; align-items:start; }
 .dbte-tags-pane { min-width:0; display:flex; flex-direction:column; gap:6px; }
+.dbte-body.has-inspector .dbte-tags-pane { flex:1 1 350px; }
 .dbte-spacer { flex: 1; min-width: 8px; }
 .dbte-auto { display:flex; align-items:center; gap:3px; color:#b9b9c2; white-space:nowrap; }
 .dbte-tip { color: #7f8794; font-size: 10px; white-space: nowrap; padding: 0 4px; }
-.dbte-add { display: flex; align-items:center; gap: 6px; }
+.dbte-add { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
 .dbte-add .dbs-input-line { margin: 0; min-width: 160px; flex:1; }
 .dbte-taxonomy { display:flex; flex-direction:column; gap:5px; padding:5px 6px; background:#15171c; border:1px solid #30343d; border-radius:6px; }
 .dbte-major-tabs,.dbte-sub-tabs { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
@@ -4000,9 +3980,10 @@ const CSS = `
 .dbte-name { color:#eee; white-space:nowrap; }
 .dbte-cn { color:#a7c7b0; font-size:9px; max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .dbte-weight-badge { align-self:flex-start; background:#111a; color:#eee; border-radius:3px; padding:1px 3px; font-size:9px; }
-.dbte-inspector { display:flex; flex-direction:column; align-items:stretch; gap:6px; padding:7px; background:#111318; border:1px solid #3e4655; border-radius:6px; box-shadow:0 3px 10px #0007; }
-.dbte-inspector.pinned { border-color:#6a5790; }
+.dbte-inspector { box-sizing:border-box; flex:0 1 max(340px,35%); min-width:0; margin-left:auto; display:flex; flex-direction:column; align-items:stretch; gap:6px; padding:7px; background:#111318; border:1px solid #3e4655; border-radius:6px; box-shadow:0 3px 10px #0007; }
+.dbte-inspector-close { font-size:15px; line-height:1; }
 .dbte-pop-head,.dbte-pop-row { display:flex; align-items:center; gap:7px; }
+.dbte-pop-row { flex-wrap:wrap; }
 .dbte-pop-head strong { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; color:#eee; }
 .dbte-source { color:#7f8794; font-size:9px; }
 .dbte-pop-row label { display:flex; align-items:center; gap:4px; color:#aaa; }
@@ -4023,6 +4004,32 @@ const CSS = `
 .dbs-collapsed-panel .dbs-results { min-height:150px; max-height:260px; }
 .dbs-collapsed-title { font-weight:700; color:#ddd; margin-bottom:7px; }
 .dbs-gacha-context { display:flex; flex-direction:column; gap:7px; }
+.dbs-workspace-gacha .dbs-gacha-context { overflow:visible; }
+.dbs-gacha-controls { flex:none; min-width:0; }
+.dbs-gacha-controls { container-type:inline-size; }
+.dbs-gacha-switches,.dbs-gacha-character-switches { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; margin-top:9px; }
+.dbs-gacha-switch { display:flex; align-items:center; justify-content:space-between; gap:6px; min-width:0; padding:9px 10px; border:1px solid #3f4653; border-radius:6px; background:#1a1d25; color:#929caa; cursor:pointer; }
+.dbs-gacha-switch small { font-size:10px; white-space:nowrap; color:#748092; }
+.dbs-gacha-switch.enabled { background:#223f5b; border-color:#4c87be; color:#e0efff; }
+.dbs-gacha-switch.enabled small { color:#9acbf4; }
+.dbs-gacha-switch:focus-visible { outline:2px solid #83c5ff; outline-offset:2px; }
+.dbs-gacha-character { margin-top:10px; border:1px solid #3b4659; border-radius:7px; padding:9px 10px; background:#151c27; }
+.dbs-gacha-character-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; color:#c8ddf5; }
+.dbs-gacha-character-modes { display:flex; gap:5px; }
+@container (max-width:550px) { .dbs-gacha-switches,.dbs-gacha-character-switches { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.dbs-gacha-common { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:9px; }
+.dbs-gacha-control { display:flex; flex-direction:column; gap:5px; min-width:0; color:#b8c2d0; font-size:11px; }
+.dbs-gacha-control select,.dbs-gacha-control .dbs-input-line { width:100%; min-width:0; margin:0; box-sizing:border-box; }
+.dbs-gacha-control select { border:1px solid #3f4654; border-radius:5px; padding:6px; background:#101218; color:#ddd; }
+.dbs-gacha-control small { color:#8994a5; line-height:1.4; }
+.dbs-gacha-checks { display:flex; flex-wrap:wrap; gap:16px; margin:9px 0; }
+.dbs-gacha-check { display:flex; align-items:center; gap:6px; color:#b8c2d0; }
+.dbs-gacha-advanced { border:1px solid #3a4352; border-radius:6px; margin:9px 0; padding:10px; }
+.dbs-gacha-advanced>summary { cursor:pointer; color:#a5c6ec; }
+.dbs-gacha-advanced[open]>summary { margin-bottom:10px; }
+.dbs-gacha-flow { color:#9fbbd9; }
+.dbs-gacha-compatibility { margin:0; padding:8px 10px; border:1px solid #78613c; border-radius:6px; background:#30281c; color:#e4c18a; font-size:11px; }
+
 .dbs-gacha-context .dbs-query-input { flex:0 0 92px; min-height:92px; }
 .dbs-runtime-constraints { display:grid; grid-template-columns:minmax(150px,.75fr) minmax(130px,.55fr) minmax(220px,1.2fr); gap:7px; }
 .dbs-runtime-field { display:flex; flex-direction:column; gap:4px; min-width:0; color:#aeb5c1; font-size:10px; }
@@ -4049,7 +4056,6 @@ const CSS = `
 .dbs-model-master-switch span { display:flex; flex-direction:column; gap:2px; }
 .dbs-model-master-switch strong { color:#eee; }
 .dbs-model-master-switch small { color:#9a91a5; }
-@media (max-width: 900px) { .dbte-body.has-inspector { grid-template-columns:1fr; } }
 @media (max-width: 760px) { .dbs-collapsed-tools { grid-template-columns:1fr; } .dbs-runtime-constraints { grid-template-columns:1fr; } .dbte-tip { display:none; } }
 
 .dbsb-list {
@@ -4082,7 +4088,7 @@ const CSS = `
   z-index: 5;
 }
 
-.dbsb-thumb { width: 100%; height: 100%; object-fit: cover; }
+.dbsb-thumb { width: 100%; height: 100%; object-fit: contain; }
 
 .dbsb-remove {
   position: absolute;
@@ -4207,6 +4213,8 @@ const CSS = `
 .dbs-input:focus { outline: none; border-color: #4a7de0; }
 
 .dbs-toolbar { display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+.dbs-search-box .dbs-select { flex:1 1 auto; min-width:0; }
+.dbs-search-box .dbs-toolbar > .dbs-btn { margin-left:auto; }
 
 .dbs-select {
   background: #222;
@@ -4236,7 +4244,8 @@ const CSS = `
 .dbs-btn.primary:hover { background: #4a7eb5; }
 .dbs-btn.small { padding: 3px 8px; font-size: 10px; }
 
-.dbs-keywords { margin-top: 6px; font-size: 10px; color: #888; }
+.dbs-search-meta { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:5px; font-size:10px; color:#aab0bb; white-space:nowrap; }
+.dbs-search-terms { min-width:0; overflow:hidden; text-overflow:ellipsis; }
 
 .dbs-results { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; padding: 4px; }
 
@@ -4464,8 +4473,7 @@ const CSS = `
   display: block;
   min-height:0;
 }
-.dbg-window {display:grid;grid-auto-rows:180px;gap:12px;align-content:start;}
-.dbg-spacer {width:100%;pointer-events:none;}
+.dbg-window {position: relative;}
 
 .dbg-grid::-webkit-scrollbar { width: 8px; }
 .dbg-grid::-webkit-scrollbar-track { background: transparent; }
@@ -4473,16 +4481,15 @@ const CSS = `
 
 .dbg-card {
   box-sizing:border-box;
-  position: relative;
+  position: absolute;
   background: #1a1a22;
   border-radius: 6px;
   overflow: hidden;
   cursor: pointer;
   border: 2px solid transparent;
-  transition: all 0.2s;
+  transition: border-color 0.2s, box-shadow 0.2s;
   display: flex;
   flex-direction: column;
-  height: 180px;
 }
 
 .dbg-card:hover {
@@ -4509,7 +4516,7 @@ const CSS = `
   background: #000;
 }
 
-.dbg-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dbg-img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
 .dbg-edit-btn {
   position: absolute;
@@ -5121,6 +5128,16 @@ app.registerExtension({
     const onExecuted = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (data) {
       onExecuted?.apply(this, arguments);
+      const rawGacha = Array.isArray(data?.gacha_result) ? data.gacha_result[0] : null;
+      if (typeof rawGacha === "string") {
+        try {
+          const card = JSON.parse(rawGacha);
+          if (!Array.isArray(card?.tags) || card.tags.length > 256 || card.tags.some(item => typeof item?.tag !== "string")) throw new Error("抽卡标签无效");
+          if (card.replaced_tags !== undefined && (!Array.isArray(card.replaced_tags) || card.replaced_tags.some(tag => typeof tag !== "string"))) throw new Error("替换标签无效");
+          if (card.warning !== undefined && typeof card.warning !== "string") throw new Error("搭配提示无效");
+          this._dbsReceiveGacha?.(card);
+        } catch (error) { console.warn("[Eagle Suite] Danbooru gacha result invalid:", error); }
+      }
       const output = Array.isArray(data?.danbooru_output) ? data.danbooru_output[0] : null;
       if (typeof output === "string") {
         try {

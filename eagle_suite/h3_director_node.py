@@ -14,6 +14,8 @@ Eagle H3 导演台节点（后端）
 """
 
 import os
+import base64
+import io
 import re
 import json
 import time
@@ -21,7 +23,9 @@ import math
 import hashlib
 import uuid
 import random
+import unicodedata
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from PIL import Image
@@ -149,7 +153,9 @@ def _normalize_media_item(item, index=0):
         retention = "attribute_transfer"
     if retention not in allowed_retention:
         retention = "reference" if media_type == "audio" else "fully_preserved"
+    gender = str(source.get("characterGender") or "").strip().lower()
     source.update({
+        "characterGender": gender if role == "subject_person" and gender in ("female", "male", "nonbinary") else "",
         "id": source.get("id") or f"media-{index + 1}",
         "type": media_type,
         "kind": legacy_kind,
@@ -167,6 +173,22 @@ def _normalize_media_item(item, index=0):
 # ────────────────────────────────────────────────────────────────────────────
 
 H3_FPS = 24
+H3_MIN_SCENE_SECONDS = 4.0
+H3_MIN_EDIT_SECONDS = 2.0
+_SCENE_PACING = {
+    "reaction": (2, 5, "反应或插入，优先单镜，动作读清即可"),
+    "action": (4, 8, "动作推进，切在动作或视线的变化点"),
+    "dialogue": (6, 12, "对话或情绪递进，留出台词与反应的时间"),
+    "establishing": (7, 15, "建立环境或关系，保持空间方向和构图可读"),
+    "transition": (3, 7, "转场，先匹配上一段的动作、景别或声音，再切换"),
+}
+_CUT_STYLE = {
+    "long_take": "优先一镜到底，环境和反应通过机位或人物调度揭示。",
+    "match_action": "动作经过可辨认的切点时切镜，接住方向、速度和姿态。",
+    "reverse_shot": "按台词与反应组织正反打；保持视线轴和人物方位。",
+    "sound_bridge": "允许声音先入或晚出，利用环境声或台词动机过渡。",
+}
+H3_MAX_SCENE_SECONDS = 15.0
 H3_MAX_SEED = 0xFFFFFFFFFFFFFFFF
 H3_MAX_FRAMES = 3592
 H3_CONTEXT_LENGTHS = (1, 5, 22, 39, 56, 73, 90, 107, 124,
@@ -315,7 +337,7 @@ def _project_media(project):
             allow_video = bool(isinstance(pv, dict) and pv.get("enabled", True) and pv.get("allowVideoReference", True))
         elif workflow_type == "ai_drama":
             allow_video = str(_safe_get(project, "mode", "t2v") or "t2v").lower() in ("r2v", "rv2v", "v2v")
-        if not allow_video:
+        if not allow_video and not project.get("_continuation_video_bound"):
             normalized = [item for item in normalized if item.get("type") != "video"]
         return normalized
 
@@ -330,6 +352,7 @@ def _project_media(project):
             "filename": item.get("filename", ""),
             "originalName": item.get("name") or item.get("filename", ""),
             "name": item.get("name", ""),
+            "characterGender": item.get("characterGender", ""),
             "kind": item.get("kind", "person"),
             "retention": item.get("retention", "fully_preserved"),
             "duration": 0.0,
@@ -349,6 +372,46 @@ def _numbered_media(project):
         counters[media_type] += 1
         result.append((item, counters[media_type], _MEDIA_TAG_NAMES[media_type]))
     return result
+
+
+def _character_reference_tags(project):
+    return {
+        f"<Picture {number}>" for item, number, tag in _numbered_media(project)
+        if tag == "Picture" and item.get("role") == "subject_person"
+    }
+
+
+def _project_with_continuation_video(project, video):
+    """Project references for this scene only, keeping prior shot plans stable."""
+    from .h3_pipeline.routes import continuation_video_path
+
+    if str(project.get("mode") or "").lower() not in ("r2v", "rv2v", "v2v"):
+        raise ValueError("续写视频参考只支持 Ref2VA。")
+    path = continuation_video_path(video)
+    media = _project_media(project)
+    video_indices = [i for i, entry in enumerate(media) if entry["type"] == "video"]
+    count = len(video_indices)
+    slot = video.get("slot")
+    expected = count + 1 if count < 3 and len(media) < 12 else count
+    if type(slot) is not int or slot != expected or not 1 <= slot <= 3 or len(media) > 12:
+        raise ValueError("续写视频槽位已变化或没有空位，请重新回传。")
+    duration = float(video.get("duration") or 0.0)
+    replacement = _normalize_media_item({
+        "type": "video", "filename": f"{path.parent.name}/{path.name}",
+        "name": "上一段已批准视频", "role": "continuation_source",
+        "purpose": "Continue the motion, framing, and continuity of the prior approved segment",
+        "retention": "partially_preserved", "duration": duration, "trimEnd": duration,
+        "useEmbeddedAudio": False,
+    })
+    if slot <= count:
+        media[video_indices[slot - 1]] = replacement
+    else:
+        media.append(replacement)
+    scene_project = {**project, "mediaRefs": media, "_continuation_video_bound": True}
+    workflow = project.get("workflowType")
+    if workflow == "character_interaction":
+        scene_project["interaction"] = {**(project.get("interaction") or {}), "allowVideoReference": True}
+    return scene_project
 
 
 _MEDIA_TAG_RE = re.compile(r"<(Picture|Video|Audio)\s+(-?\d+)>", re.IGNORECASE)
@@ -524,6 +587,8 @@ def _build_plan_preflight(project, plan, source_scenes=None):
                 label = match.group(1)
                 index = int(match.group(2))
                 available = tag_counts[label.lower()]
+                if label.lower() == "video" and isinstance(shot.get("continuation_video"), dict):
+                    available = max(available, shot["continuation_video"]["slot"])
                 if index < 1 or index > available:
                     invalid_tags.append(
                         f"{shot.get('id', '未命名镜头')}: <{label} {index}> 无对应素材（可用 {available}）"
@@ -549,7 +614,7 @@ def _build_plan_preflight(project, plan, source_scenes=None):
     compatibility = plan.get("compatibility") or {}
     interaction = _safe_get(project, "interaction", {}) or {}
     if (
-        len(plan.get("shots") or []) > 1
+        sum(not shot.get("narrative_continuation") for shot in (plan.get("shots") or [])) > 1
         and _safe_get(project, "workflowType", "") == "character_interaction"
         and _safe_get(interaction, "outputMode", "single_loop") == "single_loop"
     ):
@@ -609,9 +674,14 @@ def _build_plan_preflight(project, plan, source_scenes=None):
                 f"[H3-E013] 场景 {offset} 混用了其他模式的字段: {', '.join(mixed)}"
             )
         duration = float(shot.get("duration_seconds", 0.0) or 0.0)
-        if duration < 4.0 or duration > 15.0:
+        if not math.isfinite(duration) or duration <= 0 or duration > H3_MAX_SCENE_SECONDS:
             errors.append(
-                f"[H3-E006] 场景 {offset} 时长 {duration:g}s 超出 MiniMax H3 的 4–15s 范围"
+                f"[H3-E006] 场景 {offset} 时长 {duration:g}s，需大于 0 且不超过 {H3_MAX_SCENE_SECONDS:g}s"
+            )
+        elif float(shot.get("generated_duration_seconds", duration)) < H3_MIN_SCENE_SECONDS:
+            warnings.append(
+                f"[H3-W204] 场景 {offset} 剪辑时长 {duration:g}s，本地采样长度低于官方 4 秒规格，"
+                "按 H3 合法帧数继续生成。"
             )
 
     scenes = source_scenes if isinstance(source_scenes, list) else []
@@ -806,6 +876,8 @@ def build_subject_definitions(project):
             line += "."
         if purpose and purpose != name:
             line += f" Primary use: {purpose}."
+        if gender := r.get("characterGender"):
+            line += f" Declared identity: {gender} character. Preserve this identity across shots and dialogue."
         if r.get("type") == "video" and r.get("useEmbeddedAudio"):
             line += " Its synchronized source audio is explicitly enabled."
         if r.get("type") == "audio" and r.get("speakerId"):
@@ -985,7 +1057,7 @@ def _build_body(project, scene):
     return "\n\n".join(sections)
 
 
-def _build_interaction_directive(project, scene):
+def _build_interaction_directive(project, scene, include_duration=True):
     """Compile the character-interaction UI contract into the executable prompt."""
     if str(_safe_get(project, "workflowType", "") or "") != "character_interaction":
         return ""
@@ -1025,15 +1097,15 @@ def _build_interaction_directive(project, scene):
         "environment_interaction": "Let the character touch or react to one clearly defined environmental element.",
         "meme_loop": "Use a concise, exaggerated reaction suitable for a looping reaction clip.",
     }.get(str(cfg.get("dynamicType") or "auto"), "")
+    output_mode = "continuous_chain" if scene.get("narrativeContinuation") else (cfg.get("outputMode") or "single_loop")
     output = {
         "single_clip": "Deliver one self-contained clip with a natural ending; no stitching handoff is required.",
         "single_loop": "Deliver a seamless loop; match first/last pose, framing, velocity, hair/cloth direction, lighting and effect phase without freezing the seam.",
         "optional_chain": "Keep the clip independent and additionally expose compatible handoff_in/handoff_out states.",
         "continuous_chain": "Plan explicit pose, gaze, position, camera, lighting, effect and sound continuity handoffs.",
-    }.get(str(cfg.get("outputMode") or "single_loop"), "")
+    }.get(str(output_mode), "")
     lines = [
         "CHARACTER INTERACTION CONTRACT:",
-        f"- Duration budget: {duration:.3f} seconds.",
         f"- Production strength: {production}.",
         f"- Visual performance system: {visual_style}",
         f"- Dynamic type: {dynamics}",
@@ -1041,6 +1113,8 @@ def _build_interaction_directive(project, scene):
         "- Preserve identity, facial structure, hairstyle, costume construction, signature accessories, body proportions, palette and visual style.",
         "- Keep the primary action readable in the central 70% of frame and describe timing, amplitude, direction, reaction and recovery.",
     ]
+    if include_duration:
+        lines.insert(1, f"- Duration budget: {duration:.3f} seconds.")
     if cfg.get("aiMotionAutofill", True):
         lines.append("- Invent physically coherent micro-motion and secondary motion without requiring a reference video.")
     if not cfg.get("allowVideoReference", False):
@@ -1405,6 +1479,15 @@ def _build_scene_prompt(project, scene):
             interaction_directive, pv_directive, preamble, detailed_body, dialogue
         ) if item
     ]
+    if reference_mode and (video := scene.get("continuationVideo")):
+        tag = f"<Video {video['slot']}>"
+        if tag not in disabled and not any(tag in part for part in timeline_parts):
+            timeline_parts.insert(0, f"Continue the last visible action and framing from {tag}.")
+    tags = _safe_get(scene, "creativeTags", [])
+    if isinstance(tags, list):
+        tags = [tag.strip()[:64] for tag in tags[:8] if isinstance(tag, str) and tag.strip()]
+        if tags:
+            timeline_parts.insert(0, "Creative direction: " + ", ".join(tags))
     timeline = "\n\n".join(timeline_parts) or "N/A"
 
     if reference_mode:
@@ -1511,6 +1594,7 @@ def compile_h3_params(project, scenes, llm_hint=""):
     resolved_continuation_modes = []
     resolved_context_lengths = []
 
+    character_tags = _character_reference_tags(project)
     for i, s in enumerate(scenes):
         if not isinstance(s, dict):
             continue
@@ -1551,12 +1635,15 @@ def compile_h3_params(project, scenes, llm_hint=""):
         resolved_continuation_modes.append(shot_continuation_mode)
 
         # scene_prompt：不含 prefix
-        scene_prompt = _build_scene_prompt(project, s)
+        video = s.get("continuationVideo")
+        scene_project = _project_with_continuation_video(project, video) if video else project
+        scene_prompt = _build_scene_prompt(scene_project, s)
+        scene_prefix = _build_global_prefix(scene_project) if video else prompt_prefix
 
         # 完整 prompt = prefix + scene_prompt
         full_prompt_parts = []
-        if prompt_prefix:
-            full_prompt_parts.append(prompt_prefix)
+        if scene_prefix:
+            full_prompt_parts.append(scene_prefix)
         if scene_prompt:
             full_prompt_parts.append(scene_prompt)
         full_prompt = "\n\n".join(full_prompt_parts)
@@ -1581,6 +1668,17 @@ def compile_h3_params(project, scenes, llm_hint=""):
         # seed
         seed = _derived_seed(base_seed, index, scene_id)
 
+        scene_tags = {match.group(0) for match in _MEDIA_TAG_RE.finditer(scene_prompt)}
+        disabled_tags = {
+            match.group(0)
+            for token in _disabled_scene_tokens(s)
+            for match in _MEDIA_TAG_RE.finditer(token)
+        }
+        if isinstance(cast := s.get("castTags"), list):
+            used_cast = {tag.casefold() for tag in [*cast, *scene_tags] if isinstance(tag, str)}
+            disabled_tags.update(
+                tag for tag in character_tags if tag.casefold() not in used_cast
+            )
         shot = {
             "index": index,
             "id": scene_id,
@@ -1615,14 +1713,8 @@ def compile_h3_params(project, scenes, llm_hint=""):
             )),
             # full_prompt 的全局 subject_definitions 会列出全部素材；路由节点需要
             # 单独知道本场景正文真正使用了哪些标签，以及 UI 明确忽略了哪些标签。
-            "scene_reference_tags": sorted(set(
-                match.group(0) for match in _MEDIA_TAG_RE.finditer(scene_prompt)
-            )),
-            "disabled_reference_tags": sorted(set(
-                match.group(0)
-                for token in _disabled_scene_tokens(s)
-                for match in _MEDIA_TAG_RE.finditer(token)
-            )),
+            "scene_reference_tags": sorted(scene_tags),
+            "disabled_reference_tags": sorted(disabled_tags),
         }
         post_production_cues = _pv_post_production(project, secs)
         if post_production_cues:
@@ -1631,6 +1723,10 @@ def compile_h3_params(project, scenes, llm_hint=""):
         # 仅当与全局默认值不同才写入覆盖字段
         if shot_context_length != context_length:
             shot["context_length"] = shot_context_length
+        if s.get("narrativeContinuation"):
+            shot["narrative_continuation"] = True
+        if video:
+            shot["continuation_video"] = video
         if shot_audio_context_length != audio_context_length:
             shot["audio_context_length"] = shot_audio_context_length
         if shot_continuation_mode != continuation_mode:
@@ -1689,6 +1785,8 @@ def compile_h3_params(project, scenes, llm_hint=""):
     }
     if continuation_mode != "guide":
         compatibility["continuation_mode"] = continuation_mode
+    if project.get("muteOutput") is True:
+        compatibility["mute_output"] = True
     context_storage_length = max([context_length] + resolved_context_lengths)
     if context_storage_length > context_length:
         compatibility["context_storage_length"] = context_storage_length
@@ -1816,111 +1914,302 @@ _INTERNAL_DIRECTOR_PROFILES = {
 }
 
 
-def _filter_director_skill_for_task(text, task):
+_OFFICIAL_H3_SKILL_REF = "<!-- eagle-director-skill-ref:official-minimax-h3-prompt-writing -->"
+
+
+def _unique_director_skill_layer(text, seen):
+    """Keep the first applicable copy of each skill."""
+    sections = []
+    for raw in re.split(r"\n\s*---\s*\n", text):
+        section = raw.strip()
+        if not section:
+            continue
+        skill_id = re.match(r"## [^\n]+\n\n> id: ([\w.-]+)(?: \| |\n|$)", section)
+        key = ("id", skill_id.group(1)) if skill_id else ("text", section)
+        if key not in seen:
+            seen.add(key)
+            sections.append(section)
+    return "\n\n---\n\n".join(sections)
+
+
+def _filter_director_skill_for_task(text, task, mode="t2v"):
     """Keep only composed Markdown skill sections applicable to the current task."""
     text = str(text or "").strip()
     if not text:
         return ""
     sections = re.split(r"\n\s*---\s*\n", text)
+    task = task.lower()
+    applicable = {"plan_story", "script", "shots", "all"} if task == "plan_story" else {task, "all"}
     selected = []
     for section in sections:
+        if section.strip() == _OFFICIAL_H3_SKILL_REF:
+            if task == "shots":
+                from ..nodes import prompt_presets
+
+                documents = prompt_presets._load_official_h3_documents()
+                if not documents:
+                    raise ValueError("请先在共享导演技能库安装 MiniMax H3 官方提示词 Skill。")
+                guide = "references/ref-en.txt" if mode in ("r2v", "rv2v", "v2v") else "references/base-en.txt"
+                reference = prompt_presets._official_h3_skill({
+                    "SKILL.md": documents["SKILL.md"], guide: documents[guide]
+                })
+                selected.append("## MiniMax H3 官方提示词 Skill\n\n" + reference["runtime_content"])
+            continue
         task_match = re.search(r"tasks\s*:\s*([^\n>|]+)", section, flags=re.I)
         if task_match:
             allowed = {item.strip().lower() for item in task_match.group(1).split(",") if item.strip()}
-            if allowed and task.lower() not in allowed and "all" not in allowed:
+            if allowed and not allowed.intersection(applicable):
                 continue
         selected.append(section.strip())
     return "\n\n---\n\n".join(item for item in selected if item)
 
 
-def _compose_director_guidance(task, request, director_skill):
+def _compose_director_guidance(task, request, connected_skill, project):
     request = request if isinstance(request, dict) else {}
-    profile_name = str(request.get("profile") or "balanced").lower()
+    settings = project.get("skill") or {}
+    if not isinstance(settings, dict):
+        settings = {}
+    profile_name = str(request.get("profile") or settings.get("profile") or "balanced").lower()
     profile = _INTERNAL_DIRECTOR_PROFILES.get(profile_name, _INTERNAL_DIRECTOR_PROFILES["balanced"])
-    external = _filter_director_skill_for_task(director_skill, task)
-    policy = str(request.get("skillPolicy") or "merge").lower()
-    if policy == "external_only" and external:
+    internal_profile = f"## Internal directing profile: {profile_name}\n\n{profile}"
+    policy = str(request.get("skillPolicy") or settings.get("skillPolicy") or "merge").lower()
+    if policy == "internal_only":
+        return internal_profile
+
+    mode = str(project.get("mode") or "t2v").lower()
+    seen = set()
+    external = _unique_director_skill_layer(_filter_director_skill_for_task(connected_skill, task, mode), seen)
+    if policy == "external_only":
         return external
-    if policy == "internal_only" or not external:
-        return "## Internal directing profile: %s\n\n%s" % (profile_name, profile)
+
+    embedded = _unique_director_skill_layer(
+        _filter_director_skill_for_task(project.get("director_skill"), task, mode), seen
+    )
+    fallback = "\n\n".join(filter(None, (embedded, internal_profile)))
+    if not external:
+        return fallback
     return (
-        "## Internal directing profile: %s\n\n%s\n\n---\n\n"
-        "## Connected Director Skill layers\n\n%s" % (profile_name, profile, external)
+        "## 外接导演技能\n\n"
+        "导演技法发生冲突时，以外接技能为准。内置技能和导演风格仅补充外接技能未规定的部分。"
+        "遵守当前项目设置、参考素材及输出格式。\n\n"
+        f"{external}\n\n---\n\n## 内置补充\n\n{fallback}"
     )
 
 
-def _select_transport(api_config, local_model, pref):
+def _local_vision_capable(handle):
+    if not isinstance(handle, dict):
+        return False
+    backend = handle.get("backend")
+    if backend == "llama.cpp":
+        return bool(handle.get("mmproj")) and (handle.get("llm") is not None or handle.get("released"))
+    if backend != "transformers":
+        return False
+    if handle.get("released"):
+        observed = handle.get("_h3_director_vision_capable")
+        if isinstance(observed, bool):
+            return observed
+        validation = handle.get("validation")
+        if isinstance(validation, dict) and validation.get("passed") is True:
+            kind = validation.get("kind")
+            if kind in ("vision", "text"):
+                return kind == "vision"
+        # Load-only records require inspecting the loaded processor for vision support.
+        from .local_llm_node import ensure_local_model_handle
+
+        ensure_local_model_handle(handle)
+    model, processor = handle.get("model"), handle.get("processor")
+    if model is None or processor is None:
+        return False
+    config = getattr(model, "config", None)
+    capable = bool(
+        getattr(processor, "image_processor", None) or getattr(config, "vision_config", None)
+    )
+    handle["_h3_director_vision_capable"] = capable
+    return capable
+
+
+def _select_transport(api_config, local_model, pref, require_vision=False):
     """返回 (kind, transport_dict)。kind 为 'api' / 'local' / None。"""
-    local_ok = isinstance(local_model, dict) and bool(local_model.get("path"))
-    api_key, api_base, api_model = "", "", ""
-    api_ok = False
+    api = None
     if isinstance(api_config, (tuple, list)) and len(api_config) >= 3:
-        api_key, api_base, api_model = api_config[0], api_config[1], api_config[2]
-        if api_key and api_base and api_model:
-            api_ok = True
-    pref = (pref or "local").lower()
-    if pref == "api":
-        if api_ok:
-            return ("api", {"key": api_key, "base": api_base, "model": api_model})
-        if local_ok:
-            return ("local", {"path": local_model["path"], "handle": local_model})
-    else:  # local 优先（默认）
-        if local_ok:
-            return ("local", {"path": local_model["path"], "handle": local_model})
-        if api_ok:
-            return ("api", {"key": api_key, "base": api_base, "model": api_model})
-    if api_ok:
-        return ("api", {"key": api_key, "base": api_base, "model": api_model})
-    if local_ok:
+        api_key, api_base, api_model = api_config[:3]
+        if api_base:
+            api = {"key": api_key, "base": api_base, "model": api_model}
+    if api and (pref or "local").lower() == "api":
+        return ("api", api)
+    if isinstance(local_model, dict) and local_model.get("path") and (
+        not require_vision or _local_vision_capable(local_model)
+    ):
         return ("local", {"path": local_model["path"], "handle": local_model})
-    return (None, None)
+    return ("api", api) if api else (None, None)
 
 
-def _run_api(transport, system, user, temperature):
+def _api_error_fields(response):
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    error = data.get("error")
+    return error if isinstance(error, dict) else data
+
+
+def _api_http_error_detail(response, error):
+    if response is None:
+        return "未收到 HTTP 响应"
+    details = [f"HTTP {response.status_code}"]
+    # Provider messages may quote user input. Show only error identifiers.
+    for field, label in (("code", "错误码"), ("param", "参数")):
+        value = error.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.\[\]-]{1,80}", value):
+            details.append(f"{label} {value}")
+    return "，".join(details)
+
+
+def _unsupported_api_option(payload, error):
+    param = str(error.get("param") or "").partition(".")[0]
+    code = str(error.get("code") or error.get("type") or "").lower()
+    message = str(error.get("message") or "")[:1000]
+    rejected = r"not supported|unsupported|not allowed|unrecogni[sz]ed|unknown"
+    for option, names in (("temperature", "temperature"),
+                          ("response_format", r"response_format(?:\.type)?|json_object|json mode")):
+        if option not in payload or (param and param != option):
+            continue
+        if param == option and code in {"unsupported_parameter", "unsupported_value", "unknown_parameter", "not_supported"}:
+            return option
+        field = rf"\b(?:{names})\b['`\"]?"
+        if re.search(rf"{field}\s+(?:(?:is|are)\s+)?(?:{rejected})\b", message, re.I) or re.search(
+            rf"\b(?:{rejected})\s+(?:(?:parameter|field|value)\s*:?\s*)?['`\"]?{field}", message, re.I
+        ):
+            return option
+    return None
+
+
+def _run_api(transport, system, user, temperature, image=None):
     import requests
-    key = transport["key"]
-    if decode_api_key:
-        key = decode_api_key(key) or key
-    base = (transport["base"] or "").rstrip("/")
-    url = base + "/chat/completions"
+    from .api_config_manager import api_endpoint
+
+    base = (transport["base"] or "").strip()
+    model = (transport["model"] or "").strip()
+    if base.startswith("❌ "):
+        raise RuntimeError(base[2:])
+    try:
+        url = api_endpoint(base, "/chat/completions")
+        address = urlsplit(url)
+    except ValueError:
+        raise RuntimeError("API 配置中的 Base URL 无效。") from None
+    if address.scheme not in {"http", "https"} or not address.hostname or not model:
+        raise RuntimeError("API 配置需要有效的 Base URL 和模型名。")
+
+    key = transport["key"] or ""
+    headers = {"Content-Type": "application/json"}
+    if key:
+        decoded_key = decode_api_key(key) if decode_api_key else key
+        if not decoded_key:
+            raise RuntimeError("当前 API 配置的密钥无法读取，请重新填写该平台的 API Key。")
+        headers["Authorization"] = "Bearer " + decoded_key
+    official_gpt6 = address.hostname == "api.openai.com" and re.match(r"^gpt-6(?:[.-]|$)", model, re.I)
+    operation = "导演台视觉 API" if image is not None else "导演台 API"
+    timeout_seconds = 180
+    if image is not None:
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        user = [
+            {"type": "text", "text": user},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+        ]
     payload = {
-        "model": transport["model"],
-        "temperature": max(0.0, min(2.0, float(temperature))),
+        "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
         "response_format": {"type": "json_object"},
     }
+    if not official_gpt6:
+        payload["temperature"] = max(0.0, min(2.0, float(temperature)))
+    while True:
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout_seconds)
+            response.raise_for_status()
+        except requests.ConnectTimeout:
+            raise RuntimeError(f"连接外接模型 API 超时（{timeout_seconds} 秒）。") from None
+        except requests.ReadTimeout:
+            raise RuntimeError(f"外接 API 等待模型响应超时（{model}，{timeout_seconds} 秒）。") from None
+        except requests.HTTPError as failure:
+            response = failure.response
+            error = _api_error_fields(response) if response is not None else {}
+            if response is not None and response.status_code in (400, 422):
+                option = _unsupported_api_option(payload, error)
+                if option:
+                    # Retry only the explicitly rejected option against the same endpoint.
+                    payload = {name: value for name, value in payload.items() if name != option}
+                    continue
+            raise RuntimeError(f"{operation} 调用失败（{_api_http_error_detail(response, error)}）") from None
+        except requests.RequestException as failure:
+            raise RuntimeError(f"{operation} 网络请求失败（{type(failure).__name__}）") from None
+        break
+
     try:
-        resp = requests.post(
-            url,
-            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-            json=payload, timeout=180,
+        content = response.json()["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise RuntimeError(f"{operation} 返回的内容不符合 Chat Completions 格式。") from None
+    if isinstance(content, list):
+        content = "\n".join(part["text"] for part in content if isinstance(part, dict)
+                            and part.get("type") == "text" and isinstance(part.get("text"), str))
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError(f"{operation} 未返回可用的模型文本。")
+    return content
+
+
+def _run_local_transformers_vision(handle, system, user, temperature, image):
+    import torch
+
+    model, processor = handle["model"], handle["processor"]
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": user}]},
+    ]
+    prompt_text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = processor(text=[prompt_text], images=[image], return_tensors="pt", padding=True)
+    if not any(key.startswith(("pixel_", "image_")) for key in inputs):
+        raise ValueError("本地视觉模型未接收参考图像。")
+    device = next(model.parameters()).device
+    inputs = {key: value.to(device) if torch.is_tensor(value) else value for key, value in inputs.items()}
+    with torch.inference_mode():
+        output_ids = model.generate(
+            **inputs, max_new_tokens=2048, do_sample=True,
+            temperature=max(0.05, min(2.0, float(temperature))), top_p=0.95,
         )
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        raise RuntimeError("API 调用失败: " + str(e))
+    input_ids = inputs.get("input_ids")
+    if input_ids is not None and not getattr(getattr(model, "config", None), "is_encoder_decoder", False):
+        output_ids = output_ids[:, input_ids.shape[1]:]
+    return processor.batch_decode(output_ids, skip_special_tokens=True)[0].strip()
 
 
-def _run_local(transport, system, user, temperature):
+def _run_local(transport, system, user, temperature, image=None):
     from .local_llm_node import (
         generate_local_text, _run_llamacpp_inference, ensure_local_model_handle,
     )
     handle = transport.get("handle") if isinstance(transport, dict) else None
     if isinstance(handle, dict) and handle.get("released"):
         ensure_local_model_handle(handle)
+    capable = _local_vision_capable(handle)
+    if image is not None and not capable:
+        raise ValueError("请连接支持图像输入的本地视觉模型。")
     if isinstance(handle, dict) and handle.get("backend") == "llama.cpp" and handle.get("llm") is not None:
         text, error, _elapsed = _run_llamacpp_inference(
-            handle["llm"], [], user, system,
+            handle["llm"], [image] if image is not None else [], user, system,
             2048, max(0.05, min(2.0, float(temperature))), 0.95, True, -1,
             bool(handle.get("thinking", False)), int(handle.get("thinking_budget", 4096) or 4096), 1.0,
         )
         if error:
             raise RuntimeError(error)
         return text
+    if image is not None:
+        return _run_local_transformers_vision(handle, system, user, temperature, image)
     return generate_local_text(
         model_path=transport["path"],
         system_prompt=system,
@@ -1933,11 +2222,11 @@ def _run_local(transport, system, user, temperature):
     )
 
 
-def _call_llm(kind, transport, system, user, temperature):
+def _call_llm(kind, transport, system, user, temperature, image=None):
     if kind == "api":
-        return _run_api(transport, system, user, temperature)
+        return _run_api(transport, system, user, temperature, image=image)
     if kind == "local":
-        return _run_local(transport, system, user, temperature)
+        return _run_local(transport, system, user, temperature, image=image)
     raise RuntimeError("未连接任何模型（API / 本地大模型）。")
 
 
@@ -2205,14 +2494,22 @@ def _scene_duration_budget(scene):
     return seconds, label
 
 
-def _skill_reference_context(project, scene):
-    """Describe stable native reference tags to the model without reading media pixels."""
+def _skill_media_refs(project, scene):
     disabled = set(_disabled_scene_tokens(scene))
-    lines = []
+    cast = scene.get("castTags")
+    if isinstance(cast, list):
+        allowed = {tag for tag in cast if isinstance(tag, str)}
+        disabled.update(_character_reference_tags(project) - allowed)
     for item, number, tag_name in _numbered_media(project):
         token = f"<{tag_name} {number}>"
-        if token in disabled:
-            continue
+        if token not in disabled:
+            yield token, item
+
+
+def _skill_reference_context(project, scene):
+    """Describe stable native reference tags and user declarations."""
+    lines = []
+    for token, item in _skill_media_refs(project, scene):
         media_type = str(item.get("type") or "image")
         name = str(item.get("name") or item.get("originalName") or item.get("filename") or "").strip()
         kind = str(item.get("kind") or "reference").strip()
@@ -2226,6 +2523,8 @@ def _skill_reference_context(project, scene):
             details.append("用途=" + purpose)
         if retention:
             details.append(retention)
+        if gender := item.get("characterGender"):
+            details.append("角色身份=" + gender)
         if media_type == "video":
             details.append("原声=" + ("启用" if item.get("useEmbeddedAudio") else "关闭"))
         lines.append(f"- {token}: " + " | ".join(details))
@@ -2235,7 +2534,55 @@ def _skill_reference_context(project, scene):
         "【当前场景可用参考素材】\n" + "\n".join(lines) + "\n"
         "仅在语义确实匹配时使用上述原生标签；必须逐字保留标签，"
         "不得虚构未列出的 <Picture N>/<Video N>/<Audio N>。\n"
+        "角色参考中明确填写的名称和身份优先，场景、分镜和声音描述须一致。"
+        "未指定性别时按用户明确的剧情设定；两处都未指定时使用角色名，避免猜测性别、代词或声线。"
+        "同一角色优先绑定一个主标签；只有明确标注为同一角色的不同角度才给同一角色使用多个标签。\n"
     )
+
+
+def _skill_visual_refs(project, scene):
+    return [(tag, item) for tag, item in _skill_media_refs(project, scene) if item.get("type") == "image"][:12]
+
+
+def _skill_reference_sheet(refs, tail=None):
+    """Send a single, bounded image compatible with both local and API vision transports."""
+    if not refs:
+        return tail, ""
+    from PIL import Image, ImageDraw, ImageOps
+
+    width, height, header = 320, 384, 24
+    columns = min(4, len(refs))
+    rows = (len(refs) + columns - 1) // columns
+    tail_height = 384 if tail is not None else 0
+    sheet = Image.new("RGB", (width * columns, tail_height + height * rows), "#20242d")
+    draw = ImageDraw.Draw(sheet)
+    if tail is not None:
+        preview = ImageOps.contain(tail, (sheet.width, tail_height - header))
+        sheet.paste(preview, ((sheet.width - preview.width) // 2, header))
+        draw.text((8, 5), "APPROVED TAIL FRAME", fill="white")
+    for index, (tag, item) in enumerate(refs):
+        x, y = (index % columns) * width, tail_height + (index // columns) * height
+        path = _media_path(item.get("filename"))
+        try:
+            if not path:
+                raise FileNotFoundError
+            with Image.open(path) as source:
+                if source.width * source.height > 64_000_000:
+                    raise ValueError("图片超过 6400 万像素")
+                photo = ImageOps.exif_transpose(source).convert("RGBA")
+                photo.thumbnail((width - 8, height - header - 4), Image.Resampling.LANCZOS)
+                sheet.paste(photo, (x + (width - photo.width) // 2, y + header), photo)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise ValueError(f"无法读取参考图 {tag}，请检查导演台参考素材。") from error
+        draw.text((x + 8, y + 5), tag, fill="white")
+    context = (
+        "【已附视觉参考】每个图块左上角标注原生 <Picture N>。按图块对应的标签识别角色外观和服装。"
+        "角色名称、性别与身份以用户明确填写的资料为准。未指定的身份和声线保留不确定性。"
+        "同一角色跨镜使用同一个已确认标签，未明确属于同一角色的图不要混用。"
+    )
+    if tail is not None:
+        context += "最上方 APPROVED TAIL FRAME 用于接续动作和机位，角色图用于确定身份与外观。"
+    return sheet, context + "\n"
 
 
 def _adjacent_scene_context(scenes, scene_index):
@@ -2252,6 +2599,7 @@ def _adjacent_scene_context(scenes, scene_index):
             tail = str(previous_shots[-1].get("content") or "").strip()
         if not tail:
             tail = previous_text[-1200:]
+        handoff = _short_director_text(previous.get("endState"), 600)
         lines.append(
             "上一场景：%s（%s 秒）\n承接结尾：%s" % (
                 str(previous.get("title") or "未命名"),
@@ -2259,6 +2607,8 @@ def _adjacent_scene_context(scenes, scene_index):
                 tail or "(尚无内容)",
             )
         )
+        if handoff:
+            lines.append("上一场计划交棒：" + handoff + "。先延续人物朝向、视线、正在进行的动作、道具归属和环境声。")
     if scene_index + 1 < len(scenes):
         following = scenes[scene_index + 1] if isinstance(scenes[scene_index + 1], dict) else {}
         lines.append(
@@ -2267,6 +2617,8 @@ def _adjacent_scene_context(scenes, scene_index):
                 str(following.get("defaultSeconds") or 10),
             )
         )
+        if next_beat := _short_director_text(following.get("storyBeat"), 450):
+            lines.append("下一场剧情方向：" + next_beat + "。在当前结尾提供可见线索，将下一场的关键动作留给下一场。")
     return "【相邻场景承接】\n" + "\n\n".join(lines) + "\n" if lines else ""
 
 
@@ -2355,14 +2707,368 @@ def _scene_memory_record(scene):
     }
 
 
+def _short_director_text(value, limit):
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _schedule_bounds(settings, scene):
+    if settings.get("scheduleMode") != "model" or scene.get("lockTiming") is True:
+        return None
+    try:
+        minimum = float(settings.get("scheduleMinSeconds", H3_MIN_SCENE_SECONDS))
+        maximum = float(settings.get("scheduleMaxSeconds", H3_MAX_SCENE_SECONDS))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(minimum) or not math.isfinite(maximum):
+        return None
+    lower, upper = max(H3_MIN_EDIT_SECONDS, minimum), min(H3_MAX_SCENE_SECONDS, maximum)
+    if lower > upper:
+        return None
+    return lower, upper
+
+
+def _model_seconds(value):
+    if isinstance(value, str):
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*", value, re.I)
+        value = float(match[1]) if match else None
+    return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
+def _scheduled_scene_seconds(value, bounds, default):
+    value = _model_seconds(value) or default
+    return round(max(bounds[0], min(bounds[1], value)), 3)
+
+
+def _generated_seconds(data, bounds, default):
+    measured = _model_seconds(data.get("scheduledSeconds"))
+    if measured is None and isinstance(script := data.get("preamble"), str):
+        ends = re.findall(r"^\s*(?:Time range|时间范围|时间区间)\s*[:：][^\n]*?(?:--?>|→|–)\s*([\d:.]+)", script, re.I | re.M)
+        measured = max((_parse_h3_timecode(end) or 0 for end in ends), default=0) or None
+    if measured is None and isinstance(shots := data.get("shots"), list) and shots:
+        lengths = [_model_seconds(shot.get("estSeconds")) if isinstance(shot, dict) else None for shot in shots]
+        if all(lengths):
+            measured = sum(lengths)
+    return _scheduled_scene_seconds(measured, bounds, default)
+
+
+def _skill_languages(project, request):
+    skill = project.get("skill") if isinstance(project.get("skill"), dict) else {}
+    visual = str(request.get("promptLanguage") or skill.get("promptLanguage") or "en").lower()
+    dialogue = str(request.get("dialogueLanguage") or skill.get("dialogueLanguage") or "Chinese").strip()
+    return ("简体中文" if visual == "zh" else "English"), dialogue or "Chinese"
+
+
+def _build_story_plan(project, request, kind, transport, temperature, director_skill, image=None, visual_context=""):
+    skill = project.get("skill") if isinstance(project.get("skill"), dict) else {}
+    limit = request.get("sceneLimit", skill.get("storySceneLimit", 4))
+    if type(limit) is not int or not 1 <= limit <= 12:
+        raise ValueError("单次规划场景上限须为 1 至 12。")
+    minimum = 2 if request.get("startContinuously") is True and limit >= 2 else 1
+    default = _scene_duration_budget({"defaultSeconds": project.get("globalDuration", 7)})[0]
+    bounds = _schedule_bounds(skill, {})
+    if skill.get("scheduleMode") == "model" and not bounds:
+        raise ValueError("请设置有效的 2 至 15 秒场景时长区间。")
+    bounds = bounds or (H3_MIN_EDIT_SECONDS, H3_MAX_SCENE_SECONDS)
+    manual = skill.get("scheduleMode") == "manual"
+    timing = (
+        f"使用固定场长 {default:g} 秒，并据此拆分动作。" if manual else
+        f"分别为每场填写 {bounds[0]:g}–{bounds[1]:g} 秒内的数值 scheduledSeconds。"
+        "按动作复杂度、台词及切镜节奏估算，只有剧情确实需要时才使用相同场长。"
+    )
+    visual_language, _ = _skill_languages(project, request)
+    foundation = _short_director_text(project.get("foundation"), 8000)
+    outline = _short_director_text(project.get("storyOutline"), 4000)
+    pacing = "\n".join(f"- {key}：{start}–{end} 秒，{note}" for key, (start, end, note) in _SCENE_PACING.items())
+    ref_context = _skill_reference_context(project, {})
+    user = (
+        f"【项目类型】{project.get('workflowType', 'ai_drama')}\n"
+        f"【已有的世界观和角色设定】{foundation or '待拟定'}\n"
+        f"【已有的剧情大纲】{outline or '待拟定'}\n"
+        f"【素材】\n{ref_context}\n"
+        f"{visual_context}"
+        f"【创意要求】{_short_director_text(request.get('hint'), 4000) or '自行构思一个可拍摄的开头'}\n"
+        "先确定世界规则、人物身份和关系、关键道具、视觉风格及连续性约束，写入 foundation。"
+        "已有的世界观和剧情不得改写。storyOutline 概括开端、变化和待解决的线索。\n"
+        f"由你根据叙事节拍决定场数，在 {minimum} 到 {limit} 场内用足够的场景讲清故事，无需凑满上限。"
+        "首场必须无依赖地建立人物、地点和动作目标，"
+        "默认开场围绕主角与触发事件展开，只安排当前动作需要的角色。"
+        "其他角色在剧情需要他们行动、对话或改变局势时再登场。明确要求群像开场时按创意要求执行。"
+        "每场用 castTags 列出实际登场的角色图标签，可用空数组表示本场没有角色图。"
+        "仅能选角色参考，不得把道具、环境或整个素材池写入 castTags。"
+        "首次登场时在 storyBeat 写清楚角色如何入画及其动作。\n"
+        "结尾用一个可拍摄的未完成动作或清晰的画面状态交棒。后续场从上一场末态进入。"
+        "地点变化时先设计动作匹配、视线匹配或声音先行，场内按叙事需要切镜。\n"
+        f"{timing}\n场景类型与参考节奏：\n{pacing}\n"
+        f"场景标题 title、剧情动作 storyBeat、交棒画面 endState 使用 {visual_language}。\n"
+        "仅输出 JSON："
+        '{"foundation":"…","storyOutline":"…","scenes":[{"title":"…","storyBeat":"…",'
+        '"endState":"…","castTags":["<Picture 1>"],"sceneType":"action","scheduledSeconds":null}]}'
+    )
+    guidance = _compose_director_guidance("plan_story", request, director_skill, project)
+    system = "你是短剧导演。输出结构化 JSON。\n" + guidance
+    parsed = _extract_json(_call_llm(kind, transport, system, user, temperature, **({"image": image} if image is not None else {})))
+    if not isinstance(parsed, dict):
+        raise ValueError("模型未返回结构化场景计划。")
+    foundation = foundation or _short_director_text(parsed.get("foundation"), 8000)
+    outline = outline or _short_director_text(parsed.get("storyOutline"), 4000)
+    rows = parsed.get("scenes")
+    if not foundation or not outline or not isinstance(rows, list) or not minimum <= len(rows) <= limit:
+        raise ValueError(f"计划需要包含世界观与角色、剧情大纲，以及 {minimum} 至 {limit} 个场景。")
+    character_tags = _character_reference_tags(project)
+    scenes = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("场景计划条目无效。")
+        title = _short_director_text(row.get("title"), 120)
+        beat = _short_director_text(row.get("storyBeat"), 1600)
+        if not title or not beat:
+            raise ValueError("每个场景需要标题和具体的剧情动作。")
+        scene_type = str(row.get("sceneType") or "")
+        pacing_range = _SCENE_PACING.get(scene_type)
+        fallback = (pacing_range[0] + pacing_range[1]) / 2 if pacing_range else default
+        scene = {
+            "title": title,
+            "storyBeat": beat,
+            "endState": _short_director_text(row.get("endState"), 600),
+            "sceneType": scene_type if scene_type in _SCENE_PACING else "auto",
+            "defaultSeconds": default if manual else _scheduled_scene_seconds(row.get("scheduledSeconds"), bounds, fallback),
+        }
+        if isinstance(cast := row.get("castTags"), list):
+            scene["castTags"] = list(dict.fromkeys(
+                tag for tag in cast if isinstance(tag, str) and tag in character_tags
+            ))
+        scenes.append(scene)
+    return {"foundation": foundation, "storyOutline": outline, "scenes": scenes}
+
+
+def _story_continuation_context(project, source):
+    lines = [
+        "【剧情续写】延续已批准片段，保留主体身份、环境、关键道具和已有剧情约束，"
+        "从真实结尾衔接到一个新的可执行叙事节点。不要把尾帧编成新的素材标签。"
+    ]
+    outline = _short_director_text(project.get("storyOutline"), 3000)
+    if outline:
+        lines.append("【后续方向（用户大纲）】\n" + outline)
+
+    records = project.get("storyMemory")
+    source_run_key = source.get("run_key") or source["run_id"]
+    latest = {}
+    if isinstance(records, list):
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            run_id, index, revision = (item.get(key) for key in ("runId", "index", "revision"))
+            if (not isinstance(run_id, str) or not run_id or type(index) is not int
+                    or index < 0 or type(revision) is not int or revision < 1):
+                continue
+            run_key = _short_director_text(item.get("runKey"), 64) or run_id
+            if run_id == source["run_id"] and run_key != source_run_key:
+                continue
+            if run_id == source["run_id"] and (
+                index > source["index"] or (index == source["index"] and revision != source["revision"])
+            ):
+                continue
+            key = (run_key, index)
+            if key not in latest or revision >= latest[key]["revision"]:
+                latest[key] = item
+
+    source_key = (source_run_key, source["index"])
+    current = latest.pop(source_key, {})
+    for item in [*list(latest.values())[-7:], current]:
+        summary = _short_director_text(item.get("summary"), 600)
+        if summary:
+            lines.append("【成片记忆】" + summary)
+        excerpt = _short_director_text(item.get("planExcerpt"), 600)
+        if excerpt and item is not current:
+            lines.append("【过往计划稿，仅供参考】" + excerpt)
+    source_excerpt = source.get("plan_excerpt") or _short_director_text(current.get("planExcerpt"), 1200)
+    if source_excerpt:
+        lines.append("【上一段计划稿，仅供参考，不能据此认定已出现在成片中】\n" + source_excerpt)
+    return "\n".join(lines), bool(_short_director_text(current.get("summary"), 600))
+
+
+def _variation_context(scene):
+    premise = _short_director_text(_active_scene_text(scene, scene.get("preamble", "")), 1800)
+    shot_details = []
+    for shot in (scene.get("shots") or [])[:6]:
+        if isinstance(shot, dict):
+            shot_details.extend(_short_director_text(shot.get(key), 180) for key in ("content", "action", "camera"))
+    return (
+        "【场景变奏】保留原有情节前提、主体身份以及关键结果，改用新的动作路径、机位、景别和节奏。"
+        "\n原场景前提：" + (premise or _short_director_text(scene.get("title"), 180))
+        + "\n已有拍法：" + " / ".join(filter(None, shot_details))
+    )
+
+
+def _authoring_card(project, scene, request, settings):
+    token = f"{project.get('baseSeed', 0)}:{scene.get('id')}:{request.get('requestId') or ''}"
+    seed = int(hashlib.sha256(token.encode("utf-8")).hexdigest()[:16], 16)
+    pv = project.get("pv") if isinstance(project.get("pv"), dict) else {}
+    return generate_pv_cards(
+        character_context="\n".join(filter(None, (
+            _short_director_text(project.get("foundation"), 2400),
+            _short_director_text(scene.get("title"), 180),
+        ))),
+        creative_brief=request.get("hint") or pv.get("creativeBrief") or "",
+        draw_mode=pv.get("drawMode") or "balanced",
+        card_count=1,
+        seed=seed,
+        history=settings.get("cardHistory") or pv.get("history") or [],
+        model_mode="local_only",
+    )
+
+
+_CARD_MEDIA_TOKEN_RE = re.compile(
+    r"<\s*(?:Picture|Video|Audio|Subject)(?![a-z_])[^<>\r\n]*>|@(?:ref|图片|视频|音频)\s*-?\d+",
+    re.IGNORECASE,
+)
+
+
+def _card_text_key(text):
+    return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def _card_media_tokens(project, scene):
+    disabled = {token.casefold() for token in _disabled_scene_tokens(scene)}
+    subjects = str(project.get("mode") or "t2v").lower() in ("r2v", "rv2v", "v2v")
+    subject_number = 0
+    tokens = {}
+    for item, number, label in _numbered_media(project):
+        physical = f"<{label} {number}>"
+        role = item.get("role") or _default_media_role(item.get("type"), item.get("kind"))
+        subject = ""
+        if subjects and role in _SUBJECT_ROLES:
+            subject_number += 1
+            subject = f"<Subject {subject_number}>"
+        if physical.casefold() not in disabled:
+            tokens[physical] = physical
+            if subject and subject.casefold() not in disabled:
+                tokens[subject] = physical
+    return tokens
+
+
+def _validated_sampling_card(value, media_tokens, recent_script_keys, recent_tag_keys):
+    script = value.get("preamble") if isinstance(value, dict) else None
+    script = script.strip() if isinstance(script, str) else ""
+    script_key = _card_text_key(script)
+    if not script_key:
+        raise ValueError("模型未返回有效的抽卡台本。")
+    if script_key in recent_script_keys:
+        raise ValueError("台本与近期轮次重复。")
+
+    tags = value.get("creativeTags")
+    if not isinstance(tags, list) or not 1 <= len(tags) <= 8 or not all(isinstance(tag, str) for tag in tags):
+        raise ValueError("请选择 1–8 个原创创意标签。")
+    tags = [" ".join(tag.split()) for tag in tags]
+    tag_keys = frozenset(_card_text_key(tag) for tag in tags)
+    if "" in tag_keys or any(len(tag) > 64 or _CARD_MEDIA_TOKEN_RE.search(tag) for tag in tags):
+        raise ValueError("创意标签需要使用简短描述，素材引用应写入台本。")
+    if len(tag_keys) != len(tags) or tag_keys in recent_tag_keys:
+        raise ValueError("创意标签重复。")
+
+    dialogues = []
+    rows = value.get("dialogues")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            role = _short_director_text(row.get("role"), 80)
+            text = _short_director_text(row.get("text"), 1200)
+            if role and text:
+                dialogues.append({"role": role, "text": text, "time": _short_director_text(row.get("time"), 24)})
+    contents = "\n".join([script, *(f"{row['role']} {row['text']}" for row in dialogues)])
+    referenced = set(_CARD_MEDIA_TOKEN_RE.findall(contents))
+    if referenced.difference(media_tokens):
+        raise ValueError("台本包含未启用、不存在或格式无效的素材标签。")
+    physical_tags = {token for token in referenced if media_tokens[token] == token}
+    if physical_tags and any(media_tokens[token] not in physical_tags for token in referenced):
+        raise ValueError("使用主体标签时需要在台本中引用相应素材标签。")
+    return {"preamble": script, "creativeTags": tags, "shots": [], "dialogues": dialogues}
+
+
+def author_h3_card_round(project, scene, *, api_config=None, local_model=None, director_skill="",
+                         recent_prompts=(), recent_tags=(), nonce=""):
+    """Author one fresh sampling draft, using authored scenes as read-only input."""
+    settings = project.get("skill") if isinstance(project.get("skill"), dict) else {}
+    refs = _skill_visual_refs(project, scene) if settings.get("readReferenceImages") is True else []
+    kind, transport = _select_transport(api_config, local_model, settings.get("modelPref"), require_vision=True) if refs else (
+        _select_transport(api_config, local_model, settings.get("modelPref"))
+    )
+    if not kind:
+        raise ValueError("请连接支持图像输入的模型。" if refs else "抽卡生成需要连接 API 或本地语言模型。")
+    image, visual_context = _skill_reference_sheet(refs)
+
+    recent_scripts = [text for text in recent_prompts if isinstance(text, str) and text.strip()]
+    script_keys = {_card_text_key(text) for text in recent_scripts}
+    original = scene.get("preamble")
+    if isinstance(original, str):
+        script_keys.add(_card_text_key(original))
+    if recent_tags and all(isinstance(value, str) for value in recent_tags):
+        recent_tags = [recent_tags]
+    tag_groups = [
+        [tag for tag in group if isinstance(tag, str) and tag.strip()]
+        for group in recent_tags if isinstance(group, (list, tuple))
+    ]
+    tag_keys = {frozenset(_card_text_key(tag) for tag in group) for group in tag_groups}
+    media_tokens = _card_media_tokens(project, scene)
+    bounds = _schedule_bounds(settings, scene)
+
+    context = [
+        "【抽卡生成】本轮请独立创作新的动作、构图和运镜。保留世界观、人物身份与用户约束。",
+        "按允许区间选择本轮时长。" if bounds else "沿用当前场景时长。",
+        "原创描述使用 creativeTags 数组中的 1–8 个不重复简短标签，并在台本中落实这些创意。",
+        "素材标签只在台本中逐字引用。若同时使用主体标签和实际素材标签，请写出每个主体对应的素材标签。",
+        "有对白时在 dialogues 中提供角色、台词与时间码，纯动作场景用空数组。",
+        "本轮标识仅提示创意更新：" + json.dumps(str(nonce or "")[:120], ensure_ascii=False),
+    ]
+    if media_tokens:
+        context.append("本场可用的原生素材标签：" + " / ".join(media_tokens))
+    if recent_scripts:
+        context.append("避免复用这些已用台本的动作和构图：" + json.dumps(
+            [text[:800] for text in recent_scripts[-6:]], ensure_ascii=False,
+        ))
+    if tag_groups:
+        context.append("近期创意标签组合：" + json.dumps(
+            [[tag[:64] for tag in group[:8]] for group in tag_groups[-6:]], ensure_ascii=False,
+        ))
+    request = {
+        name: settings[name] for name in ("profile", "skillPolicy", "promptLanguage", "dialogueLanguage")
+        if name in settings
+    }
+    request.update({"_samplingCard": True, "_authoringContext": "\n".join(context),
+                    "_fillSceneTitle": not str(scene.get("title") or "").strip(),
+                    "_visualReferenceContext": visual_context})
+    if bounds:
+        request["_scheduleBounds"] = bounds
+    blank_scene = {**scene, "preamble": "", "shots": [], "dialogues": []}
+    system, prompt = _build_skill_prompts(
+        "script", project, blank_scene, _short_director_text(settings.get("hint"), 3000), director_skill, request,
+    )
+    user_prompt = prompt
+    temperature = settings.get("temperature") or 0.75
+    for _ in range(2):
+        content = _extract_json(_call_llm(kind, transport, system, user_prompt, temperature, **({"image": image} if image is not None else {})))
+        try:
+            card = _validated_sampling_card(content, media_tokens, script_keys, tag_keys)
+            if bounds:
+                card["scheduledSeconds"] = _generated_seconds(content, bounds, _scene_duration_budget(scene)[0])
+            if request["_fillSceneTitle"] and (title := _short_director_text(content.get("sceneTitle"), 120)):
+                card["sceneTitle"] = title
+            return {**card, "transport": kind}
+        except ValueError as error:
+            last_error = str(error)
+            user_prompt = f"{prompt}\n【重试】上次结果未通过校验。{last_error}请重新创作完整台本和标签。"
+    raise ValueError(f"抽卡生成失败：{last_error}")
+
+
 def _build_skill_prompts(task, project, scene, hint, director_skill="", request=None):
     """返回 (system, user) 提示词。"""
     foundation = (project.get("foundation") or "").strip()
-    director_skill = (director_skill or project.get("director_skill") or "").strip()
-    director_skill = _compose_director_guidance(task, request, director_skill)
+    director_skill = _compose_director_guidance(task, request, director_skill, project)
     if str(project.get("workflowType") or "") == "character_pv":
         director_skill += (
-            "\n\n## Adaptive PV grammar override\n\n"
+            "\n\n## Adaptive PV grammar defaults\n\n"
+            "Use these defaults where the active Director Skills leave the PV structure open. "
             "The Hook/Reveal/Signature/Impact/Hero-Hold pattern is optional vocabulary, not a mandatory "
             "five-part template. Build the number and order of beats from the selected theme, editing "
             "grammar, character action, source material, duration and music. Vary action paths, shot order "
@@ -2372,18 +3078,52 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
     title = (scene.get("title") or "").strip() or "未命名场景"
     preamble = _active_scene_text(scene, scene.get("preamble") or "")
     _duration_seconds, duration_label = _scene_duration_budget(scene)
-    duration_context = f"【场景时长预算】{duration_label} 秒（以导演台当前场景设置为准）\n"
+    duration_budget = f"{duration_label} 秒"
+    duration_context = f"【场景时长预算】{duration_budget}（以导演台当前场景设置为准）\n"
+    request = request if isinstance(request, dict) else {}
+    additional_fields = {}
+    if request.get("_samplingCard"):
+        additional_fields["creativeTags"] = ["..."]
+        additional_fields["dialogues"] = [{"role": "...", "text": "...", "time": "00:00.000"}]
+    schedule = request.get("_scheduleBounds")
+    pacing = _SCENE_PACING.get(str(scene.get("sceneType") or ""))
+    if pacing:
+        if schedule:
+            suggested_min = max(schedule[0], pacing[0])
+            suggested_max = min(schedule[1], pacing[1])
+            if suggested_min <= suggested_max:
+                pacing = (suggested_min, suggested_max, pacing[2])
+        pacing_context = f"【场景节奏】{pacing[2]}。参考 {pacing[0]:g}–{pacing[1]:g} 秒，时长预算优先。\n"
+    else:
+        pacing_context = "【场景节奏】按动作完成、台词停顿和视线变化决定停留与切点。\n"
+    if schedule:
+        duration_context = (
+            f"【场景时长预算】针对本场动作和剪辑节奏，在 {schedule[0]:g} 至 {schedule[1]:g} 秒内"
+            "选出适合本场的数值 scheduledSeconds，随后按这个秒数编排全部时间码。"
+            "当前场长供比较，按实际动作、台词与镜头数量决定是否调整。\n"
+        )
+        duration_budget = "所选 scheduledSeconds 秒"
+        additional_fields["scheduledSeconds"] = None
+    continuation_details = ""
+    visual_language, dialogue_language = _skill_languages(project, request)
+    if request.get("_fillSceneTitle") or request.get("_continuationFirst"):
+        additional_fields["sceneTitle"] = ""
+        continuation_details += f"在 JSON 的 sceneTitle 填写一个简短的 {visual_language} 场景标题。\n"
+    if request.get("_continuationFirst"):
+        continuation_details += "从所附的已批准上一段最后一帧接续动作、视线、道具和空间状态。\n"
+        if request.get("_includeStoryRecap"):
+            additional_fields["storyRecap"] = "..."
+            continuation_details += (
+                "storyRecap 只记录上一段尾帧能直接观察到的动作或状态，以及用户已记录的成片事实。"
+                "无法确认的内容应省略。计划稿和新台本中的事件不可作为上一段成片事实。\n"
+            )
+    extra_json = "," + json.dumps(additional_fields, ensure_ascii=False)[1:-1] if additional_fields else ""
     director_ctx = ""
     if director_skill:
         director_ctx = "【导演技能库 / Director Skill】\n" + director_skill + "\n\n"
-    request = request if isinstance(request, dict) else {}
-    prompt_language = str(request.get("promptLanguage") or "en").lower()
-    prompt_language = "zh" if prompt_language == "zh" else "en"
-    dialogue_language = str(request.get("dialogueLanguage") or "Chinese").strip() or "Chinese"
-    visual_language = "简体中文" if prompt_language == "zh" else "English"
     format_rules = (
         "【MiniMax H3 输出规范】\n"
-        f"- 所有画面、主体、动作、场景、灯光、镜头与声音描述必须统一使用 {visual_language}，不得中英混写。\n"
+        f"- 场景和镜头标题、台本标题与画面、动作、灯光、镜头、声音描述统一使用 {visual_language}。\n"
         f"- 台词必须写为 <d>[{dialogue_language}] 原文</d>；角色名和稳定 (S1)/(S2) 编号写在标签外。\n"
         "- 每镜按 主体与动作 → 环境与光线 → 景别与构图 → 运镜 → 声音 的顺序写成自包含描述。\n"
         "- camera 字段使用自然语言运镜：Truck/Pan/Push/Pull/Pedestal/Tilt/Zoom/"
@@ -2400,26 +3140,71 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
     if isinstance(request.get("pv"), dict):
         directive_project["pv"] = request["pv"]
     project_directives = "\n\n".join(filter(None, (
-        _build_interaction_directive(directive_project, scene),
+        _build_interaction_directive(directive_project, scene, include_duration=not schedule),
         _build_pv_directive(directive_project, scene),
     )))
     memory_ctx = str(request.get("_memoryContext") or "")
-    common_ctx = reference_ctx + (chain_ctx + "\n" if chain_ctx else "")
+    common_ctx = (f"【世界观与角色设定】\n{foundation}\n\n" if foundation else "") + reference_ctx
+    common_ctx += str(request.get("_visualReferenceContext") or "")
+    if chain_ctx:
+        common_ctx += chain_ctx + "\n"
     if memory_ctx:
         common_ctx += memory_ctx + "\n"
+    if request.get("_authoringContext"):
+        common_ctx += request["_authoringContext"] + "\n"
+    common_ctx += continuation_details
+    for label, value in (
+        ("剧情大纲", project.get("storyOutline")),
+        ("本场剧情动作", scene.get("storyBeat")),
+        ("本场交棒画面", scene.get("endState")),
+    ):
+        if text := _short_director_text(value, 4000):
+            common_ctx += f"【{label}】{text}\n"
+    common_ctx += pacing_context
+    if cut_style := _CUT_STYLE.get(str(scene.get("cutStyle") or "")):
+        common_ctx += f"【切镜方式】{cut_style}\n"
+    common_ctx += "场内按动机选择长镜、动作点切、视线匹配或声音先行。连续场景的首镜先承接上一段动作与机位，再安排必要的切镜。\n"
+    if isinstance(scene.get("castTags"), list):
+        common_ctx += "只安排本场剧情动作中实际登场的角色。角色图以本场参考列表为准。大纲和相邻场景中的其他角色等到剧情指定的时机再登场。\n"
     if project_directives:
         common_ctx += "【项目专项合同】\n" + project_directives + "\n"
+    interaction = directive_project.get("interaction") or {}
+    if (
+        project.get("workflowType") == "character_interaction" and isinstance(interaction, dict)
+        and interaction.get("enabled") and interaction.get("automationEnabled")
+    ):
+        guidance = [
+            instruction for key, instruction in (
+                ("autoScene", "从角色目标安排清晰的场景动作与环境反应。"),
+                ("autoEffects", "让特效跟随动作发生，保留面部和关键道具可读性。"),
+                ("autoCamera", "按动作和情绪选景别及机位，遵守视线轴。"),
+                ("autoQualityCheck", "检查人物朝向、位置、道具状态和声音是否与衔接要求一致。"),
+            ) if interaction.get(key)
+        ]
+        if guidance:
+            common_ctx += "【角色交互编排】\n" + "\n".join(guidance) + "\n"
     if task == "script":
+        ip_tasks = request.get("_ipTasks") or []
+        schema = '{"preamble":"..."' + extra_json
+        if ip_tasks:
+            if "shots" in ip_tasks:
+                schema += (
+                    ',"shots":[{"title":"","time":"00:00.000","estSeconds":2.5,'
+                    '"framing":"","content":"","action":"","camera":"","sound":"","transitionOut":""}]'
+                )
+            if "dialogue" in ip_tasks:
+                schema += ',"dialogues":[{"role":"","text":"","time":"00:00.000"}]'
+            schema += ',"music":""'
+        schema += "}"
         user = (
-            "【Shared prompt / 世界构建】\n" + (foundation or "(无，请自行设定统一风格)") + "\n\n"
-            + common_ctx + "\n" + format_rules + "\n"
+            common_ctx + "\n" + format_rules + "\n"
             "【场景标题】" + title + "\n"
             + duration_context +
             "【用户额外指令】" + (hint or "(无)") + "\n\n"
             "请撰写该场景的完整台本（screenplay）。要求：\n"
             "1. 用 [Shot 1]、[Shot 2]… 标记划分镜头；\n"
-            f"2. 根据 {duration_label} 秒的场景总预算决定镜头数量和节奏；"
-            f"各镜头时长合计约为 {duration_label} 秒，"
+            f"2. 根据 {duration_budget} 的场景总预算决定镜头数量和节奏；"
+            f"各镜头时长合计约为 {duration_budget}，"
             "不要套用固定的 10 秒单镜头假设；\n"
             f"3. 每镜单独写一行精确剪辑区间：Time range: MM:SS.mmm --> MM:SS.mmm | "
             f"frames [start,end) @ {int(project.get('fps') or H3_FPS)} fps | Duration: 0.000 s；"
@@ -2428,8 +3213,15 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
             "不得出现“如前所述”“同上”等承接语；\n"
             f"5. 发声者按首次发声顺序稳定编号，例：角色名 (S1) says: "
             f"<d>[{dialogue_language}] 简洁台词</d>；\n"
-            "6. 输出 ONLY JSON：{\"preamble\":\"...\"}\n"
+            f"6. 输出 ONLY JSON：{schema}\n"
         )
+        if ip_tasks:
+            user += ("preamble 和 shots 应描述同一套动作、画面与时间。"
+                     "如有 shots，第一条 content 自包含并明确首帧锚点，"
+                     "每条填写起点和时长，连续覆盖交付时长。"
+                     "music 单独填写配乐方向，无配乐时留空。\n")
+            if "dialogue" not in ip_tasks:
+                user += "本次未选择台词，生成无对白台本。\n"
         return _SKILL_SYSTEM, director_ctx + user
     if task == "shots":
         user = (
@@ -2441,10 +3233,10 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
             "{\"shots\":[{\"title\":\"\",\"time\":\"00:00.000\",\"framing\":\"\","
             "\"content\":\"\",\"camera\":\"\",\"lens\":\"\",\"intent\":\"\","
             "\"action\":\"\",\"sound\":\"\",\"transitionIn\":\"\",\"transitionOut\":\"\","
-            "\"estSeconds\":2.5}]}\n"
+            "\"estSeconds\":2.5}]" + extra_json + "}\n"
             f"要求：time 从 00:00.000 起并对齐 {int(project.get('fps') or H3_FPS)} fps 帧边界；"
             "每个 estSeconds 必须大于 0，"
-            f"所有 estSeconds 之和约等于 {duration_label} 秒，且不得超出该场景预算；framing 用 "
+            f"所有 estSeconds 之和约等于 {duration_budget}，且不得超出该场景预算；framing 用 "
             "extreme_close_up / close_up / medium_shot / cowboy_shot / full_body / wide_shot "
             f"之一或空；content、camera、action、sound 均使用 {visual_language}，"
             "camera 用自然语言表达运镜类型、幅度和速度。"
@@ -2459,9 +3251,9 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
             "【现有台本】\n" + (preamble or "(空)") + "\n\n"
             "【已生成分镜】\n" + (shots_context or "[]") + "\n\n"
             "请提取 / 补全所有台词。输出 ONLY JSON：\n"
-            f"{{\"dialogues\":[{{\"role\":\"角色名\",\"text\":\"{dialogue_language} 台词\",\"time\":\"00:00.000\"}}]}}\n"
+            f"{{\"dialogues\":[{{\"role\":\"角色名\",\"text\":\"{dialogue_language} 台词\",\"time\":\"00:00.000\"}}]{extra_json}}}\n"
             f"要求：text 为简洁的 {dialogue_language} 台词；time 为该句出现的大致时间码，"
-            f"必须落在 0 至 {duration_label} 秒的场景范围内。"
+            f"必须落在 0 至 {duration_budget} 的场景范围内。"
         )
         return _SKILL_SYSTEM, director_ctx + user
     return _SKILL_SYSTEM, ""
@@ -2513,18 +3305,141 @@ def _director_skill_response(request):
     }
 
 
+def _author_ip_two_stage(
+    project, scene, tasks, hint, director_skill, request, kind, transport, temperature, sheet, anchor,
+):
+    """Analyze the labeled inputs first, then compile the approved directions into an Eagle scene."""
+    language, _ = _skill_languages(project, request)
+    seconds = _scene_duration_budget(scene)[0]
+    bounds = request.get("_scheduleBounds")
+    duration = f"{bounds[0]:g}–{bounds[1]:g} 秒" if bounds else f"{seconds:g} 秒"
+    anchor_rule = (
+        f"{anchor} 是开场场景图，第一镜从它的环境、光线和构图开始，第一镜引用该标签。"
+        "角色主体图只确定身份、脸、发型、服装、标志性配件和配色。"
+        "角色三视图的背景、陈列版式、多视角和站姿不得进入视频画面。"
+        "不得从三视图切换或变形到场景图。"
+    )
+    guidance = _compose_director_guidance("script", request, director_skill, project)
+    brief_prompt = "\n".join(filter(None, (
+        guidance,
+        _skill_reference_context(project, scene),
+        request.get("_visualReferenceContext"),
+        anchor_rule,
+        "世界观：" + _short_director_text(project.get("foundation"), 3000),
+        "本场意图：" + _short_director_text(scene.get("storyBeat"), 2000),
+        "用户要求：" + _short_director_text(hint, 3000),
+        f"交付时长 {duration}。用 {language} 填写内容。",
+        "区分看得见的素材事实和表演创意。围绕一个清楚的主动作编排开场、发展与收束。"
+        "写明表情、视线与镜头落点；头发、衣料、道具或环境反应随动作发生。"
+        "独立列出保留项、风险和声音方向。",
+        '只输出 JSON {"visibleFacts":"","performance":"","beats":[""],'
+        '"camera":"","sound":"","preserve":[""],"avoid":[""],"conflicts":[]}',
+    )))
+    brief = _extract_json(_call_llm(
+        kind, transport, "你是 IP 短片视觉简报导演。先读图，只输出结构化简报，暂不写台本。",
+        brief_prompt, min(temperature, 0.5), image=sheet,
+    ))
+    if not isinstance(brief, dict):
+        raise ValueError("阶段 1 未返回动态简报 JSON。")
+    brief = {
+        key: _short_director_text(brief.get(key), 1400)
+        for key in ("visibleFacts", "performance", "camera", "sound")
+    } | {
+        key: [text for item in brief[key][:12] if (text := _short_director_text(item, 400))]
+        for key in ("beats", "preserve", "avoid", "conflicts") if isinstance(brief.get(key), list)
+    }
+    if not brief["visibleFacts"] or not brief["performance"] or not brief.get("beats"):
+        raise ValueError("阶段 1 简报缺少素材事实、动作或节拍。")
+
+    context = {
+        **request,
+        "_fillSceneTitle": not str(scene.get("title") or "").strip(),
+        "_ipTasks": tasks,
+        "_authoringContext": anchor_rule + "\n【阶段 1 动态简报】\n" + json.dumps(brief, ensure_ascii=False),
+    }
+    system, prompt = _build_skill_prompts("script", project, scene, hint, director_skill, context)
+    allowed_tags = {tag for tag, _ in _skill_media_refs(project, scene)}
+    issue = ""
+    for _ in range(2):
+        correction = f"\n上次输出校验失败：{issue}。请返回完整 JSON。" if issue else ""
+        draft = _extract_json(_call_llm(kind, transport, system, prompt + correction, temperature, image=sheet))
+        if not isinstance(draft, dict) or not _short_director_text(draft.get("preamble"), 1):
+            issue = "缺少台本"
+            continue
+        shots = draft.get("shots")
+        dialogues = draft.get("dialogues")
+        if "shots" in tasks and (
+            not isinstance(shots, list) or not shots
+            or any(not isinstance(row, dict) or not _short_director_text(row.get("content"), 1) for row in shots)
+        ):
+            issue = "缺少有效分镜"
+            continue
+        if "dialogue" in tasks and (
+            not isinstance(dialogues, list) or any(not isinstance(row, dict) for row in dialogues)
+        ):
+            issue = "缺少台词数组。无对白使用空数组"
+            continue
+        authored = [draft["preamble"], json.dumps(shots, ensure_ascii=False), json.dumps(dialogues, ensure_ascii=False)]
+        scheduled_seconds = _generated_seconds(draft, bounds, seconds) if bounds else seconds
+        if "shots" in tasks:
+            elapsed = 0
+            fps = int(project.get("fps") or H3_FPS)
+            issue = ""
+            for shot in shots:
+                start = _parse_h3_timecode(shot.get("time"))
+                duration = _model_seconds(shot.get("estSeconds"))
+                if start is None or duration is None or abs(start - elapsed) > 1 / fps:
+                    issue = "分镜须从零开始，每镜时长为正数，切点之间不得有空隙或重叠"
+                    break
+                elapsed += duration
+            if issue or abs(elapsed - scheduled_seconds) > 1 / fps:
+                issue = issue or f"分镜时间须连续覆盖 {scheduled_seconds:g} 秒"
+                continue
+        first_shot = shots[0]["content"] if "shots" in tasks else draft["preamble"].split("[Shot 2]", 1)[0]
+        tokens = {match.group(0) for value in authored for match in _MEDIA_TAG_RE.finditer(value)}
+        if tokens - allowed_tags or anchor not in first_shot:
+            issue = "只能引用启用中的原生标签，且第一镜必须引用首帧锚点 " + anchor
+            continue
+        result = {
+            "preamble": draft["preamble"],
+            "shots": shots if "shots" in tasks else None,
+            "dialogues": dialogues if "dialogue" in tasks else None,
+            "music": _short_director_text(draft.get("music"), 1000),
+            "motionBrief": brief,
+        }
+        if context["_fillSceneTitle"]:
+            result["sceneTitle"] = _short_director_text(draft.get("sceneTitle"), 120)
+        if bounds:
+            result["scheduledSeconds"] = scheduled_seconds
+        return result
+    raise ValueError("阶段 2 台本校验失败：" + issue)
+
+
 def run_director_skill(project, scenes, request, api_config=None, local_model=None, director_skill=""):
     """运行导演 Skill，返回 {scene_id, preamble, dialogues, shots, transport, error}。"""
+    settings = project.get("skill") if isinstance(project.get("skill"), dict) else {}
+    request = {
+        "profile": settings.get("profile") or "balanced",
+        "skillPolicy": settings.get("skillPolicy") or "merge",
+        **request,
+    }
     out = _director_skill_response(request)
     try:
         requested_tasks = set(request.get("tasks") or [])
+        operation = out["operation"]
+        continuing = operation == "continue_scene"
+        generation_mode = str(request.get("generationMode") or "").strip().lower()
+        ip_two_stage = operation == "generate_scene" and generation_mode == "ip_two_stage"
+        if continuing or ip_two_stage:
+            requested_tasks.add("script")
+        if ip_two_stage:
+            requested_tasks.add("shots")
         # The generation chain is semantic, not checkbox-click order.
         tasks = [task for task in ("script", "shots", "dialogue") if task in requested_tasks]
         temperature = request.get("temperature", 0.7) or 0.7
         pref = request.get("modelPref", "local")
         hint = request.get("hint", "") or ""
 
-        operation = out["operation"]
         if operation == "pv_draw":
             scene = next(
                 (item for item in scenes if isinstance(item, dict)
@@ -2557,25 +3472,57 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
             })
             return out
 
-        kind, transport = _select_transport(api_config, local_model, pref)
+        scene_index = next((index for index, row in enumerate(scenes)
+                            if isinstance(row, dict) and str(row.get("id")) == str(out["scene_id"])), -1)
+        scene = scenes[scene_index] if scene_index >= 0 else None
+        reference_scope = {} if operation == "plan_story" else (scene or {})
+        if continuing:
+            reference_scope = {"disabledTokens": reference_scope.get("disabledTokens", [])}
+        visual_refs = _skill_visual_refs(project, reference_scope) if (
+            settings.get("readReferenceImages") is True and operation in {"plan_story", "generate_scene", "continue_scene"}
+        ) else []
+        if ip_two_stage:
+            if settings.get("readReferenceImages") is not True:
+                raise ValueError("IP 双阶段需要开启「AI 读取参考图」。")
+            anchors = [tag for tag, item in visual_refs if item.get("role") == "first_frame"]
+            if project.get("mode") != "r2v" or len(anchors) != 1:
+                raise ValueError("请选择 Ref2VA，并在本场启用一张「首帧锚点」场景图。")
+        require_vision = continuing or bool(visual_refs)
+        kind, transport = (_select_transport(api_config, local_model, pref, require_vision=True)
+                           if require_vision else _select_transport(api_config, local_model, pref))
         if not kind:
-            out["error"] = ("未连接 API 或本地大模型，无法生成。请在节点上连接 "
-                            "API_CONFIG（API 配置加载器）或 EAGLE_LOCAL_LLM_MODEL（本地大模型加载器）。")
+            if continuing:
+                out["error"] = "尾帧续写需要支持图像输入的视觉 API 或本地视觉模型。"
+            elif visual_refs:
+                out["error"] = "读取参考图需要支持图像输入的视觉 API 或本地视觉模型。"
+            else:
+                out["error"] = ("未连接 API 或本地大模型，无法生成。请在节点上连接 "
+                                "API_CONFIG（API 配置加载器）或 EAGLE_LOCAL_LLM_MODEL（本地大模型加载器）。")
             return out
         out["transport"] = kind
+        if operation == "plan_story":
+            sheet, visual_context = _skill_reference_sheet(visual_refs)
+            out["storyPlan"] = _build_story_plan(project, request, kind, transport, temperature, director_skill,
+                                                 image=sheet, visual_context=visual_context)
+            return out
 
-        scene = None
-        scene_index = -1
-        for index, candidate in enumerate(scenes):
-            if str(candidate.get("id")) == str(out["scene_id"]):
-                scene = candidate
-                scene_index = index
-                break
         if scene is None:
             out["error"] = f"目标场景不存在或 sceneId 已过期: {out['scene_id']}"
             return out
         out["scene_id"] = scene.get("id")
         out["sceneId"] = scene.get("id")
+
+        if operation == "card_round":
+            scripts = request.get("recentPrompts")
+            tags = request.get("recentTags")
+            card = author_h3_card_round(
+                project, scene, api_config=api_config, local_model=local_model,
+                director_skill=director_skill, nonce=request.get("requestId", ""),
+                recent_prompts=scripts[-48:] if isinstance(scripts, list) else (),
+                recent_tags=tags[-48:] if isinstance(tags, list) else (),
+            )
+            out.update(card)
+            return out
 
         if operation == "extract_skill":
             system_prompt, user_prompt = _build_skill_extraction_prompts(
@@ -2604,31 +3551,113 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
 
         cur = {
             "id": scene.get("id"),
-            "title": scene.get("title", ""),
+            "title": "" if continuing else scene.get("title", ""),
             "defaultSeconds": scene.get("defaultSeconds", 10),
-            "preamble": scene.get("preamble", ""),
-            "shots": scene.get("shots", []),
-            "dialogues": scene.get("dialogues", []),
+            "preamble": "" if continuing else scene.get("preamble", ""),
+            "shots": [] if continuing else scene.get("shots", []),
+            "dialogues": [] if continuing else scene.get("dialogues", []),
             "disabledTokens": scene.get("disabledTokens", []),
+            "narrativeContinuation": continuing or bool(scene.get("narrativeContinuation")),
+            "sceneType": scene.get("sceneType"),
+            "cutStyle": scene.get("cutStyle"),
+            "storyBeat": "" if continuing else scene.get("storyBeat"),
+            "endState": "" if continuing else scene.get("endState"),
+            "castTags": None if continuing else scene.get("castTags"),
         }
-        request_context = dict(request)
-        request_context["_chainContext"] = _adjacent_scene_context(scenes, scene_index)
-        request_context["_memoryContext"] = _generation_memory_context(project, scenes, scene_index)
-        for task in tasks:
-            if task not in ("script", "shots", "dialogue"):
-                continue
-            sys_p, user_p = _build_skill_prompts(
-                task, project, cur, hint, director_skill, request=request_context
+        bounds = _schedule_bounds(settings, {} if continuing else scene)
+        if settings.get("scheduleMode") == "model" and (continuing or not scene.get("lockTiming")) and not bounds:
+            raise ValueError("请设置有效的 2 至 15 秒场景时长区间。")
+        image, authoring_context, include_recap = None, "", False
+        prompt_project = project
+        if continuing:
+            from .h3_pipeline.routes import load_continuation_frame
+
+            image, source = load_continuation_frame(request.get("continuation"))
+            source_scene_id = source.get("scene_id")
+            correct_source = (
+                str(scene.get("id")) == source_scene_id if source_scene_id is not None else scene_index == source["index"]
             )
-            raw = _call_llm(kind, transport, sys_p, user_p, temperature)
+            if not correct_source:
+                raise ValueError("尾帧与导演台当前选择的来源场景不匹配。")
+            authoring_context, has_summary = _story_continuation_context(project, source)
+            include_recap = request.get("includeRecap", settings.get("includeRecap", True)) is not False and not has_summary
+            video_request = request["continuation"].get("video")
+            if video_request:
+                descriptor = {**source["video"], "slot": video_request.get("slot")}
+                prompt_project = _project_with_continuation_video(project, descriptor)
+                tag = f"<Video {descriptor['slot']}>"
+                authoring_context += f"\n下一段渲染会用 {tag} 作为上一段画面与动作参考。台本中引用一次这个标签，身份仍由角色图指定。"
+                cur["disabledTokens"] = [item for item in _disabled_scene_tokens(cur) if item != tag]
+                out["continuationVideo"] = descriptor
+        elif generation_mode == "variation":
+            authoring_context = _variation_context(scene)
+        elif generation_mode == "card" and tasks:
+            draw = _authoring_card(project, scene, request, settings)
+            authoring_context = "【本轮创意卡】\n" + draw["selected"]["directorSkill"]
+            out.update({"cardSummary": draw["summary"], "pvHistory": draw["history"]})
+
+        sheet, visual_context = _skill_reference_sheet(visual_refs, tail=image)
+        request_context = dict(request)
+        request_context["_chainContext"] = "" if continuing else _adjacent_scene_context(scenes, scene_index)
+        request_context["_memoryContext"] = "" if continuing else _generation_memory_context(project, scenes, scene_index)
+        request_context["_authoringContext"] = authoring_context
+        request_context["_visualReferenceContext"] = visual_context
+        if ip_two_stage:
+            request_context["_scheduleBounds"] = bounds
+            out.update(_author_ip_two_stage(
+                project, cur, tasks, hint, director_skill, request_context, kind, transport,
+                temperature, sheet, anchors[0],
+            ))
+            out["memoryRecord"] = _scene_memory_record({
+                **cur, **{key: out[key] for key in ("preamble", "shots", "dialogues") if out[key] is not None},
+            })
+            return out
+        if out.get("continuationVideo") and prompt_project.get("workflowType") == "character_interaction":
+            request_context["interaction"] = prompt_project["interaction"]
+        for position, task in enumerate(tasks):
+            first_task = position == 0
+            request_context["_scheduleBounds"] = bounds if first_task else None
+            request_context["_continuationFirst"] = continuing and first_task
+            request_context["_includeStoryRecap"] = include_recap and first_task
+            request_context["_fillSceneTitle"] = not str(cur["title"]).strip()
+            sys_p, user_p = _build_skill_prompts(
+                task, prompt_project, cur, hint, director_skill, request=request_context
+            )
+            raw = (_call_llm(kind, transport, sys_p, user_p, temperature, image=sheet)
+                   if sheet is not None and (first_task or visual_refs)
+                   else _call_llm(kind, transport, sys_p, user_p, temperature))
             parsed = _extract_json(raw)
-            if not parsed:
+            if continuing and first_task and (
+                not isinstance(parsed, dict) or not _short_director_text(parsed.get("preamble"), 1)
+            ):
+                out["error"] = "尾帧续写未返回有效的新场景台本。"
+                return out
+            if not isinstance(parsed, dict) or not parsed:
                 out["error"] = (out.get("error") or "") + f" [{task}] 模型未返回有效 JSON。"
                 continue
+            if first_task and bounds:
+                default = _scene_duration_budget(cur)[0]
+                proposed = _generated_seconds(parsed, bounds, default)
+                cur["defaultSeconds"] = proposed
+                out["scheduledSeconds"] = proposed
+            if request_context["_fillSceneTitle"]:
+                title = _short_director_text(parsed.get("sceneTitle"), 120)
+                if title:
+                    cur["title"] = title
+                    out["sceneTitle"] = title
+            if continuing and first_task:
+                if include_recap:
+                    recap = _short_director_text(parsed.get("storyRecap"), 1200)
+                    if recap:
+                        out["storyRecap"] = recap
             if task == "script" and parsed.get("preamble") is not None:
                 cur["preamble"] = parsed["preamble"]
             if task == "shots" and isinstance(parsed.get("shots"), list):
                 cur["shots"] = parsed["shots"]
+                if not str(cur["title"]).strip():
+                    first_shot = next((shot for shot in cur["shots"] if isinstance(shot, dict) and shot.get("title")), {})
+                    if title := _short_director_text(first_shot.get("title"), 120):
+                        cur["title"] = out["sceneTitle"] = title
             if task == "dialogue" and isinstance(parsed.get("dialogues"), list):
                 cur["dialogues"] = parsed["dialogues"]
 
@@ -3038,17 +4067,10 @@ class EagleH3DirectorNode:
                 project = {}
             project["foundation"] = foundation_input.strip()
 
-        # 导演台内置选择与外接“导演技能库”节点可以同时工作；完全相同的快照不重复。
         if not isinstance(project, dict):
             project = {}
         embedded_skill = str(project.get("director_skill") or "").strip()
         connected_skill = str(director_skill or "").strip()
-        skill_layers = []
-        for layer in (embedded_skill, connected_skill):
-            if layer and layer not in skill_layers:
-                skill_layers.append(layer)
-        effective_director_skill = "\n\n---\n\n".join(skill_layers)
-        project["director_skill"] = effective_director_skill
 
         # ── 导演 Skill 生成（手动「生成」按钮触发）──
         if skill_request:
@@ -3062,14 +4084,14 @@ class EagleH3DirectorNode:
                     raise ValueError("skill_request 缺少运行指令")
                 result = run_director_skill(
                     project, scenes, req, api_config=api_config, local_model=local_model,
-                    director_skill=effective_director_skill,
+                    director_skill=connected_skill,
                 )
             except Exception as error:
                 logger.warning(f"[EagleH3Director] 执行导演 Skill 失败: {error}")
                 result = _director_skill_response(req)
                 result["error"] = f"生成失败: {error}"
 
-            result["skill_layers"] = len(skill_layers)
+            result["skill_layers"] = len({embedded_skill, connected_skill} - {""})
             result["node_id"] = node_id
             if req.get("releaseAfter") and result.get("transport") == "local":
                 try:

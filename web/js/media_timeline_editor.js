@@ -2,12 +2,13 @@ import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { createApp, ref, computed, nextTick, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
+import { queueNodeTask } from "./review_gate_flow.js";
 
 const STYLE_ID = "eagle-media-timeline-editor-style";
 const HIDDEN_WIDGETS = new Set([
   "timeline_json", "output_mode", "size_mode", "width", "height", "lock_aspect_ratio",
   "resize_anchor", "fit_mode", "output_fps", "include_video_audio", "audio_sample_rate",
-  "video_crf", "frame_step", "max_frames", "render_revision",
+  "video_crf", "frame_step", "max_frames", "render_revision", "auto_assemble_manifest", "reuse_manifest_token",
 ]);
 
 const CSS = `
@@ -22,11 +23,11 @@ const CSS = `
 .emte-splitter-v{flex:0 0 8px;width:8px;cursor:col-resize;touch-action:none;user-select:none;border-left:1px solid #30394b;border-right:1px solid #30394b;background:#111827}.emte-splitter-h{flex:0 0 8px;height:8px;cursor:row-resize;touch-action:none;user-select:none;border-top:1px solid #30394b;border-bottom:1px solid #30394b;background:#111827}.emte-splitter-v:hover,.emte-splitter-h:hover,.emte-splitter-v:focus-visible,.emte-splitter-h:focus-visible{background:var(--eagle-vue-primary,#2f82db);outline:none}
 .emte-bin,.emte-panel,.emte-timeline,.emte-settings{border:1px solid #30394b;border-radius:7px;background:#151922;overflow:hidden}.emte-section-head{height:31px;display:flex;align-items:center;justify-content:space-between;padding:0 9px;border-bottom:1px solid #2c3545;font-weight:700}
 .emte-bin{min-width:140px;display:flex;flex-direction:column}.emte-panel{flex:1;min-width:240px;display:flex;flex-direction:column}.emte-assets{flex:1;min-height:0;padding:7px;overflow:auto;display:flex;flex-direction:column;gap:5px}.emte-asset{display:grid;grid-template-columns:28px minmax(0,1fr) auto;gap:7px;align-items:center;padding:6px;border:1px solid #303a4d;border-radius:5px;background:#1b2130;cursor:grab}
-.emte-asset.active{border-color:#3d91df}.emte-icon{width:28px;height:28px;display:grid;place-items:center;border-radius:4px;background:#29364b}.emte-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650}.emte-meta{font-size:10px;color:#8f9bb0}
+.emte-asset.readonly,.emte-asset.cut{width:100%;color:inherit;text-align:left;cursor:pointer}.emte-asset.cut{border-color:#4b7caa}.emte-asset.active{border-color:#3d91df}.emte-icon{width:28px;height:28px;display:grid;place-items:center;border-radius:4px;background:#29364b}.emte-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650}.emte-meta{font-size:10px;color:#8f9bb0}
 .emte-preview-head{height:34px;display:flex;align-items:center;gap:7px;padding:0 8px;border-bottom:1px solid #2c3545;background:#111827}.emte-preview-head .emte-name{flex:1}.emte-player{min-height:105px;flex:1;position:relative;display:grid;place-items:center;background-color:#070a0f;background-image:linear-gradient(45deg,#0d121b 25%,transparent 25%),linear-gradient(-45deg,#0d121b 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#0d121b 75%),linear-gradient(-45deg,transparent 75%,#0d121b 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}.emte-player video{width:100%;height:100%;object-fit:contain;background:#000}.emte-player audio{width:90%}.emte-player-empty{color:#7e899b;text-align:center}.emte-inspector{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:7px;border-top:1px solid #2c3545}.emte-field{display:flex;flex-direction:column;gap:3px;min-width:0}.emte-field label{font-size:10px;color:#8e99ab}.emte-field input,.emte-field select{box-sizing:border-box;width:100%;height:28px;padding:3px 6px;border:1px solid #354055;border-radius:4px;background:#0e121a;color:#e4e8f0}
 .emte-timeline{flex:1;min-height:100px;display:flex;flex-direction:column}.emte-tl-head{height:35px;padding:0 8px;display:flex;align-items:center;gap:8px;border-bottom:1px solid #2c3545;background:#111827}.emte-spacer{flex:1}.emte-scroll{overflow:auto;flex:1}.emte-canvas{position:relative;min-width:100%;min-height:180px}.emte-ruler,.emte-track{display:grid;grid-template-columns:64px minmax(0,1fr)}.emte-ruler{height:28px}.emte-track{height:50px;border-top:1px solid #293243}
 .emte-label{position:sticky;left:0;z-index:12;display:grid;place-items:center;border-right:1px solid #30394b;background:#111827;font-weight:750}.emte-label.audio{color:#f4d45c}.emte-lane{position:relative;min-width:0;background:#0c111b}.emte-ruler-lane{position:relative;background:#111827}.emte-tick{position:absolute;bottom:0;height:8px;border-left:1px solid #68768d}.emte-tick span{position:absolute;bottom:11px;left:3px;font:9px monospace;color:#aab4c5;white-space:nowrap}
-.emte-clip{position:absolute;top:5px;bottom:5px;min-width:18px;border:1px solid #438bcc;border-radius:5px;background:linear-gradient(180deg,#244b70,#193752);overflow:hidden;cursor:ew-resize}.emte-clip.audio{border-color:#169968;background:linear-gradient(180deg,#0b6548,#074732)}.emte-clip.selected{box-shadow:0 0 0 2px #62c4ff inset}.emte-frame-strip{position:absolute;inset:0;display:flex;opacity:.74}.emte-frame-strip img{min-width:0;width:1px;flex:1 1 0;object-fit:cover}.emte-clip-label{position:relative;z-index:2;display:block;height:100%;background:linear-gradient(90deg,rgba(4,10,18,.78),rgba(4,10,18,.08) 70%)}.emte-clip-title{display:block;padding:5px 6px 1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:700;text-shadow:0 1px 2px #000}.emte-clip-time{display:block;padding:0 6px;color:#d6e7f7;font-size:9px;text-shadow:0 1px 2px #000}.emte-drag-handle{position:absolute;right:3px;top:3px;z-index:4;padding:0 3px;border-radius:3px;background:#07101bcc;cursor:grab}.emte-playhead{position:absolute;top:0;bottom:0;width:2px;background:#ffd21f;z-index:9;pointer-events:none}.emte-playhead:before{content:"";position:absolute;top:0;left:-5px;border-left:6px solid transparent;border-right:6px solid transparent;border-top:7px solid #ffd21f}
+.emte-clip{position:absolute;top:5px;bottom:5px;min-width:18px;border:1px solid #438bcc;border-radius:5px;background:linear-gradient(180deg,#244b70,#193752);overflow:hidden;cursor:ew-resize}.emte-clip.readonly{border-color:#718ba9;background:#27374b}.emte-clip.audio{border-color:#169968;background:linear-gradient(180deg,#0b6548,#074732)}.emte-clip.selected{box-shadow:0 0 0 2px #62c4ff inset}.emte-frame-strip{position:absolute;inset:0;display:flex;opacity:.74}.emte-frame-strip img{min-width:0;width:1px;flex:1 1 0;object-fit:cover}.emte-clip-label{position:relative;z-index:2;display:block;height:100%;background:linear-gradient(90deg,rgba(4,10,18,.78),rgba(4,10,18,.08) 70%)}.emte-clip-title{display:block;padding:5px 6px 1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;font-weight:700;text-shadow:0 1px 2px #000}.emte-clip-time{display:block;padding:0 6px;color:#d6e7f7;font-size:9px;text-shadow:0 1px 2px #000}.emte-drag-handle{position:absolute;right:3px;top:3px;z-index:4;padding:0 3px;border-radius:3px;background:#07101bcc;cursor:grab}.emte-playhead{position:absolute;top:0;bottom:0;width:2px;background:#ffd21f;z-index:9;pointer-events:none}.emte-playhead:before{content:"";position:absolute;top:0;left:-5px;border-left:6px solid transparent;border-right:6px solid transparent;border-top:7px solid #ffd21f}
 .emte-lane,.emte-ruler-lane{touch-action:none;cursor:ew-resize}.emte-settings{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:7px;padding:8px;flex-shrink:0}.emte-hint{color:#7f8ca1;font-size:10px}.emte-toggle{display:flex;align-items:center;gap:5px;padding-top:6px}.emte-file{display:none}
 @media(max-width:850px){.emte-bin{min-width:120px}.emte-settings{grid-template-columns:repeat(3,1fr)}.emte-inspector{grid-template-columns:repeat(3,1fr)}}
 `;
@@ -53,7 +54,7 @@ function setWidget(node, name, value, mark = true) {
   node.setDirtyCanvas?.(true, true);
 }
 function blankProject() {
-  return { version: 1, assets: [], video_clips: [], audio_tracks: [
+  return { version: 1, assets: [], video_clips: [], upstream_trims: {}, audio_tracks: [
     { id: "A1", name: "A1", clips: [] }, { id: "A2", name: "A2", clips: [] },
   ] };
 }
@@ -63,6 +64,7 @@ function parseProject(value) {
     if (!parsed || typeof parsed !== "object") return blankProject();
     parsed.assets = Array.isArray(parsed.assets) ? parsed.assets : [];
     parsed.video_clips = Array.isArray(parsed.video_clips) ? parsed.video_clips : [];
+    if (!parsed.upstream_trims || typeof parsed.upstream_trims !== "object" || Array.isArray(parsed.upstream_trims)) parsed.upstream_trims = {};
     parsed.audio_tracks = Array.isArray(parsed.audio_tracks) ? parsed.audio_tracks.slice(0, 2) : [];
     while (parsed.audio_tracks.length < 2) parsed.audio_tracks.push({ id: `A${parsed.audio_tracks.length + 1}`, name: `A${parsed.audio_tracks.length + 1}`, clips: [] });
     parsed.audio_tracks.forEach((track, index) => { track.id ||= `A${index + 1}`; track.name ||= track.id; track.clips = Array.isArray(track.clips) ? track.clips : []; });
@@ -74,7 +76,10 @@ function id(prefix) { return `${prefix}-${Date.now().toString(36)}-${Math.random
 function finite(value, fallback = 0) { const n = Number(value); return Number.isFinite(n) ? n : fallback; }
 function mediaUrl(filename) {
   if (!filename) return "";
-  const query = new URLSearchParams({ filename: String(filename), type: "input" });
+  const path = String(filename).replaceAll("\\", "/");
+  const separator = path.lastIndexOf("/");
+  const query = new URLSearchParams({ filename: path.slice(separator + 1), type: "input" });
+  if (separator >= 0) query.set("subfolder", path.slice(0, separator));
   return api.apiURL(`/view?${query}`);
 }
 function previewFrameUrl(frame) {
@@ -120,6 +125,12 @@ const TimelineEditor = {
     const pendingPlay = ref(false);
     const advancingClip = ref(false);
     const renderedUrl = ref(String(node._emteRuntime?.videoUrl || ""));
+    const upstream = ref(node._emteRuntime?.upstream || []);
+    const cutLabel = ref(node._emteRuntime?.cutLabel || "完整剪辑");
+    const cutDirty = ref(Boolean(node._emteRuntime?.cutDirty));
+    const showCut = ref(Boolean(renderedUrl.value));
+    const playingCut = computed(() => showCut.value && Boolean(renderedUrl.value));
+    const autoAssembleManifest = ref(Boolean(widgetValue(node, "auto_assemble_manifest", true)));
     const status = ref(String(node._emteRuntime?.status || "拖入视频或音频开始剪辑"));
     const uploading = ref(false);
     const dropHot = ref(false);
@@ -223,8 +234,11 @@ const TimelineEditor = {
     node._emteStopSplitDrag = stopSplitDrag;
     node._emteRestoreSplitLayout = restoreSplitLayout;
 
-    const assetsById = computed(() => Object.fromEntries(project.value.assets.map((asset) => [asset.id, asset])));
-    const videoDuration = computed(() => project.value.video_clips.reduce((sum, clip) => sum + Math.max(0, finite(clip.out) - finite(clip.in)), 0));
+    const assetsById = computed(() => Object.fromEntries(
+      [...project.value.assets, ...upstream.value.map(({ asset }) => asset)].map((asset) => [asset.id, asset]),
+    ));
+    const videoClips = computed(() => [...upstream.value.map(({ clip }) => clip), ...project.value.video_clips]);
+    const videoDuration = computed(() => videoClips.value.reduce((sum, clip) => sum + Math.max(0, finite(clip.out) - finite(clip.in)), 0));
     const timelineDuration = computed(() => {
       let result = videoDuration.value;
       for (const track of project.value.audio_tracks) for (const clip of track.clips) result = Math.max(result, finite(clip.start) + Math.max(0, finite(clip.out) - finite(clip.in)));
@@ -232,26 +246,31 @@ const TimelineEditor = {
     });
     const canvasWidth = computed(() => Math.max(900, timelineDuration.value * zoom.value));
     const playheadLeft = computed(() => `${Math.min(100, currentTime.value / timelineDuration.value * 100)}%`);
-    const firstVideo = computed(() => assetsById.value[project.value.video_clips[0]?.asset_id] || project.value.assets.find((asset) => asset.type === "video") || {});
+    const firstVideo = computed(() => assetsById.value[videoClips.value[0]?.asset_id] || project.value.assets.find((asset) => asset.type === "video") || {});
     const selectedClip = computed(() => {
       const key = selected.value;
       if (!key) return null;
-      if (key.track === "video") return project.value.video_clips.find((clip) => clip.id === key.id) || null;
+      if (key.track === "video") return videoClips.value.find((clip) => clip.id === key.id) || null;
       return project.value.audio_tracks[key.track]?.clips.find((clip) => clip.id === key.id) || null;
     });
     const selectedAsset = computed(() => assetsById.value[selectedClip.value?.asset_id] || null);
     const previewAsset = computed(() => selectedAsset.value || firstVideo.value || project.value.assets[0] || null);
-    const sourceUrl = computed(() => renderedUrl.value || mediaUrl(previewAsset.value?.filename));
+    const sourceUrl = computed(() => {
+      if (playingCut.value) return renderedUrl.value;
+      const asset = previewAsset.value;
+      return asset?.preview_url ? api.apiURL(asset.preview_url) : mediaUrl(asset?.filename);
+    });
+    const editableClip = computed(() => Boolean(selectedClip.value && !selectedClip.value.read_only));
     const previewFrames = computed(() => selectedClip.value ? clipFrames(selectedClip.value) : (frameStrips.value[previewAsset.value?.id] || []));
-    const previewPoster = computed(() => renderedUrl.value ? "" : previewFrameUrl(previewFrames.value[0]));
-    const previewLabel = computed(() => renderedUrl.value ? "渲染结果" : (selectedAsset.value?.name || previewAsset.value?.name || "暂无预览素材"));
+    const previewPoster = computed(() => playingCut.value ? "" : previewFrameUrl(previewFrames.value[0]));
+    const previewLabel = computed(() => playingCut.value ? cutLabel.value : (selectedAsset.value?.name || previewAsset.value?.name || "暂无预览素材"));
     const ruler = computed(() => {
       const count = Math.max(5, Math.min(20, Math.ceil(timelineDuration.value / 2)));
       return Array.from({ length: count + 1 }, (_, index) => ({ pct: index / count * 100, time: timelineDuration.value * index / count }));
     });
     const videoLayout = computed(() => {
       let cursor = 0;
-      return project.value.video_clips.map((clip) => {
+      return videoClips.value.map((clip) => {
         const duration = Math.max(.001, finite(clip.out) - finite(clip.in));
         const result = { clip, start: cursor, left: cursor / timelineDuration.value * 100, width: duration / timelineDuration.value * 100 };
         cursor += duration;
@@ -267,7 +286,18 @@ const TimelineEditor = {
     function persist() {
       const value = JSON.stringify(project.value);
       setWidget(node, "timeline_json", value);
-      node._emteRuntime = { status: status.value, videoUrl: renderedUrl.value };
+      markCutDirty();
+    }
+    function markCutDirty() {
+      cutDirty.value = Boolean(renderedUrl.value);
+      if (node._emteRuntime) node._emteRuntime.cutDirty = cutDirty.value;
+    }
+    function selectCompleteCut() {
+      if (!renderedUrl.value) return;
+      showCut.value = true;
+      selected.value = null;
+      currentTime.value = 0;
+      positionPlayer(0, true);
     }
     function persistSetting(name, value) { setWidget(node, name, value); }
     function assetName(assetId) { return assetsById.value[assetId]?.name || "未知素材"; }
@@ -331,7 +361,7 @@ const TimelineEditor = {
       project.value.video_clips.push({ id: id("vclip"), asset_id: asset.id, in: 0, out: Math.max(.01, finite(asset.duration)), volume: 1, mute: false, fade_in: 0, fade_out: 0, include_audio: true });
       const clip = project.value.video_clips.at(-1);
       selected.value = { track: "video", id: clip.id };
-      renderedUrl.value = "";
+      showCut.value = false;
       persist();
       loadFrameStrip(asset);
       currentTime.value = clipGlobalStart(clip.id);
@@ -342,7 +372,7 @@ const TimelineEditor = {
       const track = project.value.audio_tracks[trackIndex];
       const end = track.clips.reduce((max, clip) => Math.max(max, finite(clip.start) + finite(clip.out) - finite(clip.in)), 0);
       track.clips.push({ id: id("aclip"), asset_id: asset.id, in: 0, out: Math.max(.01, finite(asset.duration)), start: end, volume: 1, mute: false, fade_in: 0, fade_out: 0 });
-      selected.value = { track: trackIndex, id: track.clips.at(-1).id };
+      selectClip(trackIndex, track.clips.at(-1));
       persist();
     }
     async function uploadFiles(files, preferredTrack = null) {
@@ -392,13 +422,13 @@ const TimelineEditor = {
     }
     function selectClip(track, clip, shouldPlay = false, sourceTime = null) {
       selected.value = { track, id: clip.id };
-      renderedUrl.value = "";
+      showCut.value = false;
       currentTime.value = track === "video" ? clipGlobalStart(clip.id) : finite(clip.start);
       positionPlayer(sourceTime === null ? finite(clip.in) : sourceTime, shouldPlay);
     }
     function clipGlobalStart(clipId) {
       let cursor = 0;
-      for (const clip of project.value.video_clips) {
+      for (const clip of videoClips.value) {
         if (clip.id === clipId) return cursor;
         cursor += Math.max(0, finite(clip.out) - finite(clip.in));
       }
@@ -406,10 +436,10 @@ const TimelineEditor = {
     }
     function videoClipAt(time) {
       let cursor = 0;
-      for (let index = 0; index < project.value.video_clips.length; index += 1) {
-        const clip = project.value.video_clips[index];
+      for (let index = 0; index < videoClips.value.length; index += 1) {
+        const clip = videoClips.value[index];
         const duration = Math.max(0, finite(clip.out) - finite(clip.in));
-        if (time <= cursor + duration || index === project.value.video_clips.length - 1) {
+        if (time <= cursor + duration || index === videoClips.value.length - 1) {
           return { clip, index, start: cursor, sourceTime: finite(clip.in) + Math.max(0, Math.min(duration, time - cursor)) };
         }
         cursor += duration;
@@ -425,7 +455,7 @@ const TimelineEditor = {
     function seekTimeline(time, track = "video", shouldPlay = false) {
       const target = Math.max(0, Math.min(timelineDuration.value, finite(time)));
       currentTime.value = target;
-      if (renderedUrl.value && track === "ruler") {
+      if (playingCut.value && track === "ruler") {
         selected.value = null;
         positionPlayer(target, shouldPlay);
         return;
@@ -433,7 +463,7 @@ const TimelineEditor = {
       if (track === "video" || track === "ruler") {
         const hit = videoClipAt(target);
         if (!hit) return;
-        renderedUrl.value = "";
+        showCut.value = false;
         selected.value = { track: "video", id: hit.clip.id };
         loadFrameStrip(assetsById.value[hit.clip.asset_id]);
         positionPlayer(hit.sourceTime, shouldPlay);
@@ -441,45 +471,55 @@ const TimelineEditor = {
       }
       const hit = audioClipAt(track, target);
       if (!hit) return;
-      renderedUrl.value = "";
+      showCut.value = false;
       selected.value = { track, id: hit.clip.id };
       positionPlayer(hit.sourceTime, shouldPlay);
     }
-    function startClipDrag(track, clip, index) { draggedClip.value = { track, id: clip.id, index }; }
-    function reorderVideo(targetIndex) {
+    function startClipDrag(clip) {
+      if (!clip.read_only) draggedClip.value = clip.id;
+    }
+    function reorderVideo(target, event) {
       const drag = draggedClip.value;
-      if (!drag || drag.track !== "video" || drag.index === targetIndex) return;
-      const [clip] = project.value.video_clips.splice(drag.index, 1);
-      project.value.video_clips.splice(targetIndex, 0, clip);
       draggedClip.value = null;
+      if (!drag) {
+        dropTrack(event, "video");
+        return;
+      }
+      const clips = project.value.video_clips;
+      const from = clips.findIndex((clip) => clip.id === drag);
+      const to = clips.indexOf(target);
+      if (from < 0 || to < 0 || from === to) return;
+      const [clip] = clips.splice(from, 1);
+      clips.splice(to, 0, clip);
       persist();
     }
     function normalizeSelected() {
       const clip = selectedClip.value;
       const asset = selectedAsset.value;
-      if (!clip || !asset) return;
+      if (!asset || (!editableClip.value && !clip?.trim_key)) return;
       clip.in = Math.max(0, Math.min(finite(clip.in), Math.max(0, finite(asset.duration) - .01)));
       clip.out = Math.max(clip.in + .01, Math.min(finite(clip.out), finite(asset.duration)));
+      if (clip.trim_key) project.value.upstream_trims[clip.trim_key] = { in: clip.in, out: clip.out };
       clip.volume = Math.max(0, Math.min(4, finite(clip.volume, 1)));
       clip.fade_in = Math.max(0, Math.min(clip.out - clip.in, finite(clip.fade_in)));
       clip.fade_out = Math.max(0, Math.min(clip.out - clip.in, finite(clip.fade_out)));
       if (selected.value.track !== "video") clip.start = Math.max(0, finite(clip.start));
-      renderedUrl.value = "";
+      showCut.value = false;
       persist();
     }
     function deleteSelected() {
       const key = selected.value;
-      if (!key) return;
+      if (!editableClip.value || !key) return;
       if (key.track === "video") project.value.video_clips = project.value.video_clips.filter((clip) => clip.id !== key.id);
       else project.value.audio_tracks[key.track].clips = project.value.audio_tracks[key.track].clips.filter((clip) => clip.id !== key.id);
       selected.value = null;
-      renderedUrl.value = "";
+      showCut.value = false;
       persist();
     }
     function duplicateSelected() {
       const clip = selectedClip.value;
       const key = selected.value;
-      if (!clip || !key) return;
+      if (!editableClip.value || !key) return;
       const copy = { ...clip, id: id(key.track === "video" ? "vclip" : "aclip") };
       if (key.track === "video") {
         const index = project.value.video_clips.findIndex((item) => item.id === clip.id);
@@ -488,11 +528,15 @@ const TimelineEditor = {
         copy.start = finite(clip.start) + finite(clip.out) - finite(clip.in);
         project.value.audio_tracks[key.track].clips.push(copy);
       }
-      selected.value = { track: key.track, id: copy.id };
+      selectClip(key.track, copy);
       persist();
     }
     function splitAtPlayhead() {
-      let cursor = 0;
+      let cursor = upstream.value.reduce((sum, { clip }) => sum + finite(clip.out) - finite(clip.in), 0);
+      if (currentTime.value < cursor) {
+        status.value = "上游片段可在预览下方调整入点和出点";
+        return;
+      }
       for (let index = 0; index < project.value.video_clips.length; index += 1) {
         const clip = project.value.video_clips[index];
         const duration = finite(clip.out) - finite(clip.in);
@@ -503,7 +547,7 @@ const TimelineEditor = {
           clip.out = split;
           project.value.video_clips.splice(index + 1, 0, right);
           selected.value = { track: "video", id: right.id };
-          renderedUrl.value = "";
+          showCut.value = false;
           persist();
           return;
         }
@@ -516,7 +560,7 @@ const TimelineEditor = {
       project.value.video_clips = project.value.video_clips.filter((clip) => clip.asset_id !== asset.id);
       project.value.audio_tracks.forEach((track) => { track.clips = track.clips.filter((clip) => clip.asset_id !== asset.id); });
       if (selectedAsset.value?.id === asset.id) selected.value = null;
-      renderedUrl.value = "";
+      showCut.value = false;
       persist();
     }
     function seekFromPointer(event, track) {
@@ -548,7 +592,7 @@ const TimelineEditor = {
     function onPlayerTime() {
       const media = player.value;
       if (!media) return;
-      if (renderedUrl.value) {
+      if (playingCut.value) {
         currentTime.value = Math.min(timelineDuration.value, finite(media.currentTime));
         return;
       }
@@ -561,8 +605,8 @@ const TimelineEditor = {
         const duration = Math.max(0, finite(clip.out) - finite(clip.in));
         currentTime.value = Math.min(timelineDuration.value, start + Math.min(duration, local));
         if (!media.paused && finite(media.currentTime) >= finite(clip.out) - .025 && !advancingClip.value) {
-          const index = project.value.video_clips.findIndex((item) => item.id === clip.id);
-          const next = project.value.video_clips[index + 1];
+          const index = videoClips.value.findIndex((item) => item.id === clip.id);
+          const next = videoClips.value[index + 1];
           if (next) {
             advancingClip.value = true;
             seekTimeline(start + duration + .0001, "video", true);
@@ -580,7 +624,7 @@ const TimelineEditor = {
       const media = player.value;
       if (!media) return;
       if (media.paused) {
-        if (!renderedUrl.value && selectedClip.value && finite(media.currentTime) >= finite(selectedClip.value.out) - .025) {
+        if (!playingCut.value && selectedClip.value && finite(media.currentTime) >= finite(selectedClip.value.out) - .025) {
           positionPlayer(finite(selectedClip.value.in), true);
         } else {
           media.play?.().catch?.(() => { status.value = "无法开始播放，请确认媒体编码受浏览器支持"; });
@@ -588,7 +632,7 @@ const TimelineEditor = {
       } else media.pause?.();
     }
     function returnToIn() {
-      if (renderedUrl.value) seekTimeline(0, "ruler", false);
+      if (playingCut.value) seekTimeline(0, "ruler", false);
       else if (selectedClip.value) selectClip(selected.value.track, selectedClip.value, false);
     }
     function syncSize(anchor) {
@@ -602,15 +646,36 @@ const TimelineEditor = {
       persistSettings();
     }
     function persistSettings() {
-      for (const [name, value] of Object.entries({ output_mode: outputMode.value, size_mode: sizeMode.value, width: width.value, height: height.value, lock_aspect_ratio: lockRatio.value, resize_anchor: resizeAnchor.value, fit_mode: fitMode.value, output_fps: outputFps.value, include_video_audio: includeVideoAudio.value, frame_step: frameStep.value, max_frames: maxFrames.value })) setWidget(node, name, value, false);
+      for (const [name, value] of Object.entries({ output_mode: outputMode.value, size_mode: sizeMode.value, width: width.value, height: height.value, lock_aspect_ratio: lockRatio.value, resize_anchor: resizeAnchor.value, fit_mode: fitMode.value, output_fps: outputFps.value, include_video_audio: includeVideoAudio.value, auto_assemble_manifest: autoAssembleManifest.value, frame_step: frameStep.value, max_frames: maxFrames.value })) setWidget(node, name, value, false);
       node.graph?.change?.();
+      markCutDirty();
     }
-    function renderTimeline() {
+    async function renderTimeline() {
+      if (app.processingQueue) return;
       persist();
       persistSettings();
       setWidget(node, "render_revision", (finite(widgetValue(node, "render_revision", 0)) + 1) % 2147483647);
+      const token = node._emteRuntime?.manifestToken;
+      const submit = api.queuePrompt;
+      async function queueCut(number, prompt, ...options) {
+        const entry = prompt?.output?.[String(node.id)];
+        if (token && entry?.class_type === "EagleMediaTimelineEditor") {
+          const inputs = { ...entry.inputs, reuse_manifest_token: token };
+          delete inputs.manifest;
+          if (autoAssembleManifest.value) delete inputs.video;
+          prompt = { ...prompt, output: { ...prompt.output, [String(node.id)]: { ...entry, inputs } } };
+        }
+        return submit.call(api, number, prompt, ...options);
+      }
       status.value = "已提交剪辑渲染…";
-      app.queuePrompt?.(0, 1);
+      try {
+        if (token) api.queuePrompt = queueCut;
+        await queueNodeTask(app, node, { api, downstream: true });
+      } catch (error) {
+        status.value = error?.message || String(error);
+      } finally {
+        if (api.queuePrompt === queueCut) api.queuePrompt = submit;
+      }
     }
     function toggleFullscreen() { fullscreen.value = !fullscreen.value; }
     function restore() {
@@ -622,17 +687,25 @@ const TimelineEditor = {
       lockRatio.value = Boolean(widgetValue(node, "lock_aspect_ratio", lockRatio.value));
       fitMode.value = String(widgetValue(node, "fit_mode", fitMode.value));
       includeVideoAudio.value = Boolean(widgetValue(node, "include_video_audio", includeVideoAudio.value));
+      autoAssembleManifest.value = Boolean(widgetValue(node, "auto_assemble_manifest", true));
       loadAllFrameStrips();
     }
     function executed(data) {
-      const json = Array.isArray(data?.timeline_json) ? data.timeline_json[0] : data?.timeline_json;
-      if (json) project.value = parseProject(json);
+      const clips = data?.upstream_clips?.[0];
+      upstream.value = Array.isArray(clips) ? clips : [];
+      const meta = data?.render_meta?.[0];
+      cutLabel.value = meta?.partial && upstream.value.length ? "部分成片" : "完整剪辑";
+      cutDirty.value = false;
       const url = Array.isArray(data?.video_url) ? data.video_url[0] : data?.video_url;
       renderedUrl.value = url ? api.apiURL(url) : "";
+      showCut.value = Boolean(renderedUrl.value);
       selected.value = null;
       currentTime.value = 0;
       status.value = Array.isArray(data?.status) ? String(data.status[0] || "完成") : String(data?.status || "完成");
-      node._emteRuntime = { videoUrl: renderedUrl.value, status: status.value };
+      node._emteRuntime = {
+        videoUrl: renderedUrl.value, status: status.value, upstream: upstream.value,
+        cutLabel: cutLabel.value, cutDirty: false, manifestToken: data?.manifest_token?.[0] || "",
+      };
       positionPlayer(0, false);
     }
     node._emteRestore = restore;
@@ -646,11 +719,13 @@ const TimelineEditor = {
     });
     Promise.resolve().then(() => loadAllFrameStrips());
     return {
-      project, selected, fileInput, player, currentTime, renderedUrl, status, uploading, dropHot, fullscreen, zoom,
+      project, selected, fileInput, player, currentTime, renderedUrl, playingCut, upstream, cutLabel, cutDirty,
+      status, uploading, dropHot, fullscreen, zoom, autoAssembleManifest, editableClip, selectCompleteCut,
       outputMode, sizeMode, width, height, lockRatio, fitMode, outputFps, includeVideoAudio, frameStep, maxFrames,
       assetsById, videoDuration, timelineDuration, canvasWidth, playheadLeft, selectedClip, selectedAsset, previewAsset,
       sourceUrl, previewPoster, previewLabel, ruler, videoLayout, audioLayout, assetName, formatTime, mediaUrl, previewFrameUrl, clipFrames, uploadFiles, onDropFiles,
       openFilePicker, startAssetDrag, dropOnTrack, dropTrack, addVideo, addAudio, selectClip, startClipDrag, reorderVideo, normalizeSelected, deleteSelected,
+      endClipDrag: () => { draggedClip.value = null; },
       duplicateSelected, splitAtPlayhead, removeAsset, beginSeek, dragSeek, endSeek, onPlayerLoaded, onPlayerTime,
       togglePlayback, returnToIn, loadAllFrameStrips, syncSize, persistSettings,
       renderTimeline, toggleFullscreen, binRatio, mainRatio, beginBinResize, beginMainResize, nudgeBinResize, nudgeMainResize,
@@ -672,7 +747,13 @@ const TimelineEditor = {
         <div class="emte-bin" :style="{flex:'0 0 '+(binRatio*100).toFixed(3)+'%'}">
           <div class="emte-section-head"><span>素材箱 {{ project.assets.length }}</span><span class="emte-hint">拖入轨道</span></div>
           <div class="emte-assets">
-            <div v-if="!project.assets.length" class="emte-player-empty" style="padding:35px 5px">暂无素材</div>
+            <button v-if="renderedUrl" type="button" class="emte-asset cut" :class="{active:playingCut}" :aria-pressed="playingCut" @click="selectCompleteCut">
+              <span class="emte-icon">▶</span><span style="min-width:0"><span class="emte-name">{{ cutLabel }}</span><span v-if="cutDirty" class="emte-meta"> · 上次渲染</span></span>
+            </button>
+            <button v-for="{asset, clip} in upstream" :key="asset.id" type="button" class="emte-asset readonly" :class="{active:selectedClip===clip}" @click="selectClip('video',clip)">
+              <span class="emte-icon">🎞</span><span style="min-width:0"><span class="emte-name">{{ asset.name }}</span><span class="emte-meta"> · {{ clip.trim_key ? "可裁剪" : "只读" }} · {{ formatTime(clip.out - clip.in) }}</span></span>
+            </button>
+            <div v-if="!project.assets.length && !upstream.length && !renderedUrl" class="emte-player-empty" style="padding:35px 5px">暂无素材</div>
             <div v-for="asset in project.assets" :key="asset.id" class="emte-asset" :class="{active:selectedAsset?.id===asset.id}" draggable="true" @dragstart="startAssetDrag(asset)" @dblclick="asset.type==='video'?addVideo(asset):addAudio(asset,0)">
               <span class="emte-icon">{{ asset.type==='video'?'🎞':'♪' }}</span><span style="min-width:0"><span class="emte-name">{{ asset.name }}</span><span class="emte-meta">{{ formatTime(asset.duration) }}<template v-if="asset.width"> · {{ asset.width }}×{{ asset.height }}</template></span></span>
               <button class="emte-btn danger" title="从项目移除，不删除磁盘文件" @click.stop="removeAsset(asset)">×</button>
@@ -689,34 +770,36 @@ const TimelineEditor = {
             <button class="emte-btn" :disabled="!previewAsset?.filename" @click="loadAllFrameStrips(true)">刷新帧预览</button>
           </div>
           <div class="emte-player">
-            <video v-if="previewAsset?.type==='video' || renderedUrl" ref="player" :src="sourceUrl" :poster="previewPoster" controls playsinline preload="auto" @loadedmetadata="onPlayerLoaded" @canplay="onPlayerLoaded" @timeupdate="onPlayerTime"></video>
+            <video v-if="previewAsset?.type==='video' || playingCut" ref="player" :src="sourceUrl" :poster="previewPoster" controls playsinline preload="auto" @loadedmetadata="onPlayerLoaded" @canplay="onPlayerLoaded" @timeupdate="onPlayerTime"></video>
             <audio v-else-if="previewAsset?.type==='audio'" ref="player" :src="sourceUrl" controls preload="auto" @loadedmetadata="onPlayerLoaded" @canplay="onPlayerLoaded" @timeupdate="onPlayerTime"></audio>
             <div v-else class="emte-player-empty">选择素材或片段后在这里预览</div>
           </div>
-          <div v-if="selectedClip" class="emte-inspector">
+          <div v-if="editableClip || selectedClip?.trim_key" class="emte-inspector">
             <div class="emte-field"><label>入点（秒）</label><input type="number" min="0" step=".001" v-model.number="selectedClip.in" @change="normalizeSelected"></div>
             <div class="emte-field"><label>出点（秒）</label><input type="number" min=".01" step=".001" v-model.number="selectedClip.out" @change="normalizeSelected"></div>
             <div v-if="selected.track!=='video'" class="emte-field"><label>时间线起点</label><input type="number" min="0" step=".001" v-model.number="selectedClip.start" @change="normalizeSelected"></div>
-            <div class="emte-field"><label>音量</label><input type="number" min="0" max="4" step=".05" v-model.number="selectedClip.volume" @change="normalizeSelected"></div>
-            <div class="emte-field"><label>淡入 / 淡出</label><div class="emte-row"><input type="number" min="0" step=".05" v-model.number="selectedClip.fade_in" @change="normalizeSelected"><input type="number" min="0" step=".05" v-model.number="selectedClip.fade_out" @change="normalizeSelected"></div></div>
-            <div class="emte-field"><label>片段声音</label><div class="emte-toggle"><input type="checkbox" v-model="selectedClip.mute" @change="normalizeSelected">静音 <label v-if="selected.track==='video'"><input type="checkbox" v-model="selectedClip.include_audio" @change="normalizeSelected">关联原声</label></div></div>
+            <div v-if="editableClip" class="emte-field"><label>音量</label><input type="number" min="0" max="4" step=".05" v-model.number="selectedClip.volume" @change="normalizeSelected"></div>
+            <div v-if="editableClip" class="emte-field"><label>淡入 / 淡出</label><div class="emte-row"><input type="number" min="0" step=".05" v-model.number="selectedClip.fade_in" @change="normalizeSelected"><input type="number" min="0" step=".05" v-model.number="selectedClip.fade_out" @change="normalizeSelected"></div></div>
+            <div v-if="editableClip" class="emte-field"><label>片段声音</label><div class="emte-toggle"><input type="checkbox" v-model="selectedClip.mute" @change="normalizeSelected">静音 <label v-if="selected.track==='video'"><input type="checkbox" v-model="selectedClip.include_audio" @change="normalizeSelected">关联原声</label></div></div>
           </div>
+          <div v-else-if="selectedClip?.read_only" class="emte-inspector"><span class="emte-hint" style="grid-column:1/-1">上游片段 · 只读</span></div>
           <div v-else class="emte-inspector"><span class="emte-hint" style="grid-column:1/-1">选择片段后编辑入点、出点、音量、淡入淡出；视频原声可独立关闭。</span></div>
         </div>
       </div>
       <div class="emte-splitter-h" role="separator" tabindex="0" aria-orientation="horizontal" title="拖拽调整预览区与时间线比例" @pointerdown="beginMainResize" @keydown="nudgeMainResize"></div>
       <div class="emte-timeline">
-        <div class="emte-tl-head"><b>时间线</b><span>{{ formatTime(timelineDuration) }}</span><span>播放头 {{ formatTime(currentTime) }}</span><button class="emte-btn" @click="splitAtPlayhead">✂ 切分</button><button class="emte-btn" @click="duplicateSelected" :disabled="!selectedClip">复制</button><button class="emte-btn danger" @click="deleteSelected" :disabled="!selectedClip">删除</button><span class="emte-spacer"></span><label>缩放 <input type="range" min="20" max="300" step="10" v-model.number="zoom"></label></div>
+        <div class="emte-tl-head"><b>时间线</b><span>{{ formatTime(timelineDuration) }}</span><span>播放头 {{ formatTime(currentTime) }}</span><button class="emte-btn" @click="splitAtPlayhead">✂ 切分</button><button class="emte-btn" @click="duplicateSelected" :disabled="!editableClip">复制</button><button class="emte-btn danger" @click="deleteSelected" :disabled="!editableClip">删除</button><span class="emte-spacer"></span><label>缩放 <input type="range" min="20" max="300" step="10" v-model.number="zoom"></label></div>
         <div class="emte-scroll">
           <div class="emte-canvas" :style="{width:canvasWidth+'px'}">
             <div class="emte-ruler"><div class="emte-label"></div><div class="emte-ruler-lane" @pointerdown="beginSeek($event,'ruler')" @pointermove="dragSeek" @pointerup="endSeek" @pointercancel="endSeek"><i v-for="mark in ruler" :key="mark.pct" class="emte-tick" :style="{left:mark.pct+'%'}"><span>{{ formatTime(mark.time) }}</span></i></div></div>
-            <div class="emte-track"><div class="emte-label">🎞 V1</div><div class="emte-lane" @pointerdown="beginSeek($event,'video')" @pointermove="dragSeek" @pointerup="endSeek" @pointercancel="endSeek" @dragover.prevent @drop.prevent="dropTrack($event,'video')"><div v-for="(item,index) in videoLayout" :key="item.clip.id" class="emte-clip" :class="{selected:selected?.id===item.clip.id}" :style="{left:item.left+'%',width:item.width+'%'}" @dragover.prevent @drop.stop.prevent="reorderVideo(index)"><span v-if="clipFrames(item.clip).length" class="emte-frame-strip"><img v-for="frame in clipFrames(item.clip)" :key="frame.filename" :src="previewFrameUrl(frame)" draggable="false"></span><span class="emte-clip-label"><span class="emte-clip-title">{{ assetName(item.clip.asset_id) }}</span><span class="emte-clip-time">{{ formatTime(item.clip.out-item.clip.in) }}</span></span><span class="emte-drag-handle" title="拖动调整片段顺序" draggable="true" @pointerdown.stop @dragstart.stop="startClipDrag('video',item.clip,index)">↔</span></div><div class="emte-playhead" :style="{left:playheadLeft}"></div></div></div>
+            <div class="emte-track"><div class="emte-label">🎞 V1</div><div class="emte-lane" @pointerdown="beginSeek($event,'video')" @pointermove="dragSeek" @pointerup="endSeek" @pointercancel="endSeek" @dragover.prevent @drop.prevent="dropTrack($event,'video')"><div v-for="item in videoLayout" :key="item.clip.id" class="emte-clip" :class="{selected:selected?.id===item.clip.id,readonly:item.clip.read_only}" :style="{left:item.left+'%',width:item.width+'%'}" @dragover.prevent @drop.stop.prevent="reorderVideo(item.clip,$event)"><span v-if="clipFrames(item.clip).length" class="emte-frame-strip"><img v-for="frame in clipFrames(item.clip)" :key="frame.filename" :src="previewFrameUrl(frame)" draggable="false"></span><span class="emte-clip-label"><span class="emte-clip-title">{{ assetName(item.clip.asset_id) }}</span><span class="emte-clip-time">{{ formatTime(item.clip.out-item.clip.in) }}</span></span><span v-if="!item.clip.read_only" class="emte-drag-handle" title="拖动调整片段顺序" draggable="true" @pointerdown.stop @dragstart.stop="startClipDrag(item.clip)" @dragend="endClipDrag">↔</span></div><div class="emte-playhead" :style="{left:playheadLeft}"></div></div></div>
             <div v-for="trackIndex in [0,1]" :key="trackIndex" class="emte-track"><div class="emte-label audio">♪ A{{trackIndex+1}}</div><div class="emte-lane" @pointerdown="beginSeek($event,trackIndex)" @pointermove="dragSeek" @pointerup="endSeek" @pointercancel="endSeek" @dragover.prevent @drop.prevent="dropTrack($event,trackIndex)"><div v-for="item in audioLayout(trackIndex)" :key="item.clip.id" class="emte-clip audio" :class="{selected:selected?.id===item.clip.id}" :style="{left:item.left+'%',width:item.width+'%'}"><span class="emte-clip-title">{{ assetName(item.clip.asset_id) }}</span><span class="emte-clip-time">{{ formatTime(item.clip.out-item.clip.in) }}</span></div><div class="emte-playhead" :style="{left:playheadLeft}"></div></div></div>
           </div>
         </div>
       </div>
       </div>
       <div class="emte-settings">
+        <div class="emte-field"><label>H3 审片素材</label><label class="emte-toggle"><input type="checkbox" v-model="autoAssembleManifest" @change="persistSettings">自动装配</label></div>
         <div class="emte-field"><label>输出内容</label><select v-model="outputMode" @change="persistSettings"><option value="video_audio">视频 + 音频（图像口首帧）</option><option value="video_audio_frames">视频 + 音频 + 图像帧</option><option value="frames">仅图像帧</option><option value="audio">仅音频</option></select></div>
         <div class="emte-field"><label>画布尺寸</label><select v-model="sizeMode" @change="persistSettings"><option value="follow_first">跟随首段</option><option value="custom">自定义</option></select></div>
         <div v-if="sizeMode==='custom'" class="emte-field"><label>宽度</label><input type="number" min="64" step="8" v-model.number="width" @change="syncSize('width')"></div>
@@ -788,6 +871,14 @@ app.registerExtension({
       const result = configured?.apply(this, arguments);
       this._emteRestoreSplitLayout?.();
       setTimeout(() => { hideWidgets(this); this._emteApplyFrame?.(this.size); this._emteRestore?.(); }, 0);
+      return result;
+    };
+    const connected = nodeType.prototype.onConnectionsChange;
+    nodeType.prototype.onConnectionsChange = function (side, slot) {
+      const result = connected?.apply(this, arguments);
+      if (side === 1 && this.inputs?.[slot]?.name === "manifest" && this._emteRuntime) {
+        this._emteRuntime.manifestToken = "";
+      }
       return result;
     };
     const executed = nodeType.prototype.onExecuted;

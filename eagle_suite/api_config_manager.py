@@ -620,27 +620,33 @@ def add_model(model: str) -> bool:
 # ── URL 规范化 ────────────────────────────────────────────
 
 def strip_chat_completions(url: str) -> str:
-    """剥离具体 API 端点并统一为以 /v1 结尾的 Base URL。"""
-    if not url or not isinstance(url, str):
+    """从完整端点提取 API 根路径，并兼容只填写域名的旧配置。"""
+    if not isinstance(url, str) or not url.strip():
         return ""
-    text = url.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(url.strip())
+    path = parsed.path.rstrip("/") or "/v1"
     for suffix in (
         "/chat/completions", "/images/generations", "/images/edits",
-        "/images/variations", "/embeddings", "/completions", "/responses",
+        "/images/variations", "/embeddings", "/completions", "/responses", "/models",
     ):
-        if text.endswith(suffix):
-            text = text[:-len(suffix)]
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
             break
-    if not text.endswith("/v1"):
-        if "/v1" in text:
-            text = text.split("/v1")[0] + "/v1"
-        else:
-            text += "/v1"
-    return text
+    return parsed._replace(path=path, fragment="").geturl()
 
 
 def normalize_url(url: str) -> str:
     return strip_chat_completions(url)
+
+
+def api_endpoint(base_url: str, suffix: str) -> str:
+    """在 URL 路径上拼接端点，保留查询参数。"""
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    path = parsed.path.rstrip("/")
+    suffix = "/" + suffix.lstrip("/")
+    if not path.endswith(suffix):
+        path += suffix
+    return parsed._replace(path=path, fragment="").geturl()
 
 
 # ── Eagle Saver 独立配置（保留旧接口）────────────────────
@@ -698,6 +704,7 @@ __all__ = [
     "add_model",
     "strip_chat_completions",
     "normalize_url",
+    "api_endpoint",
     "load_saver_config",
     "save_saver_config",
 ]

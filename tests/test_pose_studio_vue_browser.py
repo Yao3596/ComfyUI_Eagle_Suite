@@ -21,8 +21,8 @@ HARNESS = f"""<!doctype html><meta charset="utf-8">
 """
 
 COMFY_APP = """
-const outputNames = ['白模图', '深度图', 'OpenPose 姿态图', 'Eagle 姿态 JSON', 'OpenPose JSON'];
-const outputTypes = ['IMAGE', 'IMAGE', 'IMAGE', 'STRING', 'STRING'];
+const outputNames = ['白模图', '深度图', 'OpenPose 姿态图', 'Eagle 姿态 JSON', 'OpenPose JSON', '光照 JSON', 'MOSS JSON', '通用 JSON'];
+const outputTypes = ['IMAGE', 'IMAGE', 'IMAGE', 'STRING', 'STRING', 'STRING', 'STRING', 'STRING'];
 class PoseNode {
     constructor() {
         this.id = 1;
@@ -40,6 +40,7 @@ class PoseNode {
         return widget;
     }
     addWidget() { return {}; }
+    addOutput(name, type) { this.outputs.push({name, type, links: []}); }
     removeOutput(index) { this.removedOutputLinks.push(...this.outputs.splice(index, 1)[0].links); }
     setSize(size) { this.size = size; }
     setDirtyCanvas() {}
@@ -143,7 +144,7 @@ def pose_page():
                 if packed.is_file():
                     return route.fulfill(body=gzip.decompress(packed.read_bytes()), content_type='application/vnd.eagle.pose-mesh')
             return route.fulfill(status=404)
-        content_type = {".js": "text/javascript", ".html": "text/html; charset=utf-8", ".css": "text/css"}.get(
+        content_type = {".js": "text/javascript", ".mjs": "text/javascript", ".html": "text/html; charset=utf-8", ".css": "text/css"}.get(
             source.suffix, "application/octet-stream",
         )
         route.fulfill(body=source.read_bytes(), content_type=content_type)
@@ -190,7 +191,8 @@ def test_old_pose_restores_original_links_and_removes_only_retired_lineart(pose_
     }''', [*legacy, last])
     assert restored['outputs'][:5] == legacy
     if last_name == '结构线稿':
-        assert restored == {'outputs': legacy, 'removed': [15]}
+        added = [dict(name=name, type='STRING', links=[]) for name in ('光照 JSON', 'MOSS JSON', '通用 JSON')]
+        assert restored == {'outputs': legacy + added, 'removed': [15]}
     else:
         assert restored == {'outputs': [*legacy, last], 'removed': []}
 
@@ -511,12 +513,32 @@ def test_public_model_catalog_has_only_available_builtin_figures(pose_page):
     playwright.expect(studio.locator('[data-action=apply-node]')).to_be_enabled(timeout=15000)
     values = studio.locator('#model-preset option').evaluate_all('options => options.map(option => option.value)')
     assert {'human', 'quaternius', 'segments', 'linked-mesh'} <= set(values)
-    assert not {'modular-female', 'modular-male'} & set(values)
+    assert EXTENSION + 'lib/eagle-pose-fbx.mjs' in requested
+    playwright.expect(studio.locator('#model-preset')).to_have_value('human')
+    studio.locator('#model-preset').select_option('segments')
+    playwright.expect(studio.locator('#body-shape')).to_be_hidden()
+    studio.locator('#model-preset').select_option('human')
+    assert not {'modular-female', 'modular-male', 'modular-petite', 'sprout'} & set(values)
     assert not [path for path in requested if '/assets/modular-' in path]
     playwright.expect(studio.locator('#body-shape')).to_be_visible()
 
 
-@pytest.mark.parametrize('retired_model', ['modular-female', 'modular-male'])
+def test_segments_remain_available_if_the_builtin_meshes_fail(pose_page):
+    page, _ = pose_page
+    page.route(ORIGIN + STUDIO + 'human-model.js', lambda route: route.fulfill(
+        body="""export const heightRange = [.7, 1.3], legLengthRange = [.75, 1.25], torsoWidthRange = [0, 1.15];
+        export async function createHumanModel() { throw new Error('mesh missing'); }""",
+        content_type='text/javascript'))
+    page.route(ORIGIN + STUDIO + 'assets/quaternius-mannequin.glb', lambda route: route.fulfill(status=404))
+    page.goto(ORIGIN)
+    page.evaluate("window.mountNode('{}')")
+    studio = page.frame_locator('#node-body iframe')
+    playwright.expect(studio.locator('[data-action=apply-node]')).to_be_enabled(timeout=15000)
+    playwright.expect(studio.locator('#model-preset')).to_have_value('segments')
+    playwright.expect(studio.locator('#retry-human-model')).to_be_visible()
+
+
+@pytest.mark.parametrize('retired_model', ['modular-female', 'modular-male', 'modular-petite', 'sprout'])
 def test_saved_modular_pose_reopens_on_cc0_adult_without_loading_removed_assets(pose_page, retired_model):
     page, _ = pose_page
     requested, missing = [], []
@@ -630,13 +652,18 @@ def test_inline_pose_preserves_drafts_fullscreen_and_applied_assets(pose_page):
     playwright.expect(fullscreen).to_have_attribute("aria-pressed", "true")
     expanded = page.locator(".eagle-pose-node-root:popover-open")
     playwright.expect(expanded).to_be_visible()
-    assert expanded.bounding_box()["width"] == 1320
-    assert expanded.bounding_box()["height"] == 950
+    assert expanded.bounding_box() == {"x": 12, "y": 12, "width": 1296, "height": 926}
     playwright.expect(angle).to_have_value("37")
     fullscreen.click()
     playwright.expect(fullscreen).to_have_attribute("aria-pressed", "false")
     playwright.expect(expanded).to_have_count(0)
 
+    # The editor displays integer degrees, while the joint limit solver stores a full rotation.
+    studio.locator('[data-action=outputs]').click()
+    studio.locator('[data-output=json]').click()
+    committed_elbow = json.loads(studio.locator('#output-data').input_value())['angles']['leftElbow']
+    assert round(committed_elbow[0]) == 37
+    studio.locator('[data-action=close-output]').click()
     apply.click()
     playwright.expect(studio.locator("#toast")).to_contain_text("503")
     assert page.evaluate(raw_state) == "{}"
@@ -646,7 +673,10 @@ def test_inline_pose_preserves_drafts_fullscreen_and_applied_assets(pose_page):
     playwright.expect(apply).to_be_enabled()
     saved = page.evaluate(raw_state)
     value = json.loads(saved)
-    assert value["pose"]["angles"]["leftElbow"][0] == 37
+    assert value["pose"]["angles"]["leftElbow"] == committed_elbow
+    assert value["pose"]["light_rig"]["schema"] == "eagle-lighting"
+    assert value["pose"]["universal_layout"]["schema"] == "eagle-layout"
+    assert value["pose"]["moss_layout"]["bbox_format"] == "yxyx"
     assert set(value["assets"]) == expected_assets
     assert set(value["assets"].values()) <= uploads
     playwright.expect(page.locator(frame_selector)).to_be_visible()

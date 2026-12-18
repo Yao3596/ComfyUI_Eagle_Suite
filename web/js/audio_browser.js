@@ -5,84 +5,86 @@
 import { app } from "../../../scripts/app.js";
 
 // ── CSS ────────────────────────────────────────────────────
+// Keep audio's fixed-height cards separate from the media browser's natural
+// image cards. Both browsers can mount in either order in the same workflow.
 var CSS = `
-.umb-root{display:flex;flex-direction:column;width:100%;min-width:0;height:100%;min-height:0;box-sizing:border-box;background:#121216;color:#bbb;font:13px/1.5 system-ui;overflow:hidden;border-radius:0 0 8px 8px}
-.umb-bar{display:flex;gap:6px;padding:6px 8px;background:#1a1a22;border-bottom:1px solid #2a2a32;align-items:center;flex-wrap:wrap}
-.umb-search{flex:1;min-width:100px;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:12px}
-.umb-search:focus{outline:none;border-color:#4a7de0}
-.umb-path{flex:1 1 420px;min-width:220px;padding:5px 8px;border:1px solid #3b4355;border-radius:5px;background:#0e0e12;color:#d8d8dc;font-size:11px}
-.umb-path:focus{outline:none;border-color:#4a7de0}
-.umb-num{width:62px;padding:5px 6px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px}
-.umb-sel{padding:5px 6px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;cursor:pointer}
-.umb-btn{padding:5px 12px;border:1px solid #333;border-radius:6px;background:#1c1c26;color:#c8c8cc;font-size:11px;cursor:pointer;transition:all .2s;border:none}
-.umb-btn:hover{background:#2a2a36;border-color:#4a7de0;color:#fff}
-.umb-btn.primary{background:#2a4a8a;border-color:#4a7de0;color:#fff}
-.umb-btn.primary:hover{background:#3a5a9a;border-color:#5a8df0}
-.umb-btn.active{background:#2a5a3a;border-color:#4a9a62;color:#fff}
-.umb-badge{color:#888;font-size:11px;white-space:nowrap}
-.umb-mode-toggle{display:inline-flex;border:1px solid #333;border-radius:4px;overflow:hidden;font-size:11px}
-.umb-mode-toggle span{padding:3px 10px;cursor:pointer;background:#1c1c26;color:#aaa;transition:.15s;font-size:10px}
-.umb-mode-toggle span.active{background:#4a7de0;color:#fff}
-.umb-mode-toggle span:hover:not(.active){background:#2a2a36}
-.umb-body{flex:1;display:flex;min-height:0;overflow:hidden}
-.umb-side{width:180px;min-width:90px;max-width:none;background:#16161e;border-right:1px solid #2a2a32;overflow-y:auto;flex:0 0 auto;padding:8px 0;box-sizing:border-box}
-.umb-side::-webkit-scrollbar{width:4px}
-.umb-side::-webkit-scrollbar-thumb{background:#444;border-radius:2px}
-.umb-folder-hd{padding:8px 10px;border-bottom:1px solid #2a2a32}
-.umb-folder-srch{width:100%;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;box-sizing:border-box}
-.umb-folder-srch:focus{outline:none;border-color:#4a7de0}
-.umb-main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:180px;min-height:0;background:#0f0f14}
-.umb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));grid-auto-rows:120px;gap:8px;padding:10px;overflow-y:auto;flex:1;min-height:0;align-content:start}
-.umb-grid::-webkit-scrollbar{width:8px}
-.umb-grid::-webkit-scrollbar-track{background:transparent}
-.umb-grid::-webkit-scrollbar-thumb{background:#3a3a45;border-radius:4px}
-.umb-grid::-webkit-scrollbar-thumb:hover{background:#4a4a55}
-.umb-grid.list-mode{display:block;padding:6px;overflow-y:auto}
-.umb-list-row{display:flex;align-items:center;gap:8px;padding:7px 9px;margin-bottom:3px;border:1px solid transparent;border-radius:5px;background:#17171e;color:#bbb;cursor:pointer}
-.umb-list-row:hover{background:#20202a;border-color:#343442;color:#eee}
-.umb-list-row.sel{background:#23365b;border-color:#4a7de0;color:#fff}
-.umb-list-check{width:18px;text-align:center;color:#7da8ff;flex-shrink:0}
-.umb-list-kind{width:42px;color:#9a9aa8;font-size:10px;text-transform:uppercase;flex-shrink:0}
-.umb-list-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.umb-list-size{width:72px;text-align:right;color:#777;font-size:10px;flex-shrink:0}
-.umb-list-meta{width:72px;text-align:right;color:#aaa;font-size:10px;flex-shrink:0}
-.umb-empty{display:flex;align-items:center;justify-content:center;height:100%;color:#555;font-size:14px}
-.umb-loading{grid-column:1/-1;padding:30px;color:#777;text-align:center}
-.umb-card{position:relative;width:100%;height:120px;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}
-.umb-card:hover{border-color:#4a7de0;box-shadow:0 5px 14px rgba(0,0,0,0.42);z-index:10}
-.umb-card.sel{border-color:#4a7de0;background:#1e2a40;box-shadow:inset 0 0 0 2px #4a7de0}
-.umb-img-box{position:relative;width:100%;height:80px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}
-.umb-img{width:100%;height:100%;object-fit:cover;display:block;background:#111}
-.umb-card-info{position:relative;flex:1;background:#16161e;padding:4px 6px;display:flex;flex-direction:column;justify-content:center}
-.umb-name{font-size:11px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.umb-size-badge{position:absolute;top:4px;right:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(0,0,0,0.7);color:#ddd;font-size:9px;font-weight:600}
-.umb-type-badge{position:absolute;top:4px;left:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(200,80,200,0.85);color:#fff;font-size:11px}
-.umb-play{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:5;opacity:0;transition:opacity .2s;background:rgba(0,0,0,0.25)}
-.umb-card:hover .umb-play{opacity:1}
-.umb-play-btn{width:34px;height:34px;border-radius:50%;border:none;background:#4a7de0;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(0,0,0,0.4)}
-.umb-check{position:absolute;inset:0;background:rgba(74,125,224,0.25);display:flex;align-items:center;justify-content:center;z-index:6;pointer-events:none}
-.umb-check::after{content:'✔';width:32px;height:32px;background:#4a7de0;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:bold;box-shadow:0 4px 10px rgba(0,0,0,0.4);border:2px solid #fff}
-.umb-selected{width:200px;min-width:120px;max-width:none;border-left:1px solid #2a2a32;background:#16161e;overflow:hidden;display:flex;flex-direction:column;flex:0 0 auto;min-height:0;box-sizing:border-box}
-.umb-splitter{width:7px;flex:0 0 7px;align-self:stretch;z-index:30;cursor:col-resize;background:transparent;touch-action:none;user-select:none;outline:none}
-.umb-splitter:hover,.umb-splitter:focus-visible{background:rgba(74,125,224,.42)}
-.umb-sel-hd{padding:8px 10px;font-weight:600;border-bottom:1px solid #2a2a32;background:#1a1a22;color:#ddd}
-.umb-sel-empty{padding:20px 10px;color:#666;text-align:center;font-size:11px}
-.umb-sel-list{flex:1;min-height:0;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px}
-.umb-sel-item{display:flex;align-items:center;gap:8px;padding:6px;background:#1a1a24;border-radius:6px;border:1px solid #2a2a32}
-.umb-sel-thumb{width:40px;height:40px;border-radius:4px;object-fit:cover;background:#000;flex-shrink:0}
-.umb-sel-info{flex:1;min-width:0}
-.umb-sel-name{font-size:11px;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.umb-sel-type{font-size:9px;color:#888;margin-top:2px}
-.umb-sel-remove{width:20px;height:20px;border-radius:50%;border:none;background:#e55;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.umb-player{height:40px;width:100%;background:#1a1a22;border-top:1px solid #2a2a32}
-.umb-root .ft-wrap{user-select:none}
-.umb-root .ft-empty{padding:12px;color:#555;font-size:11px;text-align:center}
-.umb-root .ft-r{display:flex;align-items:center;padding:6px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;border-radius:0 20px 20px 0;margin:1px 0;transition:all .15s;font-size:11px;color:#999}
-.umb-root .ft-r:hover{background:rgba(255,255,255,0.05);color:#ccc}
-.umb-root .ft-r.sel{background:linear-gradient(90deg,#3a5a8a,#4a7de0);color:#fff;font-weight:600}
-.umb-root .ft-arr,.umb-root .ft-arr-place{width:18px;font-size:10px;color:#555;text-align:center;flex-shrink:0;transition:transform .25s}
-.umb-root .ft-arr.open{transform:rotate(90deg);color:#999}
-.umb-root .ft-nm{overflow:hidden;text-overflow:ellipsis;flex:1}
+.aub-root{display:flex;flex-direction:column;width:100%;min-width:0;height:100%;min-height:0;box-sizing:border-box;background:#121216;color:#bbb;font:13px/1.5 system-ui;overflow:hidden;border-radius:0 0 8px 8px}
+.aub-bar{display:flex;gap:6px;padding:6px 8px;background:#1a1a22;border-bottom:1px solid #2a2a32;align-items:center;flex-wrap:wrap}
+.aub-search{flex:1;min-width:100px;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:12px}
+.aub-search:focus{outline:none;border-color:#4a7de0}
+.aub-path{flex:1 1 420px;min-width:220px;padding:5px 8px;border:1px solid #3b4355;border-radius:5px;background:#0e0e12;color:#d8d8dc;font-size:11px}
+.aub-path:focus{outline:none;border-color:#4a7de0}
+.aub-num{width:62px;padding:5px 6px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px}
+.aub-sel{padding:5px 6px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;cursor:pointer}
+.aub-btn{padding:5px 12px;border:1px solid #333;border-radius:6px;background:#1c1c26;color:#c8c8cc;font-size:11px;cursor:pointer;transition:all .2s;border:none}
+.aub-btn:hover{background:#2a2a36;border-color:#4a7de0;color:#fff}
+.aub-btn.primary{background:#2a4a8a;border-color:#4a7de0;color:#fff}
+.aub-btn.primary:hover{background:#3a5a9a;border-color:#5a8df0}
+.aub-btn.active{background:#2a5a3a;border-color:#4a9a62;color:#fff}
+.aub-badge{color:#888;font-size:11px;white-space:nowrap}
+.aub-mode-toggle{display:inline-flex;border:1px solid #333;border-radius:4px;overflow:hidden;font-size:11px}
+.aub-mode-toggle span{padding:3px 10px;cursor:pointer;background:#1c1c26;color:#aaa;transition:.15s;font-size:10px}
+.aub-mode-toggle span.active{background:#4a7de0;color:#fff}
+.aub-mode-toggle span:hover:not(.active){background:#2a2a36}
+.aub-body{flex:1;display:flex;min-height:0;overflow:hidden}
+.aub-side{width:180px;min-width:90px;max-width:none;background:#16161e;border-right:1px solid #2a2a32;overflow-y:auto;flex:0 0 auto;padding:8px 0;box-sizing:border-box}
+.aub-side::-webkit-scrollbar{width:4px}
+.aub-side::-webkit-scrollbar-thumb{background:#444;border-radius:2px}
+.aub-folder-hd{padding:8px 10px;border-bottom:1px solid #2a2a32}
+.aub-folder-srch{width:100%;padding:5px 8px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:11px;box-sizing:border-box}
+.aub-folder-srch:focus{outline:none;border-color:#4a7de0}
+.aub-main{flex:1;display:flex;flex-direction:column;overflow:hidden;min-width:180px;min-height:0;background:#0f0f14}
+.aub-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));grid-auto-rows:120px;gap:8px;padding:10px;overflow-y:auto;flex:1;min-height:0;align-content:start}
+.aub-grid::-webkit-scrollbar{width:8px}
+.aub-grid::-webkit-scrollbar-track{background:transparent}
+.aub-grid::-webkit-scrollbar-thumb{background:#3a3a45;border-radius:4px}
+.aub-grid::-webkit-scrollbar-thumb:hover{background:#4a4a55}
+.aub-grid.list-mode{display:block;padding:6px;overflow-y:auto}
+.aub-list-row{display:flex;align-items:center;gap:8px;padding:7px 9px;margin-bottom:3px;border:1px solid transparent;border-radius:5px;background:#17171e;color:#bbb;cursor:pointer}
+.aub-list-row:hover{background:#20202a;border-color:#343442;color:#eee}
+.aub-list-row.sel{background:#23365b;border-color:#4a7de0;color:#fff}
+.aub-list-check{width:18px;text-align:center;color:#7da8ff;flex-shrink:0}
+.aub-list-kind{width:42px;color:#9a9aa8;font-size:10px;text-transform:uppercase;flex-shrink:0}
+.aub-list-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aub-list-size{width:72px;text-align:right;color:#777;font-size:10px;flex-shrink:0}
+.aub-list-meta{width:72px;text-align:right;color:#aaa;font-size:10px;flex-shrink:0}
+.aub-empty{display:flex;align-items:center;justify-content:center;height:100%;color:#555;font-size:14px}
+.aub-loading{grid-column:1/-1;padding:30px;color:#777;text-align:center}
+.aub-card{position:relative;width:100%;height:120px;border-radius:8px;overflow:hidden;cursor:pointer;border:2px solid transparent;background:#1a1a24;transition:border-color .16s,box-shadow .16s;display:flex;flex-direction:column;box-shadow:0 3px 10px rgba(0,0,0,0.28)}
+.aub-card:hover{border-color:#4a7de0;box-shadow:0 5px 14px rgba(0,0,0,0.42);z-index:10}
+.aub-card.sel{border-color:#4a7de0;background:#1e2a40;box-shadow:inset 0 0 0 2px #4a7de0}
+.aub-img-box{position:relative;width:100%;height:80px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#000;flex-shrink:0}
+.aub-img{width:100%;height:100%;object-fit:cover;display:block;background:#111}
+.aub-card-info{position:relative;flex:1;background:#16161e;padding:4px 6px;display:flex;flex-direction:column;justify-content:center}
+.aub-name{font-size:11px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aub-size-badge{position:absolute;top:4px;right:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(0,0,0,0.7);color:#ddd;font-size:9px;font-weight:600}
+.aub-type-badge{position:absolute;top:4px;left:4px;z-index:4;padding:2px 5px;border-radius:4px;background:rgba(200,80,200,0.85);color:#fff;font-size:11px}
+.aub-play{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;z-index:5;opacity:0;transition:opacity .2s;background:rgba(0,0,0,0.25)}
+.aub-card:hover .aub-play{opacity:1}
+.aub-play-btn{width:34px;height:34px;border-radius:50%;border:none;background:#4a7de0;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(0,0,0,0.4)}
+.aub-check{position:absolute;inset:0;background:rgba(74,125,224,0.25);display:flex;align-items:center;justify-content:center;z-index:6;pointer-events:none}
+.aub-check::after{content:'✔';width:32px;height:32px;background:#4a7de0;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:bold;box-shadow:0 4px 10px rgba(0,0,0,0.4);border:2px solid #fff}
+.aub-selected{width:200px;min-width:120px;max-width:none;border-left:1px solid #2a2a32;background:#16161e;overflow:hidden;display:flex;flex-direction:column;flex:0 0 auto;min-height:0;box-sizing:border-box}
+.aub-splitter{width:7px;flex:0 0 7px;align-self:stretch;z-index:30;cursor:col-resize;background:transparent;touch-action:none;user-select:none;outline:none}
+.aub-splitter:hover,.aub-splitter:focus-visible{background:rgba(74,125,224,.42)}
+.aub-sel-hd{padding:8px 10px;font-weight:600;border-bottom:1px solid #2a2a32;background:#1a1a22;color:#ddd}
+.aub-sel-empty{padding:20px 10px;color:#666;text-align:center;font-size:11px}
+.aub-sel-list{flex:1;min-height:0;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px}
+.aub-sel-item{display:flex;align-items:center;gap:8px;padding:6px;background:#1a1a24;border-radius:6px;border:1px solid #2a2a32}
+.aub-sel-thumb{width:40px;height:40px;border-radius:4px;object-fit:cover;background:#000;flex-shrink:0}
+.aub-sel-info{flex:1;min-width:0}
+.aub-sel-name{font-size:11px;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.aub-sel-type{font-size:9px;color:#888;margin-top:2px}
+.aub-sel-remove{width:20px;height:20px;border-radius:50%;border:none;background:#e55;color:#fff;font-size:14px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.aub-player{height:40px;width:100%;background:#1a1a22;border-top:1px solid #2a2a32}
+.aub-root .ft-wrap{user-select:none}
+.aub-root .ft-empty{padding:12px;color:#555;font-size:11px;text-align:center}
+.aub-root .ft-r{display:flex;align-items:center;padding:6px 12px;cursor:pointer;white-space:nowrap;overflow:hidden;border-radius:0 20px 20px 0;margin:1px 0;transition:all .15s;font-size:11px;color:#999}
+.aub-root .ft-r:hover{background:rgba(255,255,255,0.05);color:#ccc}
+.aub-root .ft-r.sel{background:linear-gradient(90deg,#3a5a8a,#4a7de0);color:#fff;font-weight:600}
+.aub-root .ft-arr,.aub-root .ft-arr-place{width:18px;font-size:10px;color:#555;text-align:center;flex-shrink:0;transition:transform .25s}
+.aub-root .ft-arr.open{transform:rotate(90deg);color:#999}
+.aub-root .ft-nm{overflow:hidden;text-overflow:ellipsis;flex:1}
 `;
 
 // ── 工具函数 ────────────────────────────────────────────
@@ -189,7 +191,7 @@ class AudioBrowser {
     this._timers.forEach(function(timer) { clearTimeout(timer); });
     this._timers.clear();
     this._stateReloadTimer = null;
-    var player = this.container.querySelector?.("audio.umb-player");
+    var player = this.container.querySelector?.("audio.aub-player");
     if (player) {
       player.pause?.();
       player.removeAttribute("src");
@@ -202,13 +204,13 @@ class AudioBrowser {
   }
 
   availableLayoutWidth() {
-    var bodyWidth = Number(this.container.querySelector?.(".umb-body")?.clientWidth);
+    var bodyWidth = Number(this.container.querySelector?.(".aub-body")?.clientWidth);
     var mountedWidth = bodyWidth || Number(this.container.clientWidth);
     return Math.max(380, (mountedWidth || (Number(this.node.size?.[0]) || 960) - 20) - 14);
   }
 
   currentPaneWidth(kind) {
-    var selector = kind === "side" ? ".umb-side" : ".umb-selected";
+    var selector = kind === "side" ? ".aub-side" : ".aub-selected";
     var width = Number(this.container.querySelector?.(selector)?.getBoundingClientRect?.().width);
     var total = this.availableLayoutWidth();
     return width || total * (kind === "side" ? this._sideRatio : this._selectedRatio);
@@ -220,8 +222,8 @@ class AudioBrowser {
     var sideWidth = this.clampLayoutValue(total * this._sideRatio, 90, Math.max(90, total - 120 - mainMin));
     var selectedWidth = this.clampLayoutValue(total * this._selectedRatio, 120, Math.max(120, total - sideWidth - mainMin));
     sideWidth = this.clampLayoutValue(sideWidth, 90, Math.max(90, total - selectedWidth - mainMin));
-    var side = this.container.querySelector?.(".umb-side");
-    var selected = this.container.querySelector?.(".umb-selected");
+    var side = this.container.querySelector?.(".aub-side");
+    var selected = this.container.querySelector?.(".aub-selected");
     if (side) side.style.width = sideWidth + "px";
     if (selected) selected.style.width = selectedWidth + "px";
   }
@@ -407,18 +409,18 @@ class AudioBrowser {
   render() {
     this._splitDragCleanup?.();
     this.container.innerHTML = `
-      <div class="umb-root">
-        <div class="umb-bar">
-          <input type="text" class="umb-path" data-input="directory" value="${escapeHtml(this.state.directory)}" placeholder="粘贴音频目录路径，回车加载...">
-          <button class="umb-btn primary" data-action="load-dir">加载目录</button>
-          <button class="umb-btn ${this.state.recursive ? 'active' : ''}" data-action="recursive">
+      <div class="aub-root">
+        <div class="aub-bar">
+          <input type="text" class="aub-path" data-input="directory" value="${escapeHtml(this.state.directory)}" placeholder="粘贴音频目录路径，回车加载...">
+          <button class="aub-btn primary" data-action="load-dir">加载目录</button>
+          <button class="aub-btn ${this.state.recursive ? 'active' : ''}" data-action="recursive">
             ${this.state.recursive ? '✅ 递归子文件夹' : '⬜ 递归子文件夹'}
           </button>
-          <button class="umb-btn" data-action="view-mode">
+          <button class="aub-btn" data-action="view-mode">
             ${this.state.viewMode === 'grid' ? '📋 列表（省资源）' : '🖼️ 缩略图'}
           </button>
-          <input type="text" class="umb-search" placeholder="搜索文件名..." data-input="search">
-          <select class="umb-sel" data-input="sort">
+          <input type="text" class="aub-search" placeholder="搜索文件名..." data-input="search">
+          <select class="aub-sel" data-input="sort">
             <option value="name:asc">名称 ↑</option>
             <option value="name:desc">名称 ↓</option>
             <option value="modified:desc">最新</option>
@@ -428,12 +430,12 @@ class AudioBrowser {
             <option value="duration:desc">最长</option>
             <option value="duration:asc">最短</option>
           </select>
-          <span class="umb-badge" data-display="count">0 项</span>
+          <span class="aub-badge" data-display="count">0 项</span>
         </div>
-        <div class="umb-body">
-          <div class="umb-side">
-            <div class="umb-folder-hd">
-              <input type="text" class="umb-folder-srch" placeholder="筛选文件夹..." data-input="folder-search">
+        <div class="aub-body">
+          <div class="aub-side">
+            <div class="aub-folder-hd">
+              <input type="text" class="aub-folder-srch" placeholder="筛选文件夹..." data-input="folder-search">
             </div>
             <div class="ft-wrap" data-container="folders">
               <div class="ft-r sel" data-path="" data-action="show-all-files" style="padding-left:8px">
@@ -442,16 +444,16 @@ class AudioBrowser {
               </div>
             </div>
           </div>
-          <div class="umb-splitter" data-splitter="side" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整目录栏宽度"></div>
-          <div class="umb-main">
-            <div class="umb-grid" data-container="grid">
-              <div class="umb-empty">请先选择目录</div>
+          <div class="aub-splitter" data-splitter="side" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整目录栏宽度"></div>
+          <div class="aub-main">
+            <div class="aub-grid" data-container="grid">
+              <div class="aub-empty">请先选择目录</div>
             </div>
           </div>
-          <div class="umb-splitter" data-splitter="selected" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整已选栏宽度"></div>
-          <div class="umb-selected">
-            <div class="umb-sel-hd">已选 <span data-display="selected-count">0</span></div>
-            <div class="umb-sel-list" data-container="selected"></div>
+          <div class="aub-splitter" data-splitter="selected" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整已选栏宽度"></div>
+          <div class="aub-selected">
+            <div class="aub-sel-hd">已选 <span data-display="selected-count">0</span></div>
+            <div class="aub-sel-list" data-container="selected"></div>
           </div>
         </div>
       </div>
@@ -461,7 +463,7 @@ class AudioBrowser {
 
   attachEvents() {
     if (this._disposed) return;
-    var root = this.container.querySelector(".umb-root");
+    var root = this.container.querySelector(".aub-root");
     if (!root) {
       this.schedule(() => this.attachEvents(), 100);
       return;
@@ -567,7 +569,7 @@ class AudioBrowser {
   async authorizeAndLoadDirectory() {
     if (!this.state.directory) return false;
     var grid = this.container.querySelector('[data-container="grid"]');
-    if (grid) grid.innerHTML = '<div class="umb-loading">正在验证音频目录...</div>';
+    if (grid) grid.innerHTML = '<div class="aub-loading">正在验证音频目录...</div>';
     try {
       var response = await fetch(this.apiPrefix + "/authorize_root", {
         method: "POST",
@@ -576,14 +578,14 @@ class AudioBrowser {
       });
       var data = await response.json();
       if (!response.ok || !data.success) {
-        if (grid) grid.innerHTML = '<div class="umb-empty">错误: ' + escapeHtml(data.error || "目录授权失败") + '</div>';
+        if (grid) grid.innerHTML = '<div class="aub-empty">错误: ' + escapeHtml(data.error || "目录授权失败") + '</div>';
         return false;
       }
       await Promise.all([this.loadFolders(), this.loadItems()]);
       return true;
     } catch (error) {
       console.error("[AudioBrowser] 目录授权失败:", error);
-      if (grid) grid.innerHTML = '<div class="umb-empty">目录授权失败</div>';
+      if (grid) grid.innerHTML = '<div class="aub-empty">目录授权失败</div>';
       return false;
     }
   }
@@ -690,10 +692,10 @@ class AudioBrowser {
     }
 
     if (!append) {
-      grid.innerHTML = '<div class="umb-loading">加载中...</div>';
+      grid.innerHTML = '<div class="aub-loading">加载中...</div>';
     } else {
       var loading = document.createElement("div");
-      loading.className = "umb-loading";
+      loading.className = "aub-loading";
       loading.textContent = "加载更多...";
       grid.appendChild(loading);
     }
@@ -725,12 +727,12 @@ class AudioBrowser {
           self.renderItems();
           self.updateCounts();
         } else {
-          grid.innerHTML = '<div class="umb-empty">错误: ' + escapeHtml(data.error || "未知") + '</div>';
+          grid.innerHTML = '<div class="aub-empty">错误: ' + escapeHtml(data.error || "未知") + '</div>';
         }
       })
       .catch(function(err) {
         console.error("[AudioBrowser] 加载失败:", err);
-        grid.innerHTML = '<div class="umb-empty">加载失败</div>';
+        grid.innerHTML = '<div class="aub-empty">加载失败</div>';
       })
       .finally(function() {
         self.state.loading = false;
@@ -744,7 +746,7 @@ class AudioBrowser {
     grid.classList.toggle("list-mode", this.state.viewMode === "list");
 
     if (!this.state.items.length) {
-      grid.innerHTML = '<div class="umb-empty">无音频文件</div>';
+      grid.innerHTML = '<div class="aub-empty">无音频文件</div>';
       return;
     }
 
@@ -754,13 +756,13 @@ class AudioBrowser {
       grid.innerHTML = this.state.items.map(function(item) {
         var isSelected = self.state.selectedItems.has(item.id);
         return `
-          <div class="umb-list-row ${isSelected ? 'sel' : ''}" data-item-id="${escapeHtml(item.id)}">
-            <span class="umb-list-check">${isSelected ? '☑' : '☐'}</span>
-            <span class="umb-list-kind">AUDIO</span>
-            <span class="umb-list-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</span>
-            <span class="umb-list-path" title="${escapeHtml(item.rel)}">${escapeHtml(item.rel)}</span>
-            <span class="umb-list-meta">${formatDuration(item.duration)}</span>
-            <span class="umb-list-size">${formatSize(item.size)}</span>
+          <div class="aub-list-row ${isSelected ? 'sel' : ''}" data-item-id="${escapeHtml(item.id)}">
+            <span class="aub-list-check">${isSelected ? '☑' : '☐'}</span>
+            <span class="aub-list-kind">AUDIO</span>
+            <span class="aub-list-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</span>
+            <span class="aub-list-path" title="${escapeHtml(item.rel)}">${escapeHtml(item.rel)}</span>
+            <span class="aub-list-meta">${formatDuration(item.duration)}</span>
+            <span class="aub-list-size">${formatSize(item.size)}</span>
           </div>
         `;
       }).join('');
@@ -769,20 +771,20 @@ class AudioBrowser {
         var isSelected = self.state.selectedItems.has(item.id);
         var thumbUrl = self.apiPrefix + "/thumbnail?path=" + encodeURIComponent(item.path) + "&size=256";
         return `
-          <div class="umb-card ${isSelected ? 'sel' : ''}" data-item-id="${escapeHtml(item.id)}">
-            <div class="umb-img-box">
-              <img class="umb-img" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
-              <span class="umb-type-badge">♪</span>
-              <span class="umb-size-badge">${formatSize(item.size)}</span>
-              <div class="umb-play" data-play="${escapeHtml(item.path)}">
-                <button class="umb-play-btn" title="预览播放">▶</button>
+          <div class="aub-card ${isSelected ? 'sel' : ''}" data-item-id="${escapeHtml(item.id)}">
+            <div class="aub-img-box">
+              <img class="aub-img" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
+              <span class="aub-type-badge">♪</span>
+              <span class="aub-size-badge">${formatSize(item.size)}</span>
+              <div class="aub-play" data-play="${escapeHtml(item.path)}">
+                <button class="aub-play-btn" title="预览播放">▶</button>
               </div>
             </div>
-            <div class="umb-card-info">
-              <div class="umb-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
+            <div class="aub-card-info">
+              <div class="aub-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
               <div style="font-size:10px;color:#888">${formatDuration(item.duration)}</div>
             </div>
-            ${isSelected ? '<div class="umb-check"></div>' : ''}
+            ${isSelected ? '<div class="aub-check"></div>' : ''}
           </div>
         `;
       }).join('');
@@ -803,13 +805,13 @@ class AudioBrowser {
         }
 
         element.classList.toggle("sel");
-        if (element.classList.contains("umb-list-row")) {
-          var check = element.querySelector(".umb-list-check");
+        if (element.classList.contains("aub-list-row")) {
+          var check = element.querySelector(".aub-list-check");
           if (check) check.textContent = self.state.selectedItems.has(id) ? "☑" : "☐";
         } else {
-          var check = element.querySelector(".umb-check");
+          var check = element.querySelector(".aub-check");
           if (check) check.remove();
-          else element.insertAdjacentHTML("beforeend", '<div class="umb-check"></div>');
+          else element.insertAdjacentHTML("beforeend", '<div class="aub-check"></div>');
         }
 
         self.renderSelected();
@@ -835,7 +837,7 @@ class AudioBrowser {
     var self = this;
 
     if (!items.length) {
-      container.innerHTML = '<div class="umb-sel-empty">未选择文件</div>';
+      container.innerHTML = '<div class="aub-sel-empty">未选择文件</div>';
       this.updateCounts();
       return;
     }
@@ -843,13 +845,13 @@ class AudioBrowser {
     container.innerHTML = items.map(function(item) {
       var thumbUrl = self.apiPrefix + "/thumbnail?path=" + encodeURIComponent(item.path) + "&size=96";
       return `
-        <div class="umb-sel-item" data-id="${escapeHtml(item.id)}">
-          <img class="umb-sel-thumb" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
-          <div class="umb-sel-info">
-            <div class="umb-sel-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
-            <div class="umb-sel-type">${formatDuration(item.duration)} • ${formatSize(item.size)}</div>
+        <div class="aub-sel-item" data-id="${escapeHtml(item.id)}">
+          <img class="aub-sel-thumb" src="${thumbUrl}" loading="lazy" alt="${escapeHtml(item.name)}">
+          <div class="aub-sel-info">
+            <div class="aub-sel-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
+            <div class="aub-sel-type">${formatDuration(item.duration)} • ${formatSize(item.size)}</div>
           </div>
-          <button class="umb-sel-remove" data-remove="${escapeHtml(item.id)}">×</button>
+          <button class="aub-sel-remove" data-remove="${escapeHtml(item.id)}">×</button>
         </div>
       `;
     }).join('');
@@ -869,14 +871,14 @@ class AudioBrowser {
   }
 
   renderPlayer() {
-    var root = this.container.querySelector(".umb-root");
+    var root = this.container.querySelector(".aub-root");
     if (!root) return;
-    var existing = root.querySelector(".umb-player");
+    var existing = root.querySelector(".aub-player");
     if (existing) existing.remove();
     if (!this.state.playingPath) return;
 
     var audio = document.createElement("audio");
-    audio.className = "umb-player";
+    audio.className = "aub-player";
     audio.src = this.apiPrefix + "/stream?path=" + encodeURIComponent(this.state.playingPath);
     audio.controls = true;
     audio.autoplay = true;

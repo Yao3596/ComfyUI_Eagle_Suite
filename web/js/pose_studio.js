@@ -15,7 +15,8 @@ const LOAD_TIMEOUT = 20000;
 const CAPTURE_TIMEOUT = 60000;
 const HIDDEN_STATE = { hidden: true, vueNode: "never", hideInPanel: true };
 const outputs = { white: "白模图", depth: "深度图", pose: "姿态图" };
-const RETIRED_LINEART_SLOT = 5;
+const LIGHTING_SLOT = 5; // Formerly used by the retired line-art IMAGE output.
+const addedJsonOutputs = ["光照 JSON", "MOSS JSON", "通用 JSON"];
 const sessions = new WeakMap();
 const pendingQueueCaptures = new Set();
 let nextWidgetId = 0;
@@ -91,10 +92,11 @@ function installStyle() {
       font: 12px/1.4 system-ui, sans-serif; color-scheme: dark;
     }
     .eagle-pose-node-root:popover-open {
-      position: fixed; inset: 0; margin: 0; padding: 0;
-      width: 100vw; max-width: none; height: 100vh; height: 100dvh; max-height: none;
-      border: 0; border-radius: 0;
+      position: fixed; inset: 0; margin: auto; padding: 0;
+      width: calc(100vw - 24px); max-width: none; height: calc(100dvh - 24px); max-height: none;
+      border-radius: 10px; box-shadow: 0 12px 48px #0008;
     }
+    .eagle-pose-node-root::backdrop { background: rgb(5 9 16 / 62%); }
     .eagle-pose-node-body { position: relative; min-width: 0; min-height: 0; }
     .eagle-pose-node-body iframe { display: block; width: 100%; height: 100%; border: 0; }
     .eagle-pose-node-status {
@@ -432,7 +434,7 @@ const PoseStudioApp = defineComponent({
 
     return () => h("section", { ref: surface, class: "eagle-pose-node-root", "aria-label": "Eagle 姿势工作台" }, [
       h("div", { class: "eagle-pose-node-body" }, [
-        h("iframe", { ref: frame, title: "Eagle 姿势工作台", allow: "clipboard-write; fullscreen", allowfullscreen: true }),
+        h("iframe", { ref: frame, title: "Eagle 姿势工作台", allow: "clipboard-write" }),
         status.value !== "ready" && h("div", { class: "eagle-pose-node-message", role: "status" }, [
           status.value === "failed" ? "姿势工作台加载失败" : "正在加载姿势工作台…",
           status.value === "failed" && h("button", { type: "button", onClick: reload }, "重试"),
@@ -537,9 +539,16 @@ app.registerExtension({
     const configure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function (...args) {
       const result = configure?.apply(this, args);
-      const retired = this.outputs?.[RETIRED_LINEART_SLOT];
-      if (this.outputs?.length === RETIRED_LINEART_SLOT + 1 && retired?.name === "结构线稿" && retired.type === "IMAGE") {
-        this.removeOutput?.(RETIRED_LINEART_SLOT);
+      const retired = this.outputs?.[LIGHTING_SLOT];
+      if (this.outputs?.length === LIGHTING_SLOT + 1 && retired?.name === "结构线稿" && retired.type === "IMAGE") {
+        this.removeOutput?.(LIGHTING_SLOT);
+      }
+      // Keep existing output links and stop at any foreign slot or older backend.
+      for (const [index, name] of addedJsonOutputs.entries()) {
+        const slot = LIGHTING_SLOT + index;
+        if (nodeData.output_name?.[slot] !== name || nodeData.output?.[slot] !== "STRING") break;
+        if (this.outputs?.length === slot) this.addOutput?.(name, "STRING");
+        else if (this.outputs?.[slot]?.name !== name || this.outputs[slot].type !== "STRING") break;
       }
       this._eagleRestoreUiState?.();
       return result;

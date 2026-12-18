@@ -12,6 +12,7 @@ from PIL import Image, ImageFilter
 _ASPECTS = {"1:1": (1, 1), "4:3": (4, 3), "3:4": (3, 4), "16:9": (16, 9),
             "9:16": (9, 16), "3:2": (3, 2), "2:3": (2, 3)}
 _MAX_MASK_RADIUS = 4096
+_MASK_STRIP_PIXELS = 4_000_000
 _MAX_FRAME_SIDE = 16_384
 _MAX_FRAME_PIXELS = 64_000_000
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
@@ -138,28 +139,49 @@ def _check_allocation(size):
         raise ValueError("编辑输出超出处理范围。请将画布限制在每边 16384 像素且总计 64 百万像素以内。")
 
 
+def _mask_strips(bounds, horizontal):
+    """Keep each filtered row or column intact so the strips have no seams."""
+    left, top, right, bottom = bounds
+    if horizontal:
+        step = max(1, _MASK_STRIP_PIXELS // (right - left))
+        for start in range(top, bottom, step):
+            yield left, start, right, min(start + step, bottom)
+    else:
+        step = max(1, _MASK_STRIP_PIXELS // (bottom - top))
+        for start in range(left, right, step):
+            yield start, top, min(start + step, right), bottom
+
+
 def apply_mask_adjustments(mask: Image.Image, settings: EditorAdjustments) -> Image.Image:
     """Dilate soft alpha by local maximum, then feather it with a Gaussian blur."""
-    grow = settings.grow and settings.expand > 0
-    if not grow and settings.feather == 0:
+    expand = settings.expand if settings.grow else 0
+    if not expand and settings.feather == 0:
         return mask
-    _check_allocation(mask.size)
     low, high = mask.getextrema()
     if low == high:
         return mask
 
-    if grow:
+    # Existing masks can exceed the allocation limit for new RGB frames.
+    # Pillow's Gaussian blur runs three extended box passes along each axis.
+    left, top, right, bottom = mask.getbbox()
+    margin = expand + 3 * math.ceil(settings.feather)
+    bounds = (max(0, left - margin), max(0, top - margin),
+              min(mask.width, right + margin), min(mask.height, bottom + margin))
+    result = mask.copy()
+    if expand:
         from scipy.ndimage import maximum_filter1d
 
-        x_radius = min(settings.expand, mask.width - 1)
-        y_radius = min(settings.expand, mask.height - 1)
-        # Two linear-time 1-D maximum filters give the same square neighborhood as the canvas.
-        alpha = maximum_filter1d(np.asarray(mask), 2 * x_radius + 1, axis=1, mode="constant", cval=0)
-        alpha = maximum_filter1d(alpha, 2 * y_radius + 1, axis=0, mode="constant", cval=0)
-        mask = Image.fromarray(alpha)
+        for horizontal, axis in ((True, 1), (False, 0)):
+            for box in _mask_strips(bounds, horizontal):
+                alpha = np.asarray(result.crop(box))
+                grown = maximum_filter1d(alpha, 2 * expand + 1, axis=axis, mode="constant", cval=0)
+                result.paste(Image.fromarray(grown), box)
     if settings.feather > 0:
-        mask = mask.filter(ImageFilter.GaussianBlur(settings.feather))
-    return mask
+        for horizontal, radius in ((True, (settings.feather, 0)), (False, (0, settings.feather))):
+            blur = ImageFilter.GaussianBlur(radius)
+            for box in _mask_strips(bounds, horizontal):
+                result.paste(result.crop(box).filter(blur), box)
+    return result
 
 
 def _frame_size(source, settings):

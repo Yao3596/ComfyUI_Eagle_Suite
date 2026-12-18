@@ -18,6 +18,7 @@ vm.runInNewContext(source, {
   },
   createApp() { return { mount() {}, unmount() {} }; },
   createLoraAutoEnrichScheduler() { return { register() {} }; },
+  LORA_MODEL_MANAGER_CSS: '',
   bindNodeWidgetScroll() { return () => {}; },
   redactSecretWidgetFromWorkflow,
   setTimeout() {},

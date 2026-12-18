@@ -1,7 +1,7 @@
 import { app } from "../../../scripts/app.js";
 import { createApp, h, ref, reactive, computed, onMounted, onUnmounted, watch } from "../lib/vue.esm-browser.js";
 import { loadGalleryWhenVisible } from "./gallery_visibility.js";
-import { moveVisibleKey } from "./reorder_utils.js";
+import { dropAfterMidpoint, moveVisibleKey, startRowDrag } from "./reorder_utils.js";
 import { bindNodeWidgetScroll } from "./node_scroll.js";
 import "./eagle_vue_theme.js";
 
@@ -91,7 +91,7 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-splitter:focus-visible::after { background:var(--ppui-primary); outline:none; }
     .eagle-prompt-presets-root .pp-master-item {
       width: 100% !important; min-width: 0; min-height: 66px; margin: 0 0 8px; padding: 8px;
-      display: grid !important; grid-template-columns: 16px 46px minmax(0, 1fr) auto !important; gap: 9px; align-items: center;
+      display: grid !important; grid-template-columns: 22px 46px minmax(0, 1fr) auto !important; gap: 9px; align-items: center;
       text-align: left; border: 1px solid var(--ppui-border); border-radius: 9px;
       background: var(--ppui-surface) !important; color: var(--ppui-text) !important; transition: background .14s ease, border-color .14s ease;
     }
@@ -99,7 +99,8 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-master-item.active { background: color-mix(in srgb, var(--ppui-primary) 30%, var(--ppui-bg) 70%) !important; border-color: var(--ppui-primary); box-shadow: inset 3px 0 var(--ppui-primary); }
     .eagle-prompt-presets-root .pp-master-item.drop-before { box-shadow:inset 0 3px #78aaff; }
     .eagle-prompt-presets-root .pp-master-item.drop-after { box-shadow:inset 0 -3px #78aaff; }
-    .eagle-prompt-presets-root .pp-master-handle { cursor:grab; color:#9bb5dc; user-select:none; touch-action:none; font-size:13px; }
+    .eagle-prompt-presets-root .pp-master-handle { display:grid; place-items:center; align-self:stretch; cursor:grab; color:#9bb5dc; user-select:none; touch-action:none; font-size:13px; }
+    .eagle-prompt-presets-root .pp-master-handle:focus-visible { outline:2px solid #78aaff; border-radius:3px; }
     .eagle-prompt-presets-root .pp-master-handle:active { cursor:grabbing; }
     .eagle-prompt-presets-root .pp-master-cover {
       width: 46px; height: 46px; object-fit: cover; border-radius: 7px; background: var(--ppui-surface-alt);
@@ -114,7 +115,7 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-var-count { color: #8ec0ff; font-size: 11px; white-space: nowrap; }
     /* ── 详情面板（右侧） ────────────────────────────── */
     .eagle-prompt-presets-root .pp-detail {
-      display: flex; flex-direction: column; min-width: 0; min-height: 0;
+      flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; min-height: 0;
       overflow-y: auto; overflow-x: hidden;
       padding: 15px 17px; background: var(--ppui-bg); height: 100%;
     }
@@ -127,8 +128,8 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-detail-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 15px; flex-shrink: 0; }
     .eagle-prompt-presets-root .pp-detail-preview-strip { display:flex; gap:8px; flex:0 0 auto; overflow-x:auto; overflow-y:hidden; margin:0 0 10px; padding:8px; border:1px solid var(--ppui-border); border-radius:8px; background:var(--ppui-panel); }
     .eagle-prompt-presets-root .pp-detail-preview-strip img { width:112px; height:84px; flex:0 0 112px; object-fit:contain; border:1px solid var(--ppui-border); border-radius:6px; background:#090c11; }
-    .eagle-prompt-presets-root .pp-detail-scroll { min-width: 0; flex: 1; }
-    .eagle-prompt-presets-root .pp-detail-section { margin: 11px 0; padding: 12px; border: 1px solid var(--ppui-border); border-radius: 9px; background: var(--ppui-surface); }
+    .eagle-prompt-presets-root .pp-detail-scroll { display: flex; flex-direction: column; gap: 11px; min-width: 0; flex: 1; }
+    .eagle-prompt-presets-root .pp-detail-section { padding: 12px; border: 1px solid var(--ppui-border); border-radius: 9px; background: var(--ppui-surface); }
     .eagle-prompt-presets-root .pp-detail-section h4 { margin: 0 0 8px; color: #c8d2e5; }
     .eagle-prompt-presets-root .pp-section-label { color: #cbd6eb; font-weight: 700; }
     .eagle-prompt-presets-root .pp-example-line { margin-top: 8px; color: #aab2c1; font-style: italic; }
@@ -156,10 +157,21 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-var-tag.active { background: #2368b5; border-color: #70adf5; color: #fff; }
     .eagle-prompt-presets-root .pp-var-tag.external { border-color: #5d8e86; color: #a7e8d8; }
     .eagle-prompt-presets-root .pp-var-source { margin-left: 4px; font-size: 10px; }
-    .eagle-prompt-presets-root .pp-preview-mode { display: flex; flex-wrap:wrap; justify-content:flex-end; gap: 5px; }
+    .eagle-prompt-presets-root .pp-preview-section {
+      display: flex; flex-direction: column; flex: 1 0 auto;
+    }
+    .eagle-prompt-presets-root .pp-preview-mode,
+    .eagle-prompt-presets-root .pp-preview-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+    .eagle-prompt-presets-root .pp-preview-actions { justify-content: flex-end; margin-left: auto; }
+    .eagle-prompt-presets-root .pp-preview-actions button:disabled { opacity: .55; cursor: default; }
     .eagle-prompt-presets-root .pp-preview-markdown,
-    .eagle-prompt-presets-root .pp-preview-textarea { width: 100%; min-height: 100px; margin-top: 9px; padding: 10px; border: 1px solid var(--ppui-border); border-radius: 7px; background: var(--ppui-input); color: var(--ppui-text); overflow: auto; white-space: pre-wrap; }
+    .eagle-prompt-presets-root .pp-preview-textarea {
+      flex: 1 1 0; contain: size; width: 100%; min-height: 88px; margin-top: 9px; padding: 10px;
+      border: 1px solid var(--ppui-border); border-radius: 7px; background: var(--ppui-input); color: var(--ppui-text);
+      overflow: auto; white-space: pre-wrap;
+    }
     .eagle-prompt-presets-root .pp-preview-markdown { white-space: normal; overflow-wrap: anywhere; }
+    .eagle-prompt-presets-root .pp-preview-textarea { display: block; min-width: 0; resize: none; font-family: Consolas, monospace; line-height: 1.5; }
     .eagle-prompt-presets-root .pp-preview-markdown h1,
     .eagle-prompt-presets-root .pp-preview-markdown h2,
     .eagle-prompt-presets-root .pp-preview-markdown h3,
@@ -348,7 +360,7 @@ function loadStyles() {
     .eagle-prompt-presets-root .pp-filmstrip-add:hover { background: #252840; border-color: #5a7db0; color: #b0c4e8; }
     @media (max-width: 700px) {
       .eagle-prompt-presets-root .ppui-main { grid-template-columns: minmax(180px, 42%) minmax(0, 1fr); }
-      .eagle-prompt-presets-root .pp-master-item { grid-template-columns: 16px 38px minmax(0, 1fr) auto !important; }
+      .eagle-prompt-presets-root .pp-master-item { grid-template-columns: 22px 38px minmax(0, 1fr) auto !important; }
       .eagle-prompt-presets-root .pp-master-cover { width: 38px; height: 38px; }
       .eagle-prompt-presets-root .pp-var-count { display: none; }
       .eagle-prompt-presets-root .pp-director-layout { grid-template-columns: 1fr; }
@@ -1265,7 +1277,9 @@ var PromptPresetsApp = {
     var activeVariable = ref("");
     var variableValues = reactive({});
     var externalVariableValues = reactive({});
-    var previewMode = ref("markdown");
+    var documentMode = ref("preview");
+    var instructionDrafts = reactive(new Map());
+    var savingInstructionKey = ref("");
     var errorMessage = ref("");
     var showEditor = ref(false);
     var editingTemplate = ref(null);
@@ -1405,7 +1419,6 @@ var PromptPresetsApp = {
       if (typeof nextState.selectedId === "string") selectedId.value = nextState.selectedId;
       if (Array.isArray(nextState.templateOrder)) templateOrder.value = nextState.templateOrder.slice();
       if (typeof nextState.activeVariable === "string") activeVariable.value = nextState.activeVariable;
-      if (nextState.previewMode === "source" || nextState.previewMode === "markdown") previewMode.value = nextState.previewMode;
       if (nextState.activeTab === "presets") activeTab.value = nextState.activeTab;
 
       Object.keys(variableValues).forEach(function(name) { delete variableValues[name]; });
@@ -1446,7 +1459,6 @@ var PromptPresetsApp = {
         selectedId: selectedId.value,
         templateOrder: templateOrder.value.slice(),
         activeVariable: activeVariable.value,
-        previewMode: previewMode.value,
         activeTab: activeTab.value,
         variableValues: Object.assign({}, variableValues)
       };
@@ -1506,41 +1518,37 @@ var PromptPresetsApp = {
       return result;
     });
 
-    function templateDropAfter(event) {
-      var rect = event.currentTarget.getBoundingClientRect();
-      return event.clientY >= rect.top + rect.height / 2;
-    }
-
     function reorderTemplate(source, target, after) {
+      var original = allTemplateKeys();
       var next = moveVisibleKey(
-        allTemplateKeys(), filteredTemplates.value.map(templateKey), source, target, after
+        original, filteredTemplates.value.map(templateKey), source, target, after
       );
-      if (next.some(function(key, index) { return key !== allTemplateKeys()[index]; })) {
+      if (next.some(function(key, index) { return key !== original[index]; })) {
         templateOrder.value = next;
         persistUiState();
       }
     }
 
     function startTemplateDrag(event, key) {
-      event.stopPropagation();
       draggedTemplateKey = key;
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", key);
+      startRowDrag(event, key);
     }
 
     function hoverTemplateDrag(event, key) {
-      if (!draggedTemplateKey || draggedTemplateKey === key) return;
+      if (!draggedTemplateKey) return;
       event.preventDefault(); event.stopPropagation();
       event.dataTransfer.dropEffect = "move";
-      var after = templateDropAfter(event);
+      if (draggedTemplateKey === key) { templateDrop.value = null; return; }
+      var after = dropAfterMidpoint(event);
       if (!templateDrop.value || templateDrop.value.key !== key || templateDrop.value.after !== after) {
         templateDrop.value = { key: key, after: after };
       }
     }
 
     function dropTemplate(event, key) {
+      if (!draggedTemplateKey) return;
       event.preventDefault(); event.stopPropagation();
-      if (draggedTemplateKey) reorderTemplate(draggedTemplateKey, key, templateDropAfter(event));
+      reorderTemplate(draggedTemplateKey, key, dropAfterMidpoint(event));
       draggedTemplateKey = null;
       templateDrop.value = null;
     }
@@ -1557,9 +1565,13 @@ var PromptPresetsApp = {
         filteredTemplates.value[0] || null;
     });
 
-    var selectedVariables = computed(function() {
-      return selectedTemplate.value ? extractVariables(selectedTemplate.value.Instruction) : [];
-    });
+    function instructionFor(template) {
+      if (!template) return "";
+      return instructionDrafts.get(templateKey(template)) ?? String(template.Instruction || "");
+    }
+
+    var selectedInstruction = computed(function() { return instructionFor(selectedTemplate.value); });
+    var selectedVariables = computed(function() { return extractVariables(selectedInstruction.value); });
 
     // 外部「变量输入」节点提供的变量名（连接后自动出现，带「外」标记）
     var externalVariableNames = computed(function() {
@@ -1577,7 +1589,7 @@ var PromptPresetsApp = {
 
     var renderedPrompt = computed(function() {
       if (!selectedTemplate.value) return "";
-      var text = String(selectedTemplate.value.Instruction || "");
+      var text = selectedInstruction.value;
       displayedVariables.value.forEach(function(v) {
         var value = effectiveVariableValue(v);
         var replacement = value === undefined || value === "" ? "{{" + v + "}}" : String(value);
@@ -1634,11 +1646,11 @@ var PromptPresetsApp = {
     }
 
     function ensureVariables(template) {
-      var names = extractVariables((template && template.Instruction) || "");
+      var names = extractVariables(instructionFor(template));
       names.forEach(function(name) {
         if (variableValues[name] === undefined) variableValues[name] = "";
       });
-      if (!names.includes(activeVariable.value)) activeVariable.value = names[0] || "";
+      if (!names.includes(activeVariable.value) && !hasExternalVariable(activeVariable.value)) activeVariable.value = names[0] || "";
       return names;
     }
 
@@ -1648,6 +1660,13 @@ var PromptPresetsApp = {
       var names = ensureVariables(template);
       syncLinkedPromptVariableNames(props.node, names);
       applySelected();
+    }
+
+    function updateInstructionDraft(template, text) {
+      var key = templateKey(template);
+      if (text === String(template.Instruction || "")) instructionDrafts.delete(key);
+      else instructionDrafts.set(key, text);
+      ensureVariables(template);
     }
 
     async function loadTemplates(options) {
@@ -1663,6 +1682,10 @@ var PromptPresetsApp = {
         if (!response.ok || !data.success) throw new Error(data.error || ("HTTP " + response.status));
         templates.value = (data.data && data.data.list_data) || [];
         categories.value = ["全部"].concat((data.data && data.data.categories) || []);
+        templates.value.forEach(function(template) {
+          var key = templateKey(template);
+          if (instructionDrafts.get(key) === String(template.Instruction || "")) instructionDrafts.delete(key);
+        });
         var current = templates.value.find(function(t) { return templateKey(t) === selectedId.value; });
         selectTemplate(current || templates.value[0]);
       } catch (e) {
@@ -1722,7 +1745,7 @@ var PromptPresetsApp = {
       }
     });
 
-    watch([selectedId, renderedPrompt], function() {
+    watch([selectedId, selectedInstruction, renderedPrompt], function() {
       if (selectedTemplate.value) applySelected();
     });
 
@@ -1731,7 +1754,6 @@ var PromptPresetsApp = {
         selectedCategory: selectedCategory.value,
         selectedId: selectedId.value,
         activeVariable: activeVariable.value,
-        previewMode: previewMode.value,
         activeTab: activeTab.value,
         variableValues: Object.assign({}, variableValues)
       };
@@ -1742,22 +1764,24 @@ var PromptPresetsApp = {
       if (!item) return;
       props.onApply(
         renderedPrompt.value,
-        String(item.Instruction || ""),
+        selectedInstruction.value,
         JSON.stringify(variableValues)
       );
     }
 
     function handleEdit(template) {
       if (!template) return;
-      editingTemplate.value = isReadOnly(template)
-        ? { ...template, id: "", Label: (template.Label || "未命名") + " 副本", source: "user" }
-        : { ...template };
+      if (isReadOnly(template)) {
+        handleDuplicate(template);
+        return;
+      }
+      editingTemplate.value = { ...template, Instruction: instructionFor(template) };
       showEditor.value = true;
     }
 
     function handleDuplicate(template) {
       if (!template) return;
-      editingTemplate.value = { ...template, id: "", Label: (template.Label || "未命名") + " 副本", source: "user" };
+      editingTemplate.value = { ...template, Instruction: instructionFor(template), id: "", Label: (template.Label || "未命名") + " 副本", source: "user" };
       showEditor.value = true;
     }
 
@@ -1766,58 +1790,61 @@ var PromptPresetsApp = {
       showEditor.value = true;
     }
 
+    async function requestTemplateSave(template) {
+      var response = await fetch("/eaglePromptPresets/save_template", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ template: template, format: "json" })
+      });
+      var data = await response.json();
+      if (!response.ok || !data.success || !data.data) {
+        throw new Error(data.error || ("HTTP " + response.status));
+      }
+      return data.data;
+    }
+
     async function handleSave(template) {
       try {
-        var response = await fetch("/eaglePromptPresets/save_template", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ template: template, format: "json" })
-        });
-        var data = await response.json();
-        if (data.success) {
-          if (data.data) selectedId.value = templateKey(data.data);
-          showEditor.value = false;
-          await loadTemplates();
-        } else {
-          showNotice("保存失败：" + data.error, true);
-        }
+        var saved = await requestTemplateSave(template);
+        if (template.id) instructionDrafts.delete(templateKey(template));
+        selectedId.value = templateKey(saved);
+        showEditor.value = false;
+        await loadTemplates();
       } catch (e) {
-        showNotice("保存出错：" + e.message, true);
+        showNotice("保存失败：" + e.message, true);
       }
     }
 
-    async function saveTemplateField(t, patch) {
-      if (!t) return;
-      var savingReadOnlyCopy = isReadOnly(t);
-      var merged = Object.assign({}, t, patch);
-      if (savingReadOnlyCopy) {
-        merged.id = "";
-        merged.source = "user";
-        merged.Label = (t.Label || "未命名模板") + " 副本";
+    async function saveInstruction(template) {
+      var key = templateKey(template);
+      if (savingInstructionKey.value || !instructionDrafts.has(key)) return;
+      var readOnlyCopy = isReadOnly(template);
+      var prepared = { ...template, Instruction: instructionFor(template) };
+      if (readOnlyCopy) {
+        prepared.id = "";
+        prepared.source = "user";
+        prepared.Label = (template.Label || "未命名模板") + " 副本";
       }
+
+      savingInstructionKey.value = key;
       try {
-        var response = await fetch("/eaglePromptPresets/save_template", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ template: merged, format: "json" })
-        });
-        var data = await response.json();
-        if (!data.success) {
-          console.warn("[EagleSuite] 字段保存失败:", data.error);
-          showNotice("保存失败：" + data.error, true);
-          return;
-        }
-        if (savingReadOnlyCopy) {
-          selectedId.value = templateKey(data.data);
-          await loadTemplates();
-          showNotice("只读来源已保存为可编辑副本", false);
-        }
+        var saved = await requestTemplateSave(prepared);
+        if (!visibleRoot) return;
+        var isCurrent = templateKey(selectedTemplate.value) === key;
+        var index = readOnlyCopy ? -1 : templates.value.findIndex(function(t) { return templateKey(t) === key; });
+        if (index < 0) templates.value.push(saved);
+        else templates.value[index] = saved;
+        instructionDrafts.delete(key);
+        if (isCurrent && templateKey(saved) !== key) selectTemplate(saved);
+        // A refresh started before the write might still return the old record.
+        if (loading.value) await loadTemplates();
+        showNotice(readOnlyCopy ? "只读来源已保存为可编辑副本" : "指令模板已保存", false);
       } catch (e) {
-        console.warn("[EagleSuite] 字段保存出错:", e);
-        showNotice("保存出错：" + e.message, true);
+        if (visibleRoot) showNotice("保存失败：" + e.message, true);
+      } finally {
+        savingInstructionKey.value = "";
       }
     }
-
     async function handleDelete(template) {
       if (isReadOnly(template)) {
         showNotice("内置、Obsidian 或本地只读模板不能直接删除", true);
@@ -1839,6 +1866,7 @@ var PromptPresetsApp = {
         var data = await response.json();
 
         if (data.success) {
+          instructionDrafts.delete(templateKey(template));
           selectedId.value = "";
           await loadTemplates();
           showNotice("模板已删除", false);
@@ -1881,9 +1909,12 @@ var PromptPresetsApp = {
         onClick: function() { selectTemplate(template); },
         onDblclick: function() { selectTemplate(template); applySelected(); },
         onDragover: function(event) { hoverTemplateDrag(event, key); },
+        onDragleave: function(event) {
+          if (templateDrop.value?.key === key && !event.currentTarget.contains(event.relatedTarget)) templateDrop.value = null;
+        },
         onDrop: function(event) { dropTemplate(event, key); },
         onKeydown: function(event) {
-          if (event.key === "Enter" || event.key === " ") {
+          if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault();
             selectTemplate(template);
           }
@@ -1894,6 +1925,8 @@ var PromptPresetsApp = {
           title: "拖动调整预设顺序；方向键也可调整",
           "aria-label": "调整 " + (template.Label || "预设") + " 的顺序",
           onClick: function(event) { event.stopPropagation(); },
+          onDblclick: function(event) { event.stopPropagation(); },
+          onPointerdown: function(event) { if (event.button === 0) event.stopPropagation(); },
           onDragstart: function(event) { startTemplateDrag(event, key); },
           onDragend: function() { draggedTemplateKey = null; templateDrop.value = null; },
           onKeydown: function(event) {
@@ -1943,6 +1976,9 @@ var PromptPresetsApp = {
       var cover = coverDisplay(template, "detail");
       var previewImages = templatePreviewImages(template);
       var readOnly = isReadOnly(template);
+      var key = templateKey(template);
+      var dirty = instructionDrafts.has(key);
+      var saving = savingInstructionKey.value === key;
       var activeIsExternal = !!activeVariable.value && hasExternalVariable(activeVariable.value);
 
       return h("section", { class: "pp-detail" }, [
@@ -1984,23 +2020,6 @@ var PromptPresetsApp = {
 
         // 滚动区域
         h("div", { class: "pp-detail-scroll" }, [
-          // 指令模板（可直接编辑，失焦自动保存；只读来源以纯文本展示）
-          h("div", { class: "pp-detail-section" }, [
-            h("div", { class: "pp-section-label" }, [
-              "指令模板",
-              h("span", { class: "pp-external-hint", style: { marginLeft: "8px", fontSize: "11px" } },
-                readOnly ? "（修改后另存为自定义副本）" : "（可直接编辑，失焦保存）")
-            ]),
-            h("textarea", {
-              class: "ppui-search pp-instruction-edit",
-              style: { width: "100%", minHeight: "110px", resize: "vertical", fontFamily: "Consolas, monospace", lineHeight: "1.5" },
-              value: template.Instruction || "",
-              onInput: function(e) { template.Instruction = e.target.value; applySelected(); },
-              onBlur: function(e) { saveTemplateField(template, { Instruction: e.target.value }); }
-            }),
-            template.example ? h("div", { class: "pp-example-line" }, [h("b", {}, "示例："), String(template.example)]) : null
-          ]),
-
           // 变量编辑器
           h("div", { class: "pp-detail-section" }, [
             h("div", { class: "pp-var-heading" }, [
@@ -2049,28 +2068,45 @@ var PromptPresetsApp = {
             ]) : h("div", { class: "pp-no-vars" }, "此模板没有变量，可直接应用。")
           ]),
 
-          // 输出预览
-          h("div", { class: "pp-detail-section pp-preview-section" }, [
+          h("section", { class: "pp-detail-section pp-preview-section", "aria-label": "指令模板" }, [
             h("div", { class: "pp-preview-heading" }, [
-              h("span", { class: "pp-section-label" }, "输出预览"),
               h("div", { class: "pp-preview-mode" }, [
                 h("button", {
                   type: "button",
-                  class: ["ppui-btn", previewMode.value === "markdown" ? "primary" : ""],
-                  onClick: function() { previewMode.value = "markdown"; }
-                }, "Markdown"),
+                  class: ["ppui-btn", documentMode.value === "source" ? "primary" : ""],
+                  "aria-pressed": documentMode.value === "source",
+                  onClick: function() { documentMode.value = "source"; }
+                }, "源码"),
                 h("button", {
                   type: "button",
-                  class: ["ppui-btn", previewMode.value === "source" ? "primary" : ""],
-                  onClick: function() { previewMode.value = "source"; }
-                }, "源码"),
-                h("button", { class: "ppui-btn", onClick: copyPrompt }, "复制"),
-                h("button", { class: "ppui-btn primary", onClick: applySelected }, "应用到节点输出")
+                  class: ["ppui-btn", documentMode.value === "preview" ? "primary" : ""],
+                  "aria-pressed": documentMode.value === "preview",
+                  onClick: function() { documentMode.value = "preview"; }
+                }, "预览")
+              ]),
+              h("div", { class: "pp-preview-actions" }, [
+                dirty ? h("span", { class: "pp-section-hint", role: "status" }, "未保存") : null,
+                h("button", { type: "button", class: "ppui-btn", onClick: copyPrompt }, "复制"),
+                h("button", { type: "button", class: "ppui-btn", onClick: applySelected }, "应用到节点输出"),
+                h("button", {
+                  type: "button",
+                  class: "ppui-btn primary",
+                  disabled: !dirty || !!savingInstructionKey.value,
+                  onClick: function() { return saveInstruction(template); }
+                }, saving ? "保存中…" : readOnly ? "另存副本" : "保存")
               ])
             ]),
-            previewMode.value === "markdown"
-              ? h("div", { class: "pp-preview-markdown", innerHTML: renderMarkdown(renderedPrompt.value) })
-              : h("textarea", { class: "ppui-search pp-preview-textarea", readonly: true, value: renderedPrompt.value })
+            documentMode.value === "source"
+              ? h("textarea", {
+                  key: key,
+                  class: "pp-preview-textarea",
+                  "aria-label": "指令模板源码",
+                  readonly: saving,
+                  value: selectedInstruction.value,
+                  onInput: function(e) { updateInstructionDraft(template, e.target.value); }
+                })
+              : h("div", { class: "pp-preview-markdown", innerHTML: renderMarkdown(renderedPrompt.value) }),
+            template.example ? h("div", { class: "pp-example-line" }, [h("b", {}, "示例："), String(template.example)]) : null
           ])
         ])
       ]);
@@ -2594,6 +2630,7 @@ function renderMarkdownInline(value) {
     if (!safeHref) return label;
     return token('<a href="' + safeHref + '" target="_blank" rel="noopener noreferrer">' + label + '</a>');
   });
+  html = html.replace(/\{\{\s*\w+\s*\}\}/g, token);
   html = html
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")

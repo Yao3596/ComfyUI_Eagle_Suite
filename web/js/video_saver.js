@@ -1,14 +1,18 @@
 /**
  * 🦅 Eagle Video Saver Suite - 前端兼容层
  *
- * 保存/转换节点只保留原生 ComfyUI widget，不再插入会污染
- * widgets_values 的橙色“分类标题”。自定义宽高仅在 resolution=custom
- * 时显示，普通工作流不再被两个冗余尺寸框撑高。
+ * 原生视频/图像复用输入，保留旧工作流连线和原生参数的序列化顺序。
  */
 import { app } from "../../../scripts/app.js";
 
-const TARGET_NODES = new Set(["EagleImagesToVideo", "EagleVideoConverter"]);
-const PREVIEW_NODE = "EagleVideoGifPreviewNode";
+const MEDIA_INPUTS = {
+  EagleImagesToVideo: { primary: "images", type: "IMAGE,VIDEO", alias: "input_video", aliasType: "VIDEO" },
+  EagleVideoConverter: { primary: "video", type: "VIDEO,IMAGE", alias: "images", aliasType: "IMAGE" },
+  EagleBatchVideoLoader: { primary: "video", type: "VIDEO,IMAGE", alias: "images", aliasType: "IMAGE" },
+  EagleAdvancedVideoSaver: { primary: "images", type: "IMAGE,VIDEO", alias: "video", aliasType: "VIDEO" },
+  EagleVideoGifPreviewNode: { primary: "video", type: "VIDEO,IMAGE", alias: "images", aliasType: "IMAGE" },
+};
+const MEDIA_INPUT_LABEL = "视频 / 图像";
 const VIDEO_WIDGET_ORDER = {
   EagleImagesToVideo: [
     "eagle_folder", "local_save_path", "filename_prefix", "format", "fps", "quality",
@@ -30,8 +34,12 @@ function findWidget(node, name) {
   return (node.widgets || []).find((widget) => widget.name === name);
 }
 
+function hasLinkedWidgetInput(node, name) {
+  return (node.inputs || []).some((input) => input.link != null && (input.widget?.name === name || input.name === name));
+}
+
 function setWidgetVisible(node, widget, visible) {
-  if (!widget) return;
+  if (!widget || hasLinkedWidgetInput(node, widget.name) || String(widget.type).startsWith("converted-widget")) return;
   if (!widget._eagleVideoOriginal) {
     widget._eagleVideoOriginal = {
       type: widget.type,
@@ -68,81 +76,213 @@ function removeLegacySeparators(node) {
 }
 
 function normalizeLegacyVideoWorkflowInfo(info, nodeName) {
-  if (!info || !VIDEO_WIDGET_ORDER[nodeName]) return false;
+  if (!info || !Object.hasOwn(VIDEO_WIDGET_ORDER, nodeName)) return false;
   const order = VIDEO_WIDGET_ORDER[nodeName];
   const named = info.widgets_values_named;
   const separatorKeys = named && typeof named === "object"
     ? Object.keys(named).filter((key) => key.startsWith("__sep__"))
     : [];
+  let changed = false;
+  const legacyIndexes = LEGACY_SEPARATOR_INDEXES[nodeName];
+  if (Array.isArray(info.widgets_values) && info.widgets_values.length === order.length + legacyIndexes.size) {
+    info.widgets_values = info.widgets_values.filter((_value, index) => !legacyIndexes.has(index));
+    changed = true;
+  }
   if (separatorKeys.length) {
     // Rebuild the positional payload from stable names before ComfyUI's native
     // onConfigure consumes it. This repairs workflows saved while the old
     // orange pseudo-widgets occupied four serialized positions.
-    info.widgets_values = order.map((name) => named[name]);
+    const positional = info.widgets_values;
+    info.widgets_values = order.map((name, index) => Object.hasOwn(named, name) ? named[name] : positional?.[index]);
     for (const key of separatorKeys) delete named[key];
-    return true;
+    changed = true;
   }
 
   const values = info.widgets_values;
-  const legacyIndexes = LEGACY_SEPARATOR_INDEXES[nodeName];
-  if (!Array.isArray(values) || values.length !== order.length + legacyIndexes.size) return false;
-  info.widgets_values = values.filter((_value, index) => !legacyIndexes.has(index));
-  return true;
+  if (!Array.isArray(values) || values.length !== order.length) return changed;
+  const positional = Object.fromEntries(order.map((name, index) => [name, values[index]]));
+  const preferred = { ...positional, ...(named && typeof named === "object" ? named : {}) };
+  const sourceName = nodeName === "EagleImagesToVideo" ? "crf" : "target_fps";
+  const hasSavedNumericShift = (snapshot) => (
+    typeof snapshot.tags === "number" && Number.isFinite(snapshot.tags) &&
+    typeof snapshot.annotation === "number" && Number.isFinite(snapshot.annotation) &&
+    typeof snapshot[sourceName] === "number" &&
+    (sourceName !== "crf" || Number.isInteger(snapshot[sourceName])) &&
+    snapshot[sourceName] >= 0 && snapshot[sourceName] <= (sourceName === "crf" ? 51 : 120) &&
+    Number.isInteger(snapshot.custom_width) && snapshot.custom_width >= 64 && snapshot.custom_width <= 8192 &&
+    snapshot.tags === snapshot[sourceName] && snapshot.annotation === snapshot.custom_width
+  );
+  if (hasSavedNumericShift(positional) || hasSavedNumericShift(preferred)) {
+    // An old restore skipped native DOM text widgets, then saved CRF/FPS and
+    // width into these two STRING fields. Numeric-looking strings are valid
+    // user text; only the exact duplicated JSON-number pair is recoverable.
+    for (const name of ["tags", "annotation"]) {
+      const text = typeof named?.[name] === "string" ? named[name]
+        : typeof positional[name] === "string" ? positional[name] : "";
+      values[order.indexOf(name)] = text;
+      if (named && typeof named === "object") named[name] = text;
+    }
+    changed = true;
+  }
+  return changed;
 }
 
-function syncCustomDimensions(node) {
-  removeLegacySeparators(node);
-  const resolution = findWidget(node, "resolution");
-  const showCustom = String(resolution?.value || "").toLowerCase() === "custom";
-  setWidgetVisible(node, findWidget(node, "custom_width"), showCustom);
-  setWidgetVisible(node, findWidget(node, "custom_height"), showCustom);
+function syncVideoWidgets(node, nodeName) {
+  if (VIDEO_WIDGET_ORDER[nodeName]) {
+    removeLegacySeparators(node);
+    const sizeMode = findWidget(node, "size_mode");
+    const resolution = findWidget(node, "resolution");
+    const showResolution = hasLinkedWidgetInput(node, "size_mode") || sizeMode?.value !== "original";
+    const showCustom = showResolution && (hasLinkedWidgetInput(node, "resolution") ||
+      String(resolution?.value || "").toLowerCase() === "custom");
+    setWidgetVisible(node, resolution, showResolution);
+    setWidgetVisible(node, findWidget(node, "custom_width"), showCustom);
+    setWidgetVisible(node, findWidget(node, "custom_height"), showCustom);
+  }
+
+  if (nodeName === "EagleImagesToVideo") {
+    const customQuality = hasLinkedWidgetInput(node, "quality") || findWidget(node, "quality")?.value === "custom";
+    setWidgetVisible(node, findWidget(node, "crf"), customQuality);
+  }
+  if (nodeName === "EagleAdvancedVideoSaver") {
+    const interpolate = hasLinkedWidgetInput(node, "enable_interpolation") || findWidget(node, "enable_interpolation")?.value === true;
+    setWidgetVisible(node, findWidget(node, "interpolation_multiplier"), interpolate);
+  }
   node.setDirtyCanvas?.(true, true);
 }
 
-function installVideoNodeUi(node) {
-  removeLegacySeparators(node);
-  const resolution = findWidget(node, "resolution");
-  if (resolution && !resolution._eagleVideoVisibilityBound) {
-    resolution._eagleVideoVisibilityBound = true;
-    const originalCallback = resolution.callback;
-    resolution.callback = function () {
+function syncMediaInput(node, nodeName) {
+  const config = MEDIA_INPUTS[nodeName];
+  const inputs = node.inputs || [];
+  const primary = inputs.find((input) => input.name === config.primary);
+  if (!primary) return;
+  primary.type = config.type;
+  const aliasIndex = inputs.findIndex((input) => input.name === config.alias);
+  const alias = inputs[aliasIndex];
+  if (alias?.link != null) {
+    alias.type = config.aliasType;
+    if (primary.label === MEDIA_INPUT_LABEL) delete primary.label;
+    return;
+  }
+  primary.label = MEDIA_INPUT_LABEL;
+  if (alias) node.removeInput(aliasIndex);
+}
+
+function installVideoNodeUi(node, nodeName) {
+  syncMediaInput(node, nodeName);
+  for (const name of ["size_mode", "resolution", "quality", "enable_interpolation"]) {
+    const widget = findWidget(node, name);
+    if (!widget || widget._eagleVideoVisibilityBound) continue;
+    widget._eagleVideoVisibilityBound = true;
+    const originalCallback = widget.callback;
+    widget.callback = function () {
       const result = originalCallback?.apply(this, arguments);
-      syncCustomDimensions(node);
+      syncVideoWidgets(node, nodeName);
       return result;
     };
   }
-  syncCustomDimensions(node);
+  syncVideoWidgets(node, nodeName);
+}
+
+function migrateVideoWorkflowInputs(workflow) {
+  const remaps = new Map();
+  for (const node of workflow?.nodes || []) {
+    normalizeLegacyVideoWorkflowInfo(node, node?.type);
+    const config = MEDIA_INPUTS[node?.type];
+    if (!config || !Array.isArray(node.inputs)) continue;
+    const primaryIndex = node.inputs.findIndex((input) => input.name === config.primary);
+    const aliasIndex = node.inputs.findIndex((input) => input.name === config.alias);
+    const primary = node.inputs[primaryIndex >= 0 ? primaryIndex : aliasIndex];
+    if (!primary) continue;
+    primary.name = config.primary;
+    primary.type = config.type;
+    if (primaryIndex < 0 || aliasIndex < 0) continue;
+
+    const alias = node.inputs[aliasIndex];
+    if (primary.link != null && alias.link != null) {
+      // The backend still accepts the older two-input call when both sources are wired.
+      alias.type = config.aliasType;
+      continue;
+    }
+    primary.link = primary.link ?? alias.link ?? null;
+    node.inputs.splice(aliasIndex, 1);
+    remaps.set(String(node.id), { aliasIndex, primaryIndex: node.inputs.indexOf(primary) });
+  }
+
+  for (const link of workflow?.links || []) {
+    if (!link) continue;
+    const tuple = Array.isArray(link);
+    const target = remaps.get(String(tuple ? link[3] : link.target_id));
+    if (!target) continue;
+    const slot = tuple ? link[4] : link.target_slot;
+    const next = slot === target.aliasIndex ? target.primaryIndex : slot - Number(slot > target.aliasIndex);
+    if (tuple) link[4] = next;
+    else link.target_slot = next;
+  }
+
+  for (const graph of workflow?.definitions?.subgraphs || []) migrateVideoWorkflowInputs(graph);
+}
+
+function syncVideoInfoPorts(node, definition) {
+  const types = definition.output || [];
+  const names = definition.output_name || [];
+  if (types[7] !== "VHS_FILENAMES" || types[8] !== "STRING") return;
+  const input = (node.inputs || []).find(slot => slot.name === "video_path");
+  const inputType = (definition.input?.required?.video_path || definition.input?.optional?.video_path)?.[0];
+  if (input && typeof inputType === "string") input.type = inputType;
+  const previous = (node.outputs || []).length;
+  for (let index = previous; index < types.length; index++) {
+    node.addOutput(names[index] || types[index], types[index]);
+  }
+  if (previous < types.length && node.computeSize && node.setSize) {
+    const minimum = node.computeSize();
+    node.setSize([node.size?.[0] || minimum[0], Math.max(node.size?.[1] || 0, minimum[1])]);
+  }
 }
 
 app.registerExtension({
   name: "ComfyUI_Eagle_Suite.VideoNodes",
+  beforeConfigureGraph: migrateVideoWorkflowInputs,
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (TARGET_NODES.has(nodeData.name)) {
-      const onNodeCreated = nodeType.prototype.onNodeCreated;
-      nodeType.prototype.onNodeCreated = function () {
-        const result = onNodeCreated?.apply(this, arguments);
-        installVideoNodeUi(this);
-        setTimeout(() => syncCustomDimensions(this), 0);
-        return result;
-      };
-
-      const onConfigure = nodeType.prototype.onConfigure;
-      nodeType.prototype.onConfigure = function (info) {
-        normalizeLegacyVideoWorkflowInfo(info, nodeData.name);
-        const result = onConfigure?.apply(this, arguments);
-        setTimeout(() => syncCustomDimensions(this), 0);
-        return result;
-      };
+    const nodeName = nodeData.name;
+    if (nodeName === "EagleVideoInfo") {
+      // Only a matching server schema enables the bridge. Old running servers
+      // keep their seven outlets until ComfyUI is restarted normally.
+      if (nodeData.output?.[7] !== "VHS_FILENAMES" || nodeData.output?.[8] !== "STRING") return;
+      for (const hook of ["configure", "onNodeCreated", "onConfigure"]) {
+        const original = nodeType.prototype[hook];
+        nodeType.prototype[hook] = function () {
+          const result = original?.apply(this, arguments);
+          syncVideoInfoPorts(this, nodeData);
+          return result;
+        };
+      }
+      return;
     }
+    if (!Object.hasOwn(MEDIA_INPUTS, nodeName)) return;
+    // LiteGraph consumes widgets_values before onConfigure. Normalize here as
+    // well as before graph loading so direct configure/paste works correctly.
+    const configure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function(info) {
+      normalizeLegacyVideoWorkflowInfo(info, nodeName);
+      return configure?.apply(this, arguments);
+    };
+    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    nodeType.prototype.onNodeCreated = function () {
+      const result = onNodeCreated?.apply(this, arguments);
+      installVideoNodeUi(this, nodeName);
+      setTimeout(() => syncVideoWidgets(this, nodeName), 0);
+      return result;
+    };
 
-    // 视频/GIF 预览节点：让 video 和 images 端口同时接受 IMAGE 与 VIDEO。
-    if (nodeData.name === PREVIEW_NODE) {
-      const inputDefs = nodeData.input || nodeData.inputs;
-      const optional = (inputDefs && inputDefs.optional) || {};
-      ["video", "images"].forEach((name) => {
-        if (optional[name]) optional[name] = ["IMAGE", "VIDEO"];
-      });
-    }
+    const onConfigure = nodeType.prototype.onConfigure;
+    nodeType.prototype.onConfigure = function (info) {
+      normalizeLegacyVideoWorkflowInfo(info, nodeData.name);
+      const result = onConfigure?.apply(this, arguments);
+      installVideoNodeUi(this, nodeName);
+      setTimeout(() => syncVideoWidgets(this, nodeName), 0);
+      return result;
+    };
   },
 });
 

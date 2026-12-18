@@ -156,11 +156,81 @@ def check_4k(page):
     print(f"4K growth, radius 64: {result['duration']:.1f} ms, {result['undoBytes'] // 1024} KiB undo")
 
 
+def check_brush(page):
+    result = page.evaluate("""() => {
+        const { makeSurface } = window.testMaskSurface;
+        const width = 300;
+        const height = 150;
+        const y = 75;
+        const start = 60;
+        const end = 240;
+        const size = 100;
+        const edgeOffsets = [0, 15, 28, 35, 40, 45, 49, 52];
+        const settings = {size, flow: 1, color: '#2a84ff', shape: 'round', erase: false};
+
+        const pixel = (surface, layer, x, y) =>
+            [...surface.contexts[layer].getImageData(x, y, 1, 1).data];
+        const profile = (surface, layer) =>
+            edgeOffsets.map(offset => pixel(surface, layer, 150, y + offset)[3]);
+        const stroke = (surface, layer, brush, interval) => {
+            surface.beginStroke(layer, brush, {x: start, y});
+            for (let x = start + interval; x < end; x += interval) surface.moveStroke({x, y});
+            surface.moveStroke({x: end, y});
+            surface.moveStroke({x: end, y});
+            surface.endStroke();
+        };
+
+        const hardnessProfiles = {};
+        for (const shape of ['round', 'square']) {
+            hardnessProfiles[shape] = [0, 0.5, 1].map(hardness => {
+                return [1, 25].map(interval => {
+                    const surface = makeSurface(width, height, []);
+                    stroke(surface, 'mask', {...settings, shape, hardness}, interval);
+                    return profile(surface, 'mask');
+                });
+            });
+        }
+
+        const paint = makeSurface(width, height, []);
+        paint.contexts.paint.clearRect(0, 0, width, height);
+        stroke(paint, 'paint', {...settings, hardness: 0}, 9);
+        const painted = profile(paint, 'paint');
+        const color = pixel(paint, 'paint', 150, y).slice(0, 3);
+        const mask = profile(paint, 'mask');
+        stroke(paint, 'paint', {...settings, hardness: 1, size: 20, erase: true}, 17);
+        const erased = profile(paint, 'paint');
+        const historySteps = paint.undoStack.length;
+        paint.undo();
+        const undoErase = profile(paint, 'paint');
+        paint.undo();
+        const undoPaint = profile(paint, 'paint');
+        paint.redo();
+        const redoPaint = profile(paint, 'paint');
+        paint.redo();
+        const redoErase = profile(paint, 'paint');
+        return {hardnessProfiles, painted, color, mask, erased, historySteps, undoErase, undoPaint, redoPaint, redoErase};
+    }""")
+    for shape, levels in result["hardnessProfiles"].items():
+        for dense, sparse in levels:
+            assert max(abs(a - b) for a, b in zip(dense, sparse)) <= 2, (shape, dense, sparse)
+            assert dense[0] >= 245 and dense[-1] == 0, (shape, dense)
+        soft, medium, hard = (dense[4] for dense, _ in levels)
+        assert soft + 20 < medium < hard - 20, (shape, soft, medium, hard)
+
+    assert result["historySteps"] == 2
+    assert max(abs(a - b) for a, b in zip(result["color"], [42, 132, 255])) <= 2, result["color"]
+    assert result["painted"][0] >= 245 and result["erased"][0] == 0
+    assert result["painted"][1:] == result["erased"][1:]
+    assert result["mask"] == result["undoPaint"] == [0] * 8
+    assert result["painted"] == result["undoErase"] == result["redoPaint"]
+    assert result["erased"] == result["redoErase"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("grow", "replace", "reset", "4k"))
+    parser.add_argument("--case", choices=("grow", "replace", "reset", "4k", "brush"))
     args = parser.parse_args()
-    checks = {"grow": check_grow, "replace": check_replace, "reset": check_reset, "4k": check_4k}
+    checks = {"grow": check_grow, "replace": check_replace, "reset": check_reset, "4k": check_4k, "brush": check_brush}
     with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome", headless=True) as browser:
         page = browser.new_page()
         prepare(page)

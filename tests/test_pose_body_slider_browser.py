@@ -58,6 +58,8 @@ def workbench():
             return route.fulfill(body=HOST, content_type="text/html")
         if url.path == "/rig.js" and not url.query:
             return route.fulfill(body=RIG, content_type="text/javascript")
+        if url.path == "/extensions/ComfyUI_Eagle_Suite/lib/eagle-pose-fbx.mjs":
+            return route.fulfill(path=STUDIO.parents[1] / "web/lib/eagle-pose-fbx.mjs", content_type="text/javascript")
         if url.path == "/api/models/status":
             return route.fulfill(json={"models": {}})
         path = STUDIO / url.path.lstrip("/")

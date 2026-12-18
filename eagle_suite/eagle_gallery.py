@@ -10,6 +10,7 @@ Eagle 图片浏览器节点（DOM Widget 型）
 """
 
 import os
+import asyncio
 import json
 import io
 import math
@@ -55,7 +56,7 @@ DEFAULT_EAGLE_URL = "http://localhost:41595"
 EAGLE_API_V1 = f"{DEFAULT_EAGLE_URL}/api"
 
 SETTINGS_FILE = os.path.join(os.path.dirname(__file__), "..", "eagle_gallery_settings.json")
-PAGE_SIZE = 100  # 每页加载数量
+PAGE_SIZE = 32  # 默认分页；前端可显式请求其他数量
 DANBOORU_LIBRARY_PATH = os.path.join(
     os.path.dirname(__file__), "danbooru_engine", "library", "tags.sqlite3"
 )
@@ -136,6 +137,16 @@ _conn_check_cache = {"url": None, "ok": None, "ts": 0.0}
 _conn_check_lock = threading.Lock()
 _settings_write_lock = threading.RLock()
 _CONN_CHECK_TTL = 60.0
+_THUMBNAIL_PATH_TTL = 120.0
+_THUMBNAIL_PATH_CACHE_MAX = 2048
+_thumbnail_path_cache = {}
+_thumbnail_path_cache_lock = threading.Lock()
+_thumbnail_path_locks = [threading.Lock() for _ in range(64)]
+_thumbnail_lookup_slots = threading.Semaphore(8)
+_thumbnail_bytes_cache = {}
+_thumbnail_bytes_cache_lock = threading.Lock()
+_thumbnail_image_locks = [threading.Lock() for _ in range(64)]
+_thumbnail_decode_slots = threading.Semaphore(4)
 
 
 # ── 配置读写 ──────────────────────────────────────────────────────────────────
@@ -262,34 +273,6 @@ def _get_eagle_token() -> str:
         return ""
 
 
-def _batch_fetch_thumbnails(items: list, max_concurrent=8):
-    """为 item 列表批量附加 thumbnail 字段（V1 优先，V1 失败用 V2 回退）。"""
-    import concurrent.futures
-
-    def _fetch_one(item):
-        try:
-            item_id = item.get("id", "")
-            if not item_id or item.get("thumbnail"):
-                return
-            # V1 尝试
-            path = _eagle_v1_thumbnail(item_id)
-            # V1 失败 → V2 回退
-            if not path:
-                v2_item = _eagle_v2_item_info(item_id)
-                path = v2_item.get("thumbnail", v2_item.get("thumbnailPath", v2_item.get("filePath", "")))
-            if path:
-                item["thumbnail"] = path
-            else:
-                # 标记为无缩略图，避免前端反复请求
-                item["thumbnail"] = ""
-        except Exception:
-            pass
-
-    subset = items[:50] if len(items) > 50 else items
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrent) as pool:
-        list(pool.map(_fetch_one, subset))
-
-
 # ── Eagle API V2 通用请求 ────────────────────────────────────────────────────
 def _eagle_v2_request(endpoint: str, body: dict = None, timeout: int = 15):
     """向 Eagle API V2 发送 POST 请求，返回 (success, data_or_error)."""
@@ -335,12 +318,48 @@ def _eagle_v1_thumbnail(item_id: str) -> str:
     return ""
 
 
+def _thumbnail_path(item_id: str) -> str:
+    """Reuse path lookups across the list and image requests of all nodes."""
+    if not item_id:
+        return ""
+    item_id = str(item_id)
+
+    def cached_path():
+        with _thumbnail_path_cache_lock:
+            entry = _thumbnail_path_cache.get(item_id)
+        if entry and entry[1] > time.monotonic() and (not entry[0] or os.path.isfile(entry[0])):
+            return entry[0], True
+        return "", False
+
+    path, valid = cached_path()
+    if valid:
+        return path
+    with _thumbnail_path_locks[hash(item_id) % len(_thumbnail_path_locks)]:
+        path, valid = cached_path()
+        if valid:
+            return path
+        with _thumbnail_lookup_slots:
+            path = _eagle_v1_thumbnail(item_id)
+            path = urllib.parse.unquote(path) if path else ""
+            if not path or not os.path.isfile(path):
+                v2_item = _eagle_v2_item_info(item_id)
+                path = v2_item.get("thumbnail") or v2_item.get("thumbnailPath") or v2_item.get("filePath") or ""
+                path = urllib.parse.unquote(path) if path else ""
+        with _thumbnail_path_cache_lock:
+            if len(_thumbnail_path_cache) >= _THUMBNAIL_PATH_CACHE_MAX:
+                # Cache entries expire quickly; bounded size prevents a long
+                # ComfyUI session from retaining every image ever browsed.
+                _thumbnail_path_cache.clear()
+            _thumbnail_path_cache[item_id] = (path, time.monotonic() + (_THUMBNAIL_PATH_TTL if path else 15.0))
+        return path
+
+
 # ── aiohttp 路由 ──────────────────────────────────────────────────────────────
 
 @route("GET", "/eagle_gallery/settings")
 async def get_settings_route(request):
     try:
-        s = _load_settings()
+        s = await asyncio.to_thread(_load_settings)
         # 安全：使用统一掩码工具处理 URL
         safe = dict(s)
         if "eagle_url" in safe:
@@ -355,7 +374,7 @@ async def get_settings_route(request):
 async def save_settings_route(request):
     try:
         data = await request.json()
-        current = _load_settings()
+        current = await asyncio.to_thread(_load_settings)
         
         new_url = data.get("eagle_url", "").strip()
         if new_url:
@@ -378,7 +397,7 @@ async def save_settings_route(request):
                         
                         # 2. 如果当前文件也是掩码，尝试从 api_config.json 恢复
                         if not old_token or "****" in old_token:
-                            unified_config = _load_config()
+                            unified_config = await asyncio.to_thread(_load_config)
                             saved_url = unified_config.get("base_url", "")
                             if saved_url:
                                 p_saved = urllib.parse.urlparse(saved_url)
@@ -400,7 +419,12 @@ async def save_settings_route(request):
             
             current["eagle_url"] = new_url
                 
-        ok = _save_settings(current)
+        ok = await asyncio.to_thread(_save_settings, current)
+        if ok:
+            with _thumbnail_path_cache_lock:
+                _thumbnail_path_cache.clear()
+            with _thumbnail_bytes_cache_lock:
+                _thumbnail_bytes_cache.clear()
         return web.json_response({"success": ok})
     except Exception as e:
         logger.error(f"[EagleGallery] /settings POST error: {e}")
@@ -409,7 +433,7 @@ async def save_settings_route(request):
 
 @route("GET", "/eagle_gallery/folders")
 async def folders_route(request):
-    ok, data = _eagle_v2_request("/api/v2/folder/get")
+    ok, data = await asyncio.to_thread(_eagle_v2_request, "/api/v2/folder/get")
     if not ok:
         return web.json_response({"success": False, "error": data}, status=500)
     # V2 returns: {data: [...], total: N} or just the list
@@ -421,7 +445,7 @@ async def folders_route(request):
 
 @route("GET", "/eagle_gallery/library")
 async def library_route(request):
-    ok, data = _eagle_v2_request("/api/v2/library/info")
+    ok, data = await asyncio.to_thread(_eagle_v2_request, "/api/v2/library/info")
     if not ok:
         return web.json_response({"success": False, "error": data}, status=500)
     return web.json_response({"success": True, "library": data})
@@ -472,7 +496,7 @@ async def items_route(request):
             shape_map = {"横向": "landscape", "纵向": "portrait", "方形": "square"}
             v2_body["shape"] = shape_map.get(shape, shape)
 
-        ok, v2_data = _eagle_v2_request("/api/v2/item/get", v2_body)
+        ok, v2_data = await asyncio.to_thread(_eagle_v2_request, "/api/v2/item/get", v2_body)
         if not ok:
             return web.json_response({"success": False, "error": v2_data}, status=500)
 
@@ -560,8 +584,7 @@ async def items_route(request):
                 return all(str(t).lower() in item_tags for t in required)
             items = [it for it in items if _has_all_tags(it, tags)]
 
-        # 批量获取缩略图路径（供前端直接使用）
-        _batch_fetch_thumbnails(items)
+        # 前端按 ID 懒加载缩略图；列表无需为每个 item 再发一次 Eagle API 请求。
 
         return web.json_response({"success": True, "items": items, "total": total, "offset": offset, "limit": limit})
 
@@ -585,7 +608,7 @@ async def tags_route(request):
         if keywords:
             v2_body["keywords"] = [keywords]
 
-        ok, v2_data = _eagle_v2_request("/api/v2/item/get", v2_body)
+        ok, v2_data = await asyncio.to_thread(_eagle_v2_request, "/api/v2/item/get", v2_body)
         if not ok:
             return web.json_response({"success": False, "error": v2_data}, status=500)
 
@@ -599,8 +622,9 @@ async def tags_route(request):
                 name = str(tag)
                 counter[name] = counter.get(name, 0) + 1
 
-        tags = _enrich_eagle_tags(
-            [{"name": name, "count": count} for name, count in counter.items()]
+        tags = await asyncio.to_thread(
+            _enrich_eagle_tags,
+            [{"name": name, "count": count} for name, count in counter.items()],
         )
         tags.sort(key=lambda x: (x.get("group", ""), x["name"].lower()))
         return web.json_response({"success": True, "tags": tags, "total": len(tags)})
@@ -823,6 +847,43 @@ def _generate_placeholder_image() -> bytes:
 _PLACEHOLDER_BYTES = _generate_placeholder_image()
 
 
+def _read_thumbnail(item_id: str):
+    """Resolve and decode outside aiohttp's event loop; share decoded images."""
+    path = _thumbnail_path(item_id)
+    if not path or not os.path.isfile(path):
+        logger.warning(f"[EagleGallery] 无可用缩略图 {item_id}")
+        return _PLACEHOLDER_BYTES, "image/svg+xml", 60
+
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        with _thumbnail_image_locks[hash(item_id) % len(_thumbnail_image_locks)]:
+            with _thumbnail_bytes_cache_lock:
+                cached = _thumbnail_bytes_cache.get(key)
+            if cached is not None:
+                return cached[0], cached[1], 86400
+
+            with _thumbnail_decode_slots:
+                with Image.open(path) as image:
+                    image.thumbnail((400, 400), Image.LANCZOS)
+                    fmt = image.format or "JPEG"
+                    if image.mode in ("RGBA", "P"):
+                        image = image.convert("RGB")
+                        fmt = "JPEG"
+                    output = io.BytesIO()
+                    image.save(output, format=fmt, quality=85)
+                    result = (output.getvalue(), "image/" + fmt.lower())
+
+            with _thumbnail_bytes_cache_lock:
+                if len(_thumbnail_bytes_cache) >= 256:
+                    _thumbnail_bytes_cache.pop(next(iter(_thumbnail_bytes_cache)))
+                _thumbnail_bytes_cache[key] = result
+            return result[0], result[1], 86400
+    except Exception as error:
+        logger.warning(f"[EagleGallery] 图片处理失败 {path}: {error}")
+        return _PLACEHOLDER_BYTES, "image/svg+xml", 60
+
+
 @route("GET", "/eagle_gallery/thumbnail")
 async def thumbnail_route(request):
     """代理 Eagle 缩略图 — 从 V1 端点获取路径后读磁盘返回图片；V1 失败时回退到 V2。"""
@@ -831,48 +892,11 @@ async def thumbnail_route(request):
         return web.Response(status=400, text="missing id")
 
     try:
-        # 尝试 V1 端点
-        path = _eagle_v1_thumbnail(item_id)
-        if path:
-            # 关键修复：解码 URL 编码的路径（如 %E8%B5%84%E6%BA%90%E5%BA%93）
-            path = urllib.parse.unquote(path)
-            logger.info(f"[EagleGallery] V1 thumbnail path for {item_id}: {path}")
-
-        # V1 失败 → 回退到 V2 获取 filePath / thumbnail
-        if not path:
-            v2_item = _eagle_v2_item_info(item_id)
-            # 尝试多种可能的字段名
-            path = v2_item.get("thumbnail") or v2_item.get("thumbnailPath") or v2_item.get("filePath") or ""
-            if path:
-                path = urllib.parse.unquote(path)
-                logger.info(f"[EagleGallery] V2 fallback path for {item_id}: {path}")
-
-        if path and os.path.isfile(path):
-            try:
-                img = Image.open(path)
-                # 如果图片太大，缩放到缩略图尺寸
-                max_size = (400, 400)
-                if img.width > max_size[0] or img.height > max_size[1]:
-                    img.thumbnail(max_size, Image.LANCZOS)
-                buf = io.BytesIO()
-                fmt = img.format or "JPEG"
-                # 统一转换为 JPEG 以提高兼容性
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                    fmt = "JPEG"
-                img.save(buf, format=fmt, quality=85)
-                buf.seek(0)
-                return web.Response(body=buf.read(),
-                    headers={"Content-Type": "image/" + fmt.lower(), "Cache-Control": "public, max-age=86400"})
-            except Exception as img_e:
-                logger.warning(f"[EagleGallery] 图片处理失败 {path}: {img_e}")
-                return web.Response(body=_PLACEHOLDER_BYTES,
-                    headers={"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=60"})
-
-        # 所有方法都失败 → 返回占位图（避免前端 onError 循环）
-        logger.warning(f"[EagleGallery] 无可用缩略图 {item_id}")
-        return web.Response(body=_PLACEHOLDER_BYTES,
-            headers={"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=60"})
+        image_bytes, content_type, max_age = await asyncio.to_thread(_read_thumbnail, item_id)
+        return web.Response(body=image_bytes, headers={
+            "Content-Type": content_type,
+            "Cache-Control": f"public, max-age={max_age}",
+        })
     except Exception as e:
         logger.warning(f"[EagleGallery] 缩略图代理失败 {item_id}: {e}")
         return web.Response(body=_PLACEHOLDER_BYTES,
@@ -890,7 +914,7 @@ async def item_info_route(request):
 
         results = []
         for item_id in item_ids:
-            ok, data = _eagle_v2_request("/api/v2/item/get", {"id": item_id})
+            ok, data = await asyncio.to_thread(_eagle_v2_request, "/api/v2/item/get", {"id": item_id})
             if ok and isinstance(data, dict):
                 item = data.get("data", data)
                 if isinstance(item, list) and len(item) > 0:

@@ -15,6 +15,16 @@ function* tiles(width, height, area = { x: 0, y: 0, width, height }) {
   }
 }
 
+function featherBrushEdge(gradient, inner, outer, color) {
+  const sections = 12;
+  for (let step = 0; step <= sections; step++) {
+    const position = step / sections;
+    // A faster falloff keeps the feather visible where adjacent stamps overlap.
+    const alpha = Math.round((1 - position) ** 2 * 255);
+    gradient.addColorStop(inner + (outer - inner) * position, color + alpha.toString(16).padStart(2, "0"));
+  }
+}
+
 function brushTip(size, hardness, color, shape) {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = Math.ceil(size);
@@ -28,10 +38,8 @@ function brushTip(size, hardness, color, shape) {
       context.globalCompositeOperation = "destination-in";
       for (const [x, y] of [[canvas.width, 0], [0, canvas.height]]) {
         const gradient = context.createLinearGradient(0, 0, x, y);
-        gradient.addColorStop(0, "transparent");
-        gradient.addColorStop(edge, "white");
-        gradient.addColorStop(1 - edge, "white");
-        gradient.addColorStop(1, "transparent");
+        featherBrushEdge(gradient, edge, 0, "#ffffff");
+        featherBrushEdge(gradient, 1 - edge, 1, "#ffffff");
         context.fillStyle = gradient;
         context.fillRect(0, 0, canvas.width, canvas.height);
       }
@@ -41,8 +49,7 @@ function brushTip(size, hardness, color, shape) {
   let fill = color;
   if (hardness < 1) {
     fill = context.createRadialGradient(radius, radius, radius * hardness, radius, radius, radius);
-    fill.addColorStop(0, color);
-    fill.addColorStop(1, `${color}00`);
+    featherBrushEdge(fill, 0, 1, color);
   }
   context.fillStyle = fill;
   context.beginPath();
@@ -125,6 +132,7 @@ export class ImageEditorSurface {
     this.undoStack = [];
     this.redoStack = [];
     this.dirtyLayers = new Set();
+    this.maskRevision = 0;
     this.stroke = null;
     for (const [layer, canvas] of Object.entries(canvases)) {
       canvas.width = this.width;
@@ -138,13 +146,15 @@ export class ImageEditorSurface {
 
   restoreSourceMask(baseImage) {
     const mask = this.contexts.mask;
-    mask.clearRect(0, 0, this.width, this.height);
+    // A solid destination minus the source yields 1 - alpha without reading
+    // the entire image back into JS tile by tile on the first brush stroke.
+    mask.save();
+    mask.globalCompositeOperation = "copy";
+    mask.fillStyle = MASK_COLOR;
+    mask.fillRect(0, 0, this.width, this.height);
+    mask.globalCompositeOperation = "destination-out";
     mask.drawImage(baseImage, 0, 0);
-    for (const { x, y, width, height } of tiles(this.width, this.height)) {
-      const data = mask.getImageData(x, y, width, height);
-      invertAlpha(data);
-      mask.putImageData(data, x, y);
-    }
+    mask.restore();
   }
 
   transaction(layer) {
@@ -167,6 +177,7 @@ export class ImageEditorSurface {
 
   commit(action) {
     if (!action.tiles.size && !action.tooLarge) return false;
+    if (action.layer === "mask") this.maskRevision++;
     this.dirtyLayers.add(action.layer);
     if (action.tooLarge) {
       this.undoStack.length = 0;
@@ -191,6 +202,7 @@ export class ImageEditorSurface {
   }
 
   swapTiles(action) {
+    if (action.layer === "mask") this.maskRevision++;
     const context = this.contexts[action.layer];
     for (const tile of action.tiles.values()) {
       const { x, y, pixels } = tile;
@@ -242,7 +254,10 @@ export class ImageEditorSurface {
 
     const changed = [paint, mask].filter((action) => action.tiles.size);
     if (paint.tiles.size) this.contexts.paint.clearRect(0, 0, this.width, this.height);
-    if (mask.tiles.size) this.restoreSourceMask(baseImage);
+    if (mask.tiles.size) {
+      this.restoreSourceMask(baseImage);
+      this.maskRevision++;
+    }
     const swapLayers = () => {
       for (const action of changed) this.swapTiles(action);
     };
@@ -253,42 +268,58 @@ export class ImageEditorSurface {
   }
 
   beginStroke(layer, settings, point) {
+    const tip = brushTip(settings.size, settings.hardness, layer === "mask" ? MASK_COLOR : settings.color, settings.shape);
     this.stroke = {
       action: this.transaction(layer),
-      tip: brushTip(settings.size, settings.hardness, layer === "mask" ? MASK_COLOR : settings.color, settings.shape),
+      tip,
       flow: settings.flow, erase: settings.erase,
-      last: point,
+      spacing: Math.max(1, tip.width * 0.18),
+      nextStamp: 0,
+      last: null,
     };
     this.moveStroke(point);
   }
 
-  moveStroke(point) {
-    const stroke = this.stroke;
-    if (!stroke) return;
-    const { action, tip, last } = stroke;
+  drawBrushSegment(stroke, begin, end, length, offset, spacing) {
+    const { action, tip } = stroke;
     const context = this.contexts[action.layer];
     const size = tip.width;
-    const radius = size / 2;
-    const distance = Math.hypot(point.x - last.x, point.y - last.y);
-    const steps = Math.max(1, Math.ceil(distance / Math.max(1, size * 0.18)));
     context.save();
     context.globalAlpha = stroke.flow;
     context.globalCompositeOperation = stroke.erase ? "destination-out" : "source-over";
-    for (let step = 1; step <= steps; step++) {
-      const x = last.x + (point.x - last.x) * step / steps - radius;
-      const y = last.y + (point.y - last.y) * step / steps - radius;
+    for (; offset <= length; offset += spacing) {
+      const weight = length ? offset / length : 0;
+      const x = begin.x + (end.x - begin.x) * weight - size / 2;
+      const y = begin.y + (end.y - begin.y) * weight - size / 2;
       for (const tile of tiles(this.width, this.height, { x, y, width: size + 1, height: size + 1 })) {
         this.remember(action, tile);
       }
       context.drawImage(tip, x, y);
     }
     context.restore();
+    return offset - length;
+  }
+
+  moveStroke(point) {
+    const stroke = this.stroke;
+    if (!stroke) return;
+    const last = stroke.last || point;
+    const distance = Math.hypot(point.x - last.x, point.y - last.y);
+    if (stroke.nextStamp <= distance) {
+      stroke.nextStamp = this.drawBrushSegment(stroke, last, point, distance, stroke.nextStamp, stroke.spacing);
+    } else {
+      stroke.nextStamp -= distance;
+    }
     stroke.last = point;
   }
 
   endStroke() {
-    if (!this.stroke) return;
-    this.commit(this.stroke.action);
+    const stroke = this.stroke;
+    if (!stroke) return;
+    if (stroke.last && stroke.nextStamp < stroke.spacing / 2) {
+      this.drawBrushSegment(stroke, stroke.last, stroke.last, 0, 0, stroke.spacing);
+    }
+    this.commit(stroke.action);
     this.stroke = null;
   }
 

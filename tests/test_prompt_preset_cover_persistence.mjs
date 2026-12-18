@@ -104,7 +104,11 @@ assert.match(source, /multiple: true/);
 assert.match(source, /pp-template-preview-grid/);
 assert.match(source, /pp-detail-preview-strip/);
 assert.match(source, /templatePreviewImages\(template\)/);
-assert.match(source, /"Markdown"\)[\s\S]{0,700}?"源码"\)[\s\S]{0,300}?onClick: copyPrompt[\s\S]{0,300}?onClick: applySelected/,
-  "copy/apply controls must sit beside the Markdown/source switches");
+vm.runInContext(source.slice(source.indexOf("function escapeMarkdownHtml")), context);
+assert.equal(
+  vm.runInContext('renderMarkdown("**{{eye_color}}** / {{hair_color}} / _details_")', context),
+  '<p class="pp-md-p"><strong>{{eye_color}}</strong> / {{hair_color}} / <em>details</em></p>',
+  "unfilled template variables preserve their underscores next to Markdown formatting",
+);
 assert.ok(!source.includes('class: "pp-detail-actions"'), "the obsolete bottom action row must be removed");
 console.log("Prompt preset cover persistence: PASS");

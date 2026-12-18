@@ -118,4 +118,6 @@ const componentSource = await readFile(
   "utf8",
 );
 assert.equal(componentSource.includes(":global(*)"), false);
-assert.match(componentSource, /仅对下一次进入审片等待生效/);
+assert.match(componentSource, /下次等待自动通过（秒）/);
+assert.match(componentSource, /仅对下次等待生效/);
+assert.match(componentSource, /timeoutMinutes: Number\(event.currentTarget.value\) \/ 60/);

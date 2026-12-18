@@ -19,6 +19,7 @@ import threading
 import hashlib
 import asyncio
 import html
+import tempfile
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
@@ -33,7 +34,7 @@ from PIL import Image, ImageOps
 
 from .route_registry import route
 from .logger import logger
-from .lora_model_manager import LoraModelManager, register_management_routes
+from .lora_model_manager import LORA_PROFILE_SUFFIX, LoraModelManager, register_management_routes
 
 try:
     import aiohttp
@@ -50,6 +51,7 @@ _THUMBNAIL_SIZE = 320
 _THUMBNAIL_CACHE_MAX = 192
 _PREVIEW_MAX_BYTES = 32 * 1024 * 1024
 _LORA_MODEL_MAX_BYTES = 8 * 1024 * 1024 * 1024
+_EMPTY_LORA_PROFILE = {"favorite": False, "alias": "", "note": ""}
 
 
 def _path_is_within(path, root):
@@ -137,6 +139,70 @@ def _read_sidecar_json(path):
             cache[path] = (signature, data, stat.st_size)
             _sidecar_cache["bytes"] += stat.st_size
     return data
+
+
+def _profile_changes(data):
+    if not isinstance(data, dict):
+        raise ValueError("模型备注必须为 JSON 对象")
+    changes = {}
+    if "favorite" in data:
+        if not isinstance(data["favorite"], bool):
+            raise ValueError("收藏状态必须为布尔值")
+        changes["favorite"] = data["favorite"]
+    for key, label, limit in (("alias", "备注名", 120), ("note", "用途说明", 4000)):
+        if key in data:
+            value = data[key]
+            if not isinstance(value, str) or len(value.strip()) > limit:
+                raise ValueError(f"{label}需为不超过 {limit} 字的文本")
+            changes[key] = value.strip()
+    return changes
+
+
+def _read_lora_profile(path):
+    if not os.path.lexists(path):
+        return dict(_EMPTY_LORA_PROFILE)
+    _lora_model_manager._safe(path)
+    if not os.path.isfile(path):
+        raise ValueError("模型备注文件无效")
+    with open(path, "rb") as file:
+        payload = file.read(32 * 1024 + 1)
+    if len(payload) > 32 * 1024:
+        raise ValueError("模型备注文件过大")
+    return {**_EMPTY_LORA_PROFILE, **_profile_changes(json.loads(payload))}
+
+
+def _save_lora_profile(lora_id, changes):
+    data = _scan_loras()
+    item = data["byId"].get(lora_id)
+    if not item:
+        raise FileNotFoundError("找不到该 LoRA，请刷新模型列表")
+    model_path = item["path"]
+    if any(row["id"] == lora_id and row["path"] != model_path for row in data["items"]):
+        raise ValueError("多个模型目录存在同名 LoRA，无法确定要保存的模型")
+    destination = model_path + LORA_PROFILE_SUFFIX
+    with _lora_model_manager.write_guard(item, destination):
+        try:
+            profile = _read_lora_profile(destination)
+        except (ValueError, OSError) as error:
+            raise ValueError("现有模型备注文件无法读取，文件原样保留") from error
+        profile.update(changes)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".eagle-lora-",
+                                             suffix=".tmp", dir=os.path.dirname(destination), delete=False) as file:
+                temp_path = file.name
+                json.dump(profile, file, ensure_ascii=False, indent=2)
+            os.replace(temp_path, destination)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                os.unlink(temp_path)
+        with _lora_scan_build_lock, _lora_scan_cache["lock"]:
+            cached = _lora_scan_cache["data"]
+            for row in cached.get("items", ()) if cached else ():
+                if row["path"] == model_path:
+                    row["profile"] = profile
+    return profile
 
 
 # ── 目录与扫描 ────────────────────────────────────────────────────────────────
@@ -280,6 +346,10 @@ def _scan_loras_locked() -> list:
 
                 folder_id = folder_id_map.get(rel_root, "_all") if not is_root else "_all"
                 folder_path = "" if is_root else rel_root.replace("\\", "/")
+                try:
+                    profile = _read_lora_profile(fp + LORA_PROFILE_SUFFIX)
+                except (ValueError, OSError):
+                    profile = dict(_EMPTY_LORA_PROFILE)
 
                 items.append({
                     "id": f"{base_name}/{rel}",
@@ -298,6 +368,7 @@ def _scan_loras_locked() -> list:
                     "hasModelInfo": has_model_info,
                     "size": file_size,
                     "modified": modified,
+                    "profile": profile,
                     "_manager_identity": _lora_model_manager.file_identity(fp),
                 })
 
@@ -360,6 +431,7 @@ async def lora_quick_list_route(request):
                 "hasModelInfo": bool(it.get("hasModelInfo")),
                 "size": it.get("size", 0),
                 "modified": it.get("modified", 0),
+                **it.get("profile", _EMPTY_LORA_PROFILE),
             })
         items.sort(key=lambda item: (
             (item.get("folderPath") or "").lower(),
@@ -376,7 +448,8 @@ async def lora_list_route(request):
     try:
         body = await request.json()
         folder_id = body.get("folderId", "_all")
-        keyword = (body.get("keyword", "") or "").strip().lower()
+        keyword = (body.get("keyword", "") or "").strip().casefold()
+        favorites_only = body.get("favoritesOnly") is True
         sort_by = body.get("sortBy", "name")
         sort_dir = body.get("sortDir", "asc")
         page = max(1, int(body.get("page", 1)))
@@ -391,14 +464,21 @@ async def lora_list_route(request):
             def _in_folder(it, fid):
                 if it["folderId"] == fid:
                     return True
+                library, sep, prefix = fid.replace("\\", "/").partition("/")
+                if sep and library != it["dir"]:
+                    return False
                 fpath = it.get("folderPath", "")
-                prefix = fid.split("/", 1)[1] if "/" in fid else fid
+                prefix = prefix if sep else library
                 return fpath.startswith(prefix + "/") or fpath == prefix
             items = [it for it in items if _in_folder(it, folder_id)]
 
         # 关键词筛选
+        if favorites_only:
+            items = [it for it in items if it.get("profile", _EMPTY_LORA_PROFILE)["favorite"]]
         if keyword:
-            items = [it for it in items if keyword in it["name"].lower()]
+            items = [it for it in items if any(keyword in field.casefold() for field in (
+                it["name"], it.get("profile", _EMPTY_LORA_PROFILE)["alias"],
+                it.get("profile", _EMPTY_LORA_PROFILE)["note"]))]
 
         # 排序
         reverse = sort_dir == "desc"
@@ -432,6 +512,7 @@ async def lora_list_route(request):
                 "hasModelInfo": bool(it.get("hasModelInfo")),
                 "size": it["size"],
                 "modified": it["modified"],
+                **it.get("profile", _EMPTY_LORA_PROFILE),
             })
 
         return web.json_response({
@@ -445,6 +526,25 @@ async def lora_list_route(request):
     except Exception as e:
         logger.error(f"[LoraGallery] list error: {e}")
         return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@route("POST", "/lora_gallery/profile")
+async def lora_profile_route(request):
+    try:
+        body = await request.json()
+        changes = _profile_changes(body)
+        lora_id = body.get("id")
+        if not isinstance(lora_id, str) or not lora_id or not changes:
+            raise ValueError("需要 LoRA ID 和要保存的字段")
+        profile = await asyncio.to_thread(_save_lora_profile, lora_id, changes)
+        return web.json_response({"success": True, "id": lora_id, **profile})
+    except FileNotFoundError:
+        return web.json_response({"success": False, "error": "找不到该 LoRA，请刷新模型列表"}, status=404)
+    except ValueError as error:
+        return web.json_response({"success": False, "error": str(error)}, status=400)
+    except OSError as error:
+        logger.warning(f"[LoraGallery] 保存模型备注失败: {error}")
+        return web.json_response({"success": False, "error": "无法写入模型目录，请检查目录权限"}, status=500)
 
 
 @route("GET", "/lora_gallery/thumbnail")

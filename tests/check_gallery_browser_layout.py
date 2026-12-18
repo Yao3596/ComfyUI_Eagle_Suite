@@ -124,7 +124,7 @@ def install_fixture(page, base_url, modern, installed, navigation, frontend):
                 return route.fulfill(json={'queue_running': [], 'queue_pending': []})
             if endpoint.startswith(('/userdata/', '/models/')):
                 return route.fulfill(status=404, json={})
-            if endpoint in ('/userdata', '/models', '/embeddings', '/subgraphs', '/experiment/models'):
+            if endpoint in ('/userdata', '/models', '/experiment/models', '/embeddings', '/subgraphs'):
                 return route.fulfill(json=[])
             return route.fulfill(json={})
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -143,7 +143,7 @@ def measure(page):
     return page.evaluate("""() => window.comfyAPI.app.app.graph._nodes.map(node => {
       const widget = node.widgets.find(w => ['preview', 'lora_gallery'].includes(w.name));
       const root = widget.element;
-      const panes = [...root.querySelectorAll('.pp-master,.pp-detail,.lg-grid,.lg-side,.lg-sel-list')];
+      const panes = [...root.querySelectorAll('.pp-master,.pp-preview-markdown,.lg-grid,.lg-side,.lg-sel-list')];
       const native = root.closest('[data-node-id]');
       return {type: node.type, size: Array.from(node.size),
         nodeHeight: native?.clientHeight, rootHeight: root.clientHeight,
@@ -167,7 +167,7 @@ def assert_bounded(page, modern, phase):
 def assert_wheel_scrolling(page):
     page.locator('input.ppui-search').focus()
     page.evaluate("window.scrollFocus = document.activeElement")
-    for selector in (".pp-master", ".pp-detail", ".lg-side", ".lg-grid", ".lg-sel-list"):
+    for selector in (".pp-master", ".pp-preview-markdown", ".lg-side", ".lg-grid", ".lg-sel-list"):
         pane = page.locator(selector)
         pane.evaluate("el => { el.scrollTop = 0; }")
         camera = page.evaluate("() => { const ds = window.comfyAPI.app.app.canvas.ds; return [ds.scale,...ds.offset]; }")
@@ -192,6 +192,55 @@ def assert_wheel_scrolling(page):
         page.mouse.wheel(0, -280)
         page.wait_for_timeout(200)
         assert pane.evaluate('el => el.scrollTop') < bottom, ("wheel back up", selector)
+
+
+def assert_row_sort(page):
+    def drag_after(rows, handle, horizontal=False):
+        src = rows.nth(0).locator(handle).bounding_box()
+        target = rows.nth(1).bounding_box()
+        x = target["x"] + target["width"] * (.8 if horizontal else .2)
+        y = target["y"] + target["height"] * (.25 if horizontal else .8)
+        page.mouse.move(src["x"] + src["width"] / 2, src["y"] + src["height"] / 2)
+        page.mouse.down()
+        try:
+            page.mouse.move(x, y, steps=12)
+            page.mouse.move(x + 1, y)
+            rows.nth(1).locator("xpath=self::*[contains(@class,'drop-after')]").wait_for(timeout=2500)
+            style = rows.nth(1).evaluate("el => getComputedStyle(el).boxShadow")
+            assert "120, 170, 255" in style, ("marker missing", horizontal, style)
+        finally:
+            page.mouse.up()
+
+    loras = page.locator(".lg-sel-item")
+    presets = page.locator(".pp-master-item")
+    for horizontal in (False, True):
+        if horizontal:
+            page.locator(".lg-collapse-btn").click()
+            page.locator(".lg-selected-full").wait_for()
+        names = loras.locator(".lg-sel-name").all_text_contents()
+        drag_after(loras, ".lg-sel-handle", horizontal)
+        assert loras.locator(".lg-sel-name").all_text_contents() == [names[1], names[0], *names[2:]]
+        assert loras.locator(".lg-sel-handle").nth(1).evaluate("el => el.parentElement.classList.contains('enabled')")
+        loras.nth(1).locator(".lg-sel-handle").press("ArrowUp")
+        assert loras.locator(".lg-sel-name").all_text_contents() == names
+    page.locator(".lg-collapse-btn").click()
+    page.locator(".lg-card").first.wait_for()
+
+    all_names = presets.locator(".pp-master-label").all_text_contents()
+    active = page.locator(".pp-master-item.active .pp-master-label").text_content()
+    presets.nth(1).locator(".pp-master-handle").dblclick()
+    assert page.locator(".pp-master-item.active .pp-master-label").text_content() == active
+    search = page.locator("input.ppui-search")
+    search.fill("preset 1")
+    visible = presets.locator(".pp-master-label").all_text_contents()
+    assert 2 <= len(visible) < len(all_names)
+    drag_after(presets, ".pp-master-handle")
+    assert presets.locator(".pp-master-label").all_text_contents() == [visible[1], visible[0], *visible[2:]]
+    search.fill("")
+    expected = all_names.copy()
+    a, b = (expected.index(name) for name in visible[:2])
+    expected[a], expected[b] = expected[b], expected[a]
+    assert presets.locator(".pp-master-label").all_text_contents() == expected
 
 
 def assert_canvas_zoom(page):
@@ -246,6 +295,7 @@ def run_case(browser, base_url, artifacts, modern, installed, navigation, fronte
         page.wait_for_timeout(500)
         page.screenshot(path=str(artifacts / f"{mode}-initial.png"))
         initial = assert_bounded(page, modern, "initial 960x720")
+        assert_row_sort(page)
         assert_wheel_scrolling(page)
         if modern:
             assert_canvas_zoom(page)
@@ -296,8 +346,8 @@ def run_case(browser, base_url, artifacts, modern, installed, navigation, fronte
             page.wait_for_timeout(100)
             assert_bounded(page, modern, f"zoom {scale}")
 
-        # Full preview remains available via pane scrolling rather than clipping.
-        scrolled = page.evaluate("""() => [...document.querySelectorAll('.pp-master,.pp-detail,.lg-grid,.lg-side,.lg-sel-list')].map(el=>{
+        # Scroll to the last line of the preview and the end of each list.
+        scrolled = page.evaluate("""() => [...document.querySelectorAll('.pp-master,.pp-preview-markdown,.lg-grid,.lg-side,.lg-sel-list')].map(el=>{
           el.scrollTop = el.scrollHeight;
           return {top:el.scrollTop, end:el.scrollHeight-el.clientHeight};
         })""")

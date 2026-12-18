@@ -5,12 +5,179 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
+import { renderH3CardRound } from "./h3_card_loop.js";
 import {
     createApp, defineComponent, reactive, computed, watch,
     ref, nextTick, provide, inject, onBeforeUnmount
 } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 import { EAGLE_SETTING_IDS, getEagleSetting } from "./eagle_settings.js";
+
+const DIRECTOR_SKILLS_CHANGED = 'eagle_director_skills_changed';
+const OFFICIAL_H3_SKILL_ID = 'official-minimax-h3-prompt-writing';
+const OFFICIAL_H3_SKILL_REF = '<!-- eagle-director-skill-ref:' + OFFICIAL_H3_SKILL_ID + ' -->';
+const COMFY_ASSET_DROP = 'application/x-comfy-asset-info';
+const GJJ_MEDIA_DROP = 'application/x-gjj-any-preview-media';
+const REFERENCE_URI_TYPES = ['text/uri-list', 'text/x-moz-url'];
+const H3_REFERENCE_TARGET = '[data-h3-reference-drop]';
+const H3_REFERENCE_CLASS = 'h3d-reference-dragover';
+const H3_REFERENCE_HOST = '[data-eagle-h3-reference-host]';
+const CLIPBOARD_IMAGE_EXTENSIONS = {
+    'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp',
+};
+const referenceDropHosts = new Map();
+let activeReferenceTarget = null;
+let referenceDropListeners = null;
+
+function isReferenceDrag(e, overReferenceArea = false) {
+    var transfer = e?.dataTransfer;
+    if (!transfer) return false;
+    var types = Array.from(transfer.types || []);
+    if (types.includes('application/x-eagle-h3-media')) return false;
+    return !!transfer.files?.length || types.includes('Files') || types.includes(COMFY_ASSET_DROP) || types.includes(GJJ_MEDIA_DROP) ||
+        REFERENCE_URI_TYPES.some(function(type) { return types.includes(type); }) ||
+        Array.from(transfer.items || []).some(function(item) { return item.kind === 'file'; }) ||
+        (overReferenceArea && (types.includes('text/html') || types.includes('text/plain')));
+}
+
+function droppedComfyAsset(transfer) {
+    if (!transfer?.getData) return null;
+    var view = new URL(_apiUrl('/view'), location.href);
+    var info = null;
+    try { info = JSON.parse(transfer.getData(COMFY_ASSET_DROP) || transfer.getData(GJJ_MEDIA_DROP)); } catch { /* URI-only asset */ }
+    var supplied = REFERENCE_URI_TYPES.flatMap(function(type) { return transfer.getData(type).split(/\r?\n/); });
+    var html = transfer.getData('text/html');
+    if (html) {
+        var template = document.createElement('template');
+        template.innerHTML = html;
+        supplied.push(template.content.querySelector('img')?.getAttribute('src'));
+    }
+    supplied.push(transfer.getData('text/plain'));
+    // The asset sidebar can store the original under /api/assets/<id>/content.
+    // Its display filename need not correspond to any file under /view.
+    var contentRoot = new URL(_apiUrl('/assets/'), location.href);
+    var base = view.pathname.replace(/\/(?:api\/)?view$/, '');
+    var legacySource = null;
+    for (var candidate of [info?.media_url, ...supplied]) {
+        if (typeof candidate !== 'string' || !candidate.trim() || candidate.trimStart().startsWith('#')) continue;
+        var content;
+        try { content = new URL(candidate, location.href); } catch { continue; }
+        if (content.origin !== view.origin || content.username || content.password) continue;
+        if (content.pathname.startsWith(contentRoot.pathname) &&
+            /^[\w-]+\/content$/.test(content.pathname.slice(contentRoot.pathname.length))) {
+            content.search = '';
+            content.hash = '';
+            return { url:content.href, names:[info?.filename, info?.display_name] };
+        }
+        if (!legacySource && [base + '/view', base + '/api/view'].includes(content.pathname)) legacySource = content;
+    }
+    if (legacySource?.searchParams.has('filename')) {
+        info = {
+            filename: info?.filename || legacySource.searchParams.get('filename'),
+            subfolder: info?.subfolder ?? legacySource.searchParams.get('subfolder'),
+            type: info?.type || legacySource.searchParams.get('type') || 'output',
+            display_name: info?.display_name
+        };
+    }
+    if (typeof info?.filename !== 'string' || !info.filename.trim() || !['input', 'output', 'temp'].includes(info.type)) return null;
+    view.search = new URLSearchParams({ filename: info.filename, type: info.type });
+    if (typeof info.subfolder === 'string' && info.subfolder) view.searchParams.set('subfolder', info.subfolder);
+    return { url: view.href, names: [info.filename, info.display_name] };
+}
+
+function highlightReferenceTarget(target = null) {
+    if (activeReferenceTarget === target) return;
+    activeReferenceTarget?.classList.remove(H3_REFERENCE_CLASS);
+    activeReferenceTarget = target;
+    activeReferenceTarget?.classList.add(H3_REFERENCE_CLASS);
+}
+
+function pasteDirectorReferences(event) {
+    if (event.defaultPrevented || event.target.closest?.(
+        'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"], dialog'
+    )) return;
+    var canvas = app.canvas;
+    if (!canvas || canvas.read_only) return;
+    var host = event.target.closest?.(H3_REFERENCE_HOST);
+    var selection = canvas.selectedItems;
+    var selected = canvas.current_node?.is_selected ? canvas.current_node
+        : selection?.size === 1 ? selection.values().next().value : null;
+    var director = host ? referenceDropHosts.get(host) : selected;
+    if (!director?._h3ReceiveReferencePaste) return;
+    var transfer = event.clipboardData;
+    var files = Array.from(transfer?.files || []).filter(isClipboardImage);
+    if (!files.length) {
+        files = Array.from(transfer?.items || []).filter(function(item) { return item.kind === 'file'; })
+            .map(function(item) { return item.getAsFile(); }).filter(isClipboardImage);
+    }
+    if (!files.length) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    director._h3ReceiveReferencePaste(files);
+}
+
+function isClipboardImage(file) {
+    return !!file && (!!CLIPBOARD_IMAGE_EXTENSIONS[file.type] ||
+        (!file.type && /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)));
+}
+
+function bindDirectorReferenceDrop(element, node) {
+    // Older global image importers need their opt-out marker on the DOM host.
+    element.setAttribute('data-ghh3-drop-slot', '');
+    element.setAttribute('data-eagle-h3-reference-host', '');
+    referenceDropHosts.set(element, node);
+    if (!referenceDropListeners) {
+        referenceDropListeners = new AbortController();
+        var options = { capture: true, signal: referenceDropListeners.signal };
+        window.addEventListener('paste', pasteDirectorReferences, options);
+        function onDirectorDrag(event) {
+            var host = event.target.closest?.(H3_REFERENCE_HOST);
+            var director = referenceDropHosts.get(host);
+            var target = director ? event.target.closest(H3_REFERENCE_TARGET) : null;
+            if (!director || !isReferenceDrag(event, !!target)) {
+                highlightReferenceTarget();
+                return;
+            }
+            var allowed = String(event.dataTransfer.effectAllowed || '').toLowerCase();
+            if (allowed === 'none') {
+                highlightReferenceTarget();
+                return;
+            }
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            // A source limited to move or link won't dispatch drop if offered
+            // only copy. We import the bytes without deleting the source.
+            event.dataTransfer.dropEffect = allowed === 'move' ? 'move'
+                : allowed.includes('link') && !allowed.includes('copy') ? 'link' : 'copy';
+            highlightReferenceTarget(target);
+        }
+        window.addEventListener('dragenter', onDirectorDrag, options);
+        window.addEventListener('dragover', onDirectorDrag, options);
+        window.addEventListener('dragleave', function(event) {
+            if (!activeReferenceTarget || !activeReferenceTarget.contains(event.target)) return;
+            if (!(event.relatedTarget instanceof Node) || !activeReferenceTarget.contains(event.relatedTarget)) {
+                highlightReferenceTarget();
+            }
+        }, options);
+        window.addEventListener('drop', function(event) {
+            highlightReferenceTarget();
+            var host = event.target.closest?.(H3_REFERENCE_HOST);
+            var director = referenceDropHosts.get(host);
+            if (!director || !isReferenceDrag(event, !!event.target.closest(H3_REFERENCE_TARGET))) return;
+            if (director?._h3ReceiveReferenceDrop?.(event)) event.stopImmediatePropagation();
+        }, options);
+        window.addEventListener('dragend', function() { highlightReferenceTarget(); }, options);
+        window.addEventListener('blur', function() { highlightReferenceTarget(); }, options);
+    }
+    return function() {
+        if (activeReferenceTarget && element.contains(activeReferenceTarget)) highlightReferenceTarget();
+        referenceDropHosts.delete(element);
+        if (!referenceDropHosts.size) {
+            referenceDropListeners?.abort();
+            referenceDropListeners = null;
+        }
+    };
+}
 
 console.log("[EagleH3Director] h3_director.js loaded");
 
@@ -95,6 +262,11 @@ var H3D_CSS = `
 .h3d-scene{border:1px solid var(--h3d-bd);border-radius:6px;padding:8px;background:var(--h3d-bg2);cursor:pointer;transition:.12s;}
 .h3d-scene.active{border-color:var(--h3d-primary);background:#192230;}
 .h3d-scene .ttl{font-weight:600;color:#fff;display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;}
+.h3d-scene-timing{justify-content:space-between;gap:4px;margin:4px 0;}
+.h3d-scene-timing label{gap:3px;white-space:nowrap;min-width:0;}
+.h3d-scene-timing .h3d-inp{width:48px;min-width:26px;padding-inline:4px;}
+.h3d-scene-timing .h3d-timing-lock{flex:none;cursor:pointer;}
+.h3d-timing-lock input{margin:0;}
 .h3d-bar{height:5px;background:#262a33;border-radius:3px;margin-top:4px;overflow:hidden;}
 .h3d-bar>i{display:block;height:100%;background:var(--h3d-primary);transition:width .3s;}
 .h3d-bar.over>i{background:var(--h3d-danger);}
@@ -135,7 +307,13 @@ var H3D_CSS = `
 .h3d-media-strip::-webkit-scrollbar{height:8px}.h3d-media-strip::-webkit-scrollbar-thumb{background:#343845;border-radius:5px}
 .h3d-media-card{position:relative;flex:0 0 82px;height:62px;border:1px solid var(--h3d-bd);border-radius:6px;background:#191c24;overflow:hidden;cursor:pointer;user-select:none;}
 .h3d-media-card:hover,.h3d-media-card.drag-over{border-color:var(--h3d-primary);box-shadow:0 0 0 1px rgba(74,125,224,.25)}
-.h3d-media-card.dragging{opacity:.45}.h3d-media-card img,.h3d-media-card video{width:100%;height:100%;object-fit:cover;display:block;background:#090a0d}
+.h3d-media-card img,.h3d-media-card video{width:100%;height:100%;object-fit:cover;display:block;background:#090a0d}
+.h3d-root [data-media-index].dragging{opacity:.48}
+.h3d-root [data-media-index].drop-before{box-shadow:-3px 0 0 var(--h3d-primary)}
+.h3d-root [data-media-index].drop-after{box-shadow:3px 0 0 var(--h3d-primary)}
+.h3d-media-grip{position:absolute;left:3px;bottom:3px;z-index:1;width:23px;height:20px;padding:0;border:1px solid #68707f;border-radius:4px;background:#181c25e8;color:#fff;font:14px/1 sans-serif;cursor:grab;user-select:none}
+.h3d-media-grip:active{cursor:grabbing}.h3d-media-grip:focus-visible{outline:2px solid var(--h3d-primary)}
+.h3d-media-detail-preview>.h3d-media-grip{top:4px;right:4px;bottom:auto;left:auto}
 .h3d-media-card .audio-icon{height:100%;display:flex;align-items:center;justify-content:center;font-size:26px;color:#73b7ed;background:linear-gradient(135deg,#15293a,#1a1d28)}
 .h3d-media-card .media-tag{position:absolute;left:3px;top:3px;background:rgba(0,0,0,.78);padding:1px 4px;border-radius:3px;color:#fff;font-size:9px;max-width:74px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .h3d-media-card .media-time{position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.76);padding:1px 4px;border-radius:3px;color:#ddd;font-size:9px}
@@ -150,6 +328,7 @@ var H3D_CSS = `
 .h3d-media-missing{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:5px;text-align:center;background:#12151c;color:#8f98a8;font-size:9px}
 .h3d-media-dropzone{position:relative;min-height:118px;border:2px dashed #465064;border-radius:9px;background:linear-gradient(180deg,#111722,#0e1118);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:12px 112px 12px 18px;color:var(--h3d-muted);cursor:pointer;transition:.15s;flex-shrink:0;text-align:center}
 .h3d-media-dropzone:hover{border-color:var(--h3d-primary);background:#131c2b;color:#fff}.h3d-media-dropzone .drop-icon{font-size:26px;color:#73a7ef;line-height:1}.h3d-media-dropzone .drop-title{font-size:12px;font-weight:600}.h3d-media-dropzone .drop-sub{font-size:10px;line-height:1.5;color:var(--h3d-muted);max-width:620px}.h3d-media-drop-actions{position:absolute;right:9px;top:9px;display:flex;flex-direction:column;gap:5px;z-index:2}
+.h3d-root [data-h3-reference-drop].h3d-reference-dragover{border-color:#65acff;background:#16263c;box-shadow:inset 0 0 0 1px #65acff;color:#ebf5ff}
 .h3d-trim-overlay{position:absolute;z-index:40;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:24px}.h3d-trim-dialog{width:min(760px,94%);background:#171b23;border:1px solid #465064;border-radius:9px;padding:14px;box-shadow:0 14px 50px rgba(0,0,0,.55)}
 .h3d-trim-preview{height:220px;background:#090b0f;border-radius:7px;display:flex;align-items:center;justify-content:center;overflow:hidden;margin:10px 0}.h3d-trim-preview video{max-width:100%;max-height:100%}.h3d-trim-preview audio{width:92%}
 .h3d-trim-ranges{display:grid;grid-template-columns:72px 1fr 70px;gap:7px;align-items:center;margin:8px 0}.h3d-trim-ranges input[type=range]{width:100%}
@@ -212,6 +391,7 @@ function createMediaRef(data) {
         filename: data.filename || '',
         originalName: data.originalName || data.name || data.filename || '',
         name: data.name || '',
+        characterGender: ['female', 'male', 'nonbinary'].includes(data.characterGender) ? data.characterGender : '',
         kind: kind,
         role: data.role || defaultMediaRole(type, kind),
         purpose: data.purpose || '',
@@ -348,7 +528,12 @@ function projectAllowsVideoReferences(project) {
     return ['r2v','rv2v','v2v'].indexOf(String(project.mode || '').toLowerCase()) >= 0;
 }
 
-function defaultProject() {
+const H3_TAIL_OVERLAP_PRESET = Object.freeze({
+    contextLength: 39, audioContextLength: 39, continuationMode: 'masked_av',
+    encodeMode: 'video', anchorMode: 'head',
+});
+
+function defaultProject(legacyOverlap = false) {
     return {
         workflowType: 'character_interaction',
         mode: 't2v', globalDuration: 7, globalSteps: 8,
@@ -357,16 +542,23 @@ function defaultProject() {
         sizePreset: '16:9|mp0.5|960|544', width: 960, height: 544,
         sizeLocked: true, sizeRatio: 960 / 544,
         foundation: '',
-        contextLength: 22, encodeMode: 'video', anchorMode: 'head', crop: 'disabled',
-        audioMode: 'generated_audio', audioContextLength: 22, baseSeed: 0, segmentCrf: 18,
+        ...H3_TAIL_OVERLAP_PRESET,
+        ...(legacyOverlap ? {contextLength:22, audioContextLength:22, continuationMode:'guide'} : {}),
+        crop: 'disabled', audioMode: 'generated_audio', baseSeed: 0, segmentCrf: 18,
         refMaxMegapixels: 1.5,
-        videoBlendFrames: 0, continuationMode: 'guide', referencePolicy: 'warn',
+        videoBlendFrames: 0, referencePolicy: 'warn',
         refs: Array.from({ length: 9 }, function() { return createRef(); }),
         mediaRefs: [],
         // 导演台内选择的技能库快照。保存到工作流，确保下次打开仍能复现生成上下文。
         director_skill: '',
         // AI 生成后的动作/运镜/转场摘要；仅保存短期记录用于跨场景去重。
         generationHistory: [],
+        storyOutline: '',
+        storyMemory: [],
+        autoReturnTail: true,
+        returnContinuationVideo: false,
+        muteOutput: false,
+        lastSceneId: 0,
         // 动态角色交互策略。参考视频保留为高级功能，但新项目默认不启用。
         interaction: defaultInteraction(),
         // 角色 PV / 类 AE 动效只负责编排与后期元数据，不让生成模型直接绘制精确文字。
@@ -380,6 +572,16 @@ function defaultProject() {
             profile: 'balanced',
             skillPolicy: 'merge',
             librarySkillIds: ['pro-v1-h3-character-dynamic-director', 'pro-v2-h3-character-interaction-automation'],
+            scheduleMode: 'model',
+            scheduleMinSeconds: 2,
+            storySceneLimit: 4,
+            scheduleMaxSeconds: 15,
+            readReferenceImages: false,
+            includeRecap: true,
+            cardHistory: [],
+            cardRoundHistory: [],
+            cardRounds: 1,
+            generationMode: 'standard',
             temperature: 0.7,
             hint: ''
         }
@@ -435,6 +637,15 @@ function normalizeProjectEnums(project) {
     if (!Array.isArray(project.pv.history)) project.pv.history = [];
     project.pv.drawing = false;
     if (!Array.isArray(project.generationHistory)) project.generationHistory = [];
+    if (typeof project.storyOutline !== 'string') project.storyOutline = '';
+    project.storyMemory = Array.isArray(project.storyMemory) ? project.storyMemory.filter(function(item) {
+        return item && typeof item === 'object' && item.runId && Number.isSafeInteger(item.index) && Number.isSafeInteger(item.revision);
+    }) : [];
+    if (project.skill.scheduleMode !== 'model') project.skill.scheduleMode = 'manual';
+    project.skill.readReferenceImages = project.skill.readReferenceImages === true;
+    if (!Array.isArray(project.skill.cardHistory)) project.skill.cardHistory = [];
+    if (!Array.isArray(project.skill.cardRoundHistory)) project.skill.cardRoundHistory = [];
+    if (!['standard','variation','card','ip_two_stage'].includes(project.skill.generationMode)) project.skill.generationMode = 'standard';
 }
 
 function snapDimension(value) {
@@ -456,7 +667,7 @@ function loadState(node) {
         var w = (node.widgets || []).find(function(x) { return x.name === 'h3_state'; });
         if (w && w.value && w.value !== '{}') {
             var data = JSON.parse(w.value);
-            if (data && data.project) Object.assign(project, data.project);
+            if (data && data.project) project = Object.assign(defaultProject(true), data.project);
             if (data && data.project && !Object.prototype.hasOwnProperty.call(data.project, 'workflowType')) {
                 // v1/v2 工作流均视为原有 AI 短剧，避免升级后自动注入角色循环合同。
                 project.workflowType = 'ai_drama';
@@ -489,7 +700,7 @@ function applyStateToReactive(project, scenes, store, data) {
     if ('segmentRef' in savedProject && !('segmentCrf' in savedProject)) {
         savedProject.segmentCrf = savedProject.segmentRef;
     }
-    var defProject = defaultProject();
+    var defProject = defaultProject(Boolean(data.project));
     Object.keys(project).forEach(function(key) {
         if (!(key in defProject) && !(key in savedProject)) delete project[key];
     });
@@ -529,7 +740,7 @@ function serializeDirectorState(project, scenes) {
     media.forEach(function(item) { if (item) delete item.file; });
     // Keep a legacy image-only mirror for older workflow consumers.
     clean.project.refs = media.filter(function(item) { return item && item.type === 'image'; }).map(function(item) {
-        return { id:item.id, url:item.url, filename:item.filename, name:item.name, kind:item.kind, retention:item.retention };
+        return { id:item.id, url:item.url, filename:item.filename, name:item.name, characterGender:item.characterGender, kind:item.kind, retention:item.retention };
     });
     return JSON.stringify(clean);
 }
@@ -664,13 +875,14 @@ function rebindMediaReferences(project, scenes, before, after) {
         });
     }
     scenes.forEach(function(scene) {
-        rewriteFields(scene, ['title', 'preamble', 'music']);
+        rewriteFields(scene, ['title', 'preamble', 'music', 'storyBeat', 'endState']);
         (scene.shots || []).forEach(function(shot) {
             rewriteFields(shot, ['title', 'framing', 'content', 'intent', 'action', 'camera', 'lens',
                 'sound', 'transitionIn', 'transitionOut']);
         });
         (scene.dialogues || []).forEach(function(row) { rewriteFields(row, ['role', 'text']); });
         scene.disabledTokens = (scene.disabledTokens || []).map(rewrite).filter(Boolean);
+        if (Array.isArray(scene.castTags)) scene.castTags = scene.castTags.map(rewrite).filter(Boolean);
     });
     rewriteFields(project, ['foundation', 'globalSoundscape', 'globalMusic']);
     rewriteFields(project.skill, ['hint']);
@@ -707,6 +919,7 @@ function highlightText(s, mediaItems) {
 function buildInteractionDirective(project, scene) {
     var cfg = Object.assign(defaultInteraction(), (project && project.interaction) || {});
     if (!cfg.enabled) return '';
+    if (scene && scene.narrativeContinuation) cfg.outputMode = 'continuous_chain';
     var duration = Math.max(4, Math.min(15, Number(scene && scene.defaultSeconds) || Number(project && project.globalDuration) || 7));
     var production = {
         S: 'S / restrained: one readable interaction beat, stable camera, subtle secondary motion, zero or one lightweight effect layer.',
@@ -871,6 +1084,18 @@ function compilePrompt(project, scene) {
         return r && r.filename && (r.type !== 'video' || projectAllowsVideoReferences(project));
     });
     var isReferenceMode = ['R2V','RV2V','V2V'].indexOf(mode) >= 0;
+    var continuationVideo = isReferenceMode ? scene.continuationVideo : null;
+    if (continuationVideo) {
+        var videoRefs = mediaRefs.filter(function(ref) { return ref.type === 'video'; });
+        var previous = videoRefs[continuationVideo.slot - 1];
+        var continuationRef = {
+            type:'video', name:'上一段已批准视频', role:'continuation_source',
+            purpose:'Continue the motion and framing of the prior approved segment',
+            retention:'partially_preserved', duration:continuationVideo.duration,
+        };
+        if (previous) mediaRefs[mediaRefs.indexOf(previous)] = continuationRef;
+        else mediaRefs.push(continuationRef);
+    }
 
     // Base 模式在最终 timeline 完成后统一编译三字段；Ref2VA 走六字段。
     var fd = (project.foundation || '').trim();
@@ -905,6 +1130,7 @@ function compilePrompt(project, scene) {
             line = '  ' + tag + ' is ' + description + (name ? ' named ' + name : '') + '.';
         }
         if (purpose && purpose !== name) line += ' Primary use: ' + purpose + '.';
+        if (role === 'subject_person' && r.characterGender) line += ' Declared identity: ' + r.characterGender + ' character. Preserve this identity across shots and dialogue.';
         if (r.type === 'video' && r.useEmbeddedAudio) line += ' Its synchronized source audio is explicitly enabled.';
         if (r.type === 'audio' && r.speakerId) line += ' Bind voice identity to (' + r.speakerId + ').';
         return line;
@@ -976,9 +1202,19 @@ function compilePrompt(project, scene) {
         }
         return timePrefix + d.role + ' (' + speakerIds[d.role] + ') says: <d>[' + dialogueLanguage + '] ' + d.text + '</d>';
     }).join('\n  ');
-    var interactionDirective = buildInteractionDirective(project, scene);
+    var interactionProject = continuationVideo ? { ...project, interaction:{ ...project.interaction, allowVideoReference:true } } : project;
+    var interactionDirective = buildInteractionDirective(interactionProject, scene);
     var pvDirective = buildPvDirective(project, scene);
-    var timeline = [interactionDirective, pvDirective, preamble, shotLines, dlgs].filter(Boolean).join('\n\n') || 'N/A';
+    var tags = Array.isArray(scene.creativeTags) ? scene.creativeTags.slice(0, 8) : [];
+    var creative = tags.length ? 'Creative direction: ' + tags.join(', ') : '';
+    var timelineParts = [creative, interactionDirective, pvDirective, preamble, shotLines, dlgs].filter(Boolean);
+    if (continuationVideo) {
+        var continuationTag = '<Video ' + continuationVideo.slot + '>';
+        if (!disabled.includes(continuationTag) && !timelineParts.some(function(part) { return part.includes(continuationTag); })) {
+            timelineParts.splice(creative ? 1 : 0, 0, 'Continue the last visible action and framing from ' + continuationTag + '.');
+        }
+    }
+    var timeline = timelineParts.join('\n\n') || 'N/A';
     if (isReferenceMode) {
         parts.push('detailed_description:\n  ' + timeline.replace(/\n/g, '\n  '));
     } else {
@@ -1036,10 +1272,16 @@ var H3DirectorApp = defineComponent({
             rightTab: 'shots',
             planOpen: true,
             dirty: false,
+            generationMode: project.skill.generationMode,
+            continuation: null,
+            storyDraft: null,
+            storyStatus: '',
+            storyPlanning: false,
+            cardLoop: { active:false, stop:false, round:0, total:0, message:'' },
             skillBatch: {
                 active: false, stopRequested: false, batchId: '', requestId: '',
                 sceneIds: [], cursor: 0, completed: 0, failed: 0,
-                currentSceneId: null, status: '', lastError: ''
+                currentSceneId: null, status: '', lastError: '', mode: 'standard'
             },
             directorLibrary: {
                 items: [], loading: false, error: '', source: 'eagle',
@@ -1329,6 +1571,8 @@ var H3DirectorApp = defineComponent({
                     var data = JSON.parse(w.value);
                     lastSyncedState = w.value;
                     applyStateToReactive(project, scenes, store, data);
+                    store.continuation = null;
+                    store.generationMode = store.project.skill.generationMode;
                 }
             } catch(e) { console.warn('[EagleH3Director] reloadFromWidget error:', e); }
         }
@@ -1429,7 +1673,9 @@ var H3DirectorApp = defineComponent({
                 return true;
             });
             store.project.director_skill = active.map(function(skill) {
+                if (skill.id === OFFICIAL_H3_SKILL_ID) return OFFICIAL_H3_SKILL_REF;
                 var meta = [];
+                if (typeof skill.id === 'string' && /^[A-Za-z0-9_.-]+$/.test(skill.id)) meta.push('id: ' + skill.id);
                 if (skill.category) meta.push('category: ' + skill.category);
                 if (Array.isArray(skill.tasks) && skill.tasks.length) meta.push('tasks: ' + skill.tasks.join(', '));
                 return [
@@ -1440,12 +1686,20 @@ var H3DirectorApp = defineComponent({
             }).join('\n\n---\n\n');
         }
 
-        async function loadDirectorLibrary() {
-            if (store.directorLibrary.loading) return;
+        var libraryLoads = Promise.resolve();
+        function loadDirectorLibrary() {
+            libraryLoads = libraryLoads.then(readDirectorLibrary);
+            return libraryLoads;
+        }
+
+        async function readDirectorLibrary() {
             store.directorLibrary.loading = true;
             store.directorLibrary.error = '';
             try {
-                var response = await api.fetchApi('/eaglePromptPresets/director_skills');
+                var response = await fetch(_apiUrl('/eaglePromptPresets/director_skills/list'), { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+                if (response.status === 404) {
+                    response = await fetch(_apiUrl('/eaglePromptPresets/director_skills'), { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+                }
                 var text = await response.text();
                 if (!text.trim()) throw new Error('技能库接口返回空响应');
                 var data = JSON.parse(text);
@@ -1469,6 +1723,7 @@ var H3DirectorApp = defineComponent({
 
         function toggleDirectorLibrarySkill(skill) {
             if (!skill || !skill.id) return;
+            if (skill.id === OFFICIAL_H3_SKILL_ID && !skill.available && !store.project.skill.librarySkillIds.includes(skill.id)) return;
             if (skill.category === 'adult_content_safety' && !(store.project.interaction && store.project.interaction.adultEnabled)) {
                 flash('请先在“动态角色交互”中开启成人向技能并完成必要确认');
                 return;
@@ -1513,7 +1768,32 @@ var H3DirectorApp = defineComponent({
                 content: skill.content || '',
                 filmstrip: Array.isArray(skill.filmstrip) ? skill.filmstrip.slice() : []
             });
+            store.directorLibrary.draft.readOnly = !!skill.read_only;
+            store.directorLibrary.draft.sourceUrl = skill.source_url || '';
+            store.directorLibrary.draft.licenseUrl = skill.license_url || '';
             store.directorLibrary.editorOpen = true;
+        }
+
+        function notifyDirectorLibraryChanged() {
+            api.dispatchEvent(new CustomEvent(DIRECTOR_SKILLS_CHANGED, { detail: { node: props.node } }));
+        }
+
+        async function installOfficialDirectorSkill() {
+            var lib = store.directorLibrary;
+            if (lib.saving) return;
+            lib.saving = true;
+            lib.error = '';
+            try {
+                var response = await api.fetchApi('/eaglePromptPresets/director_skills/install_official_h3', { method: 'POST' });
+                var data = await response.json();
+                if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
+                notifyDirectorLibraryChanged();
+                await loadDirectorLibrary();
+                editDirectorLibrarySkill(data.data);
+                flash('已安装 MiniMax H3 官方 Skill，可在生成分镜时启用');
+            } catch (error) {
+                lib.error = error && error.message ? error.message : String(error);
+            } finally { lib.saving = false; }
         }
 
         function newDirectorLibrarySkill() {
@@ -1526,6 +1806,7 @@ var H3DirectorApp = defineComponent({
         async function saveDirectorLibrarySkill() {
             var lib = store.directorLibrary;
             var draft = lib.draft || {};
+            if (draft.readOnly) return;
             if (!String(draft.name || '').trim()) { flash('请填写 Skill 名称'); return; }
             if (!String(draft.content || '').trim()) { flash('请填写 Skill 内容'); return; }
             lib.saving = true; lib.error = '';
@@ -1546,6 +1827,7 @@ var H3DirectorApp = defineComponent({
                 if (!text.trim()) throw new Error('技能库接口返回空响应');
                 var data = JSON.parse(text);
                 if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
+                notifyDirectorLibraryChanged();
                 await loadDirectorLibrary();
                 var saved = data.data || skill;
                 editDirectorLibrarySkill(saved);
@@ -1559,6 +1841,7 @@ var H3DirectorApp = defineComponent({
         async function deleteDirectorLibrarySkill() {
             var lib = store.directorLibrary;
             var id = lib.draft && lib.draft.id;
+            if (lib.draft?.readOnly) return;
             if (!id) { lib.editorOpen = false; return; }
             if (!window.confirm('确定删除这个导演 Skill？')) return;
             lib.saving = true; lib.error = '';
@@ -1572,6 +1855,7 @@ var H3DirectorApp = defineComponent({
                 if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
                 store.project.skill.librarySkillIds = (store.project.skill.librarySkillIds || []).filter(function(value) { return value !== id; });
                 lib.editorOpen = false;
+                notifyDirectorLibraryChanged();
                 await loadDirectorLibrary();
                 flash('Skill 已删除');
             } catch (error) {
@@ -1579,17 +1863,27 @@ var H3DirectorApp = defineComponent({
             } finally { lib.saving = false; }
         }
 
+        function onDirectorLibraryChanged(event) {
+            if (event.detail?.node !== props.node) loadDirectorLibrary();
+        }
+        api.addEventListener(DIRECTOR_SKILLS_CHANGED, onDirectorLibraryChanged);
+        onBeforeUnmount(function() { api.removeEventListener(DIRECTOR_SKILLS_CHANGED, onDirectorLibraryChanged); });
         nextTick(function() { loadDirectorLibrary(); });
 
         // 场景操作
+        function allocSceneId() {
+            var id = Math.max(maxId(store.scenes), Number(store.project.lastSceneId) || 0) + 1;
+            store.project.lastSceneId = id;
+            return id;
+        }
         function addScene() {
-            var id = maxId(store.scenes) + 1;
+            var id = allocSceneId();
             store.scenes.push(createScene(id, store.project.globalDuration));
             store.currentSceneId = id; markDirty();
         }
         function cloneScene(id) {
             var src = store.scenes.find(function(s) { return s.id === id; }); if (!src) return;
-            var nid = maxId(store.scenes) + 1;
+            var nid = allocSceneId();
             var copy = JSON.parse(JSON.stringify(src)); copy.id = nid;
             store.scenes.splice(store.scenes.findIndex(function(s) { return s.id === id; }) + 1, 0, copy);
             store.currentSceneId = nid; markDirty();
@@ -1597,6 +1891,8 @@ var H3DirectorApp = defineComponent({
         function removeScene(id) {
             if (store.scenes.length <= 1) { flash('至少保留一个场景'); return; }
             var idx = store.scenes.findIndex(function(s) { return s.id === id; });
+            if (idx < 0) return;
+            store.project.lastSceneId = Math.max(maxId(store.scenes), Number(store.project.lastSceneId) || 0);
             store.scenes.splice(idx, 1);
             if (store.currentSceneId === id) store.currentSceneId = store.scenes[0].id;
             markDirty();
@@ -1795,8 +2091,10 @@ var H3DirectorApp = defineComponent({
                 }
             }
             var duration = Number(sc && sc.defaultSeconds) || 0;
-            if (duration < 4 || duration > 15) {
-                w.push('[H3-E006] MiniMax H3 单段生成时长必须在 4–15 秒。');
+            if (duration <= 0 || duration > 15) {
+                w.push('[H3-E006] 场景时长需大于 0 且不超过 15 秒。');
+            } else if (duration < 4) {
+                w.push('[H3-W204] 本场剪辑时长低于 4 秒，本地生成按 H3 合法帧数对齐。');
             }
             var previousCut = 0;
             (sc && sc.shots || []).forEach(function(shot, shotIndex) {
@@ -1862,21 +2160,90 @@ var H3DirectorApp = defineComponent({
 
         // ── 导演 Skill：手动「生成」按钮 ──
         var activeSkillRequest = null;
+        var pendingSkillSubmission = null;
+        var resolveCardDraft = null;
+        var resolveStoryPlan = null;
+        var cardLoopController = null;
+        watch(function() { return store.generationMode; }, function(mode) {
+            if (mode !== 'continue') store.project.skill.generationMode = mode;
+        });
+        onBeforeUnmount(function() {
+            cardLoopController?.abort();
+            if (resolveCardDraft) resolveCardDraft(false);
+            if (resolveStoryPlan) resolveStoryPlan(false);
+        });
+        function storyRecord(take) {
+            return store.project.storyMemory.find(function(item) {
+                return item.runKey === take.run_key && item.index === take.index && item.revision === take.revision;
+            });
+        }
+        function receiveContinuationFrame(result, options = {}) {
+            if (activeSkillRequest || store.skillBatch.active || (!options.automatic && store.cardLoop.active)) {
+                if (options.automatic) return false;
+                throw new Error('请等待当前场景生成结束');
+            }
+            var frame = result && result.frame;
+            if (!frame || frame.type !== 'temp' || frame.subfolder !== 'eagle_h3_continuations' ||
+                !/^[0-9a-f]{32}\.png$/.test(frame.filename) || !result.run_id || !/^[0-9a-f]{32}$/.test(result.run_key) ||
+                !Number.isSafeInteger(result.index) || result.index < 0 ||
+                !Number.isSafeInteger(result.revision) || result.revision < 1) {
+                throw new Error('未收到有效的审片尾帧');
+            }
+            var scene = result.scene_id != null
+                ? store.scenes.find(function(item) { return String(item.id) === String(result.scene_id); })
+                : store.scenes[result.index];
+            if (!scene) throw new Error('找不到这个审片版本对应的场景');
+            if (!options.automatic) pauseReviewAutoQueue(app);
+            if (!storyRecord(result)) {
+                store.project.storyMemory = store.project.storyMemory.concat({
+                    runId: result.run_id, runKey: result.run_key, index: result.index, revision: result.revision,
+                    sceneId: scene.id, title: scene.title || '场景 ' + (result.index + 1),
+                    summary: '', planExcerpt: String(result.plan_excerpt || '').slice(0, 1800)
+                });
+            }
+            var query = new URLSearchParams({ filename: frame.filename, type: frame.type, subfolder: frame.subfolder });
+            store.continuation = {
+                request: { frame: { ...frame }, run_id: result.run_id, run_key: result.run_key, index: result.index,
+                    revision: result.revision, scene_id: result.scene_id, video: result.video },
+                sceneId: scene.id, title: scene.title || '场景 ' + (result.index + 1),
+                url: api.apiURL('/view?' + query)
+            };
+            if (!options.automatic) {
+                store.currentSceneId = scene.id;
+                store.editorTab = 'generate';
+                store.generationMode = 'continue';
+            }
+            markDirty(true);
+            flash(result.video ? '已收到审片尾帧和视频，可续写下一段' : '已收到审片尾帧，可续写下一段');
+            return true;
+        }
+        props.node._h3ReceiveContinuationFrame = receiveContinuationFrame;
+        props.node._h3AutoReturnEnabled = function() { return store.project.autoReturnTail === true; };
+        props.node._h3IncludeContinuationVideo = function() {
+            return store.project.returnContinuationVideo === true && ['r2v','rv2v','v2v'].includes(store.project.mode);
+        };
+
         async function submitSkillRequest(request) {
             var node = props.node;
             if (!directorWidget(node, 'skill_request')) throw new Error('skill_request 端口缺失');
+            if (pendingSkillSubmission) await pendingSkillSubmission.catch(function() {});
             if (activeSkillRequest) throw new Error('已有模型任务正在运行');
             pauseReviewAutoQueue(app);
             markDirty(true);
+            request.executionId = globalThis.crypto?.randomUUID?.();
             activeSkillRequest = request;
             var value = JSON.stringify({ ...request, blockDownstream: true });
             node._h3SkillRequest = value;
+            var submitting = queueNodeTask(app, node, { api });
+            pendingSkillSubmission = submitting;
             try {
-                await queueNodeTask(app, node);
+                await submitting;
             } catch (error) {
-                if (activeSkillRequest === request) activeSkillRequest = null;
+                if (activeSkillRequest !== request) return;
+                activeSkillRequest = null;
                 throw error;
             } finally {
+                if (pendingSkillSubmission === submitting) pendingSkillSubmission = null;
                 if (node._h3SkillRequest === value) node._h3SkillRequest = '';
             }
         }
@@ -1898,9 +2265,60 @@ var H3DirectorApp = defineComponent({
             markDirty(true);
             flash('已应用 PV 创意卡：' + (card.name || card.theme || '未命名'));
         }
+        async function draftStory(startContinuously = false) {
+            if (activeSkillRequest || store.storyPlanning || store.skillBatch.active || store.cardLoop.active) return false;
+            var sk = store.project.skill;
+            var limit = Number(sk.storySceneLimit);
+            if (!Number.isInteger(limit) || limit < 1 || limit > 12) {
+                flash('请输入 1 至 12 个场景');
+                return false;
+            }
+            store.storyPlanning = true;
+            store.storyStatus = '正在规划世界观、角色与场景…';
+            store.storyDraft = null;
+            try {
+                await submitSkillRequest({
+                    run:true, operation:'plan_story', sceneId:store.currentSceneId,
+                    requestId:'h3-story-' + Date.now(), hint:sk.hint,
+                    modelPref:sk.modelPref, temperature:sk.temperature, sceneLimit:limit, tasks:[],
+                    startContinuously: startContinuously === true,
+                });
+                return true;
+            } catch (error) {
+                store.storyPlanning = false;
+                store.storyStatus = error.message || String(error);
+                return false;
+            }
+        }
+        function applyStoryDraft() {
+            var draft = store.storyDraft;
+            if (!draft || store.skillBatch.active || store.cardLoop.active) return;
+            var empty = store.scenes.filter(function(scene) {
+                return !scene.title && !scene.storyBeat && !scene.preamble && !scene.shots?.length && !scene.dialogues?.length;
+            });
+            var firstId;
+            draft.scenes.forEach(function(row, index) {
+                var scene = empty[index];
+                if (scene) {
+                    var seconds = scene.lockTiming ? scene.defaultSeconds : row.defaultSeconds;
+                    Object.assign(scene, row, { defaultSeconds:seconds });
+                } else {
+                    scene = Object.assign(createScene(allocSceneId(), row.defaultSeconds), row);
+                    store.scenes.push(scene);
+                }
+                if (index === 0) firstId = scene.id;
+            });
+            if (draft.foundation.trim()) store.project.foundation = draft.foundation.trim();
+            if (draft.storyOutline.trim()) store.project.storyOutline = draft.storyOutline.trim();
+            store.currentSceneId = firstId;
+            store.storyDraft = null;
+            store.storyStatus = '已写入 ' + draft.scenes.length + ' 个场景';
+            markDirty(true);
+        }
+
         async function drawPvCards() {
             var pv = store.project.pv || (store.project.pv = defaultPv());
-            if (activeSkillRequest || store.skillBatch.active) { flash('已有模型任务正在运行'); return; }
+            if (activeSkillRequest || store.skillBatch.active || store.cardLoop.active) { flash('已有模型任务正在运行'); return; }
             var scene = currentScene.value;
             if (!scene) return;
             pv.drawing = true;
@@ -1925,7 +2343,7 @@ var H3DirectorApp = defineComponent({
         }
         async function inferDirectorSkill() {
             var lib = store.directorLibrary;
-            if (activeSkillRequest || store.skillBatch.active) { flash('已有模型任务正在运行'); return; }
+            if (activeSkillRequest || store.skillBatch.active || store.cardLoop.active) { flash('已有模型任务正在运行'); return; }
             var scene = currentScene.value;
             if (!scene) return;
             editDirectorLibrarySkill({
@@ -1955,6 +2373,11 @@ var H3DirectorApp = defineComponent({
             batch.requestId = '';
             batch.status = message || ('已完成 ' + batch.completed + ' 个场景');
             flash(batch.status);
+            if (resolveCardDraft) {
+                var resolve = resolveCardDraft;
+                resolveCardDraft = null;
+                resolve(!batch.failed && !batch.stopRequested && batch.completed === batch.sceneIds.length);
+            }
         }
         async function submitSkillScene() {
             var batch = store.skillBatch;
@@ -1963,6 +2386,7 @@ var H3DirectorApp = defineComponent({
                 finishSkillBatch('已停止：完成 ' + batch.completed + '/' + batch.sceneIds.length + '，失败 ' + batch.failed);
                 return;
             }
+            if (batch.loopRound && batch.failed) { finishSkillBatch('本轮抽卡失败'); return; }
             if (batch.cursor >= batch.sceneIds.length) {
                 finishSkillBatch('场景内容已更新 ' + batch.completed + '/' + batch.sceneIds.length +
                     (batch.failed ? '，失败 ' + batch.failed : ''));
@@ -1982,13 +2406,14 @@ var H3DirectorApp = defineComponent({
             batch.status = '正在生成场景 ' + (batch.cursor + 1) + '/' + batch.sceneIds.length + '：' + (scene.title || '未命名');
             var req = {
                 run: true,
+                generationMode: batch.mode,
                 sceneId: sceneId,
                 requestId: batch.requestId,
                 batchId: batch.batchId,
                 batchIndex: batch.cursor,
                 batchTotal: batch.sceneIds.length,
                 mergeMode: sk.mergeMode || 'overwrite',
-                tasks: (sk.tasks || []).slice(),
+                tasks: (batch.tasks || sk.tasks || []).slice(),
                 temperature: (sk.temperature != null ? sk.temperature : 0.7),
                 modelPref: sk.modelPref || 'local',
                 profile: sk.profile || 'balanced',
@@ -2001,6 +2426,40 @@ var H3DirectorApp = defineComponent({
                 releaseAfter: !!getEagleSetting(EAGLE_SETTING_IDS.unloadAfterSkillBatch, true)
                     && batch.cursor === batch.sceneIds.length - 1
             };
+            var minSeconds = Number(sk.scheduleMinSeconds);
+            var maxSeconds = Number(sk.scheduleMaxSeconds);
+            if (sk.scheduleMode === 'model' && (batch.mode === 'continue' || !scene.lockTiming) && minSeconds >= 2 &&
+                maxSeconds <= 15 && minSeconds <= maxSeconds) {
+                req.timing = { original: Number(scene.defaultSeconds), min: minSeconds, max: maxSeconds };
+            }
+            if (batch.mode === 'continue') {
+                req.operation = 'continue_scene';
+                req.continuation = { ...store.continuation.request };
+                var video = req.continuation.video;
+                delete req.continuation.video;
+                if (props.node._h3IncludeContinuationVideo()) {
+                    var refs = (store.project.mediaRefs || []).filter(function(ref) {
+                        return ref && ref.filename && (ref.type !== 'video' || projectAllowsVideoReferences(store.project));
+                    });
+                    var videoCount = refs.filter(function(ref) { return ref.type === 'video'; }).length;
+                    var slot = videoCount < 3 && refs.length < 12 ? videoCount + 1 : videoCount;
+                    if (!video || slot < 1 || slot > 3 || refs.length > 12) {
+                        batch.failed += 1;
+                        batch.lastError = !video ? '请重新从审片工作台回传，带上上一段视频' : '没有可用的续写视频槽位，请保留一个视频槽或减少参考素材';
+                        finishSkillBatch(batch.lastError);
+                        return;
+                    }
+                    req.continuation.video = { ...video, slot:slot };
+                }
+                req.includeRecap = sk.includeRecap !== false;
+                req.mergeMode = 'overwrite';
+            }
+            if (batch.mode === 'card') {
+                req.operation = 'card_round';
+                req.mergeMode = 'overwrite';
+                req.recentPrompts = sk.cardRoundHistory.map(function(item) { return item.preamble; });
+                req.recentTags = sk.cardRoundHistory.map(function(item) { return item.tags; });
+            }
             flash(batch.status);
             try {
                 await submitSkillRequest(req);
@@ -2010,24 +2469,126 @@ var H3DirectorApp = defineComponent({
                 setTimeout(submitSkillScene, 0);
             }
         }
-        function generateSkill(scope) {
+        function generateSkill(scope, loopRound = false, story = false) {
             var sk = store.project.skill || {};
-            var tasks = sk.tasks || [];
+            var mode = story ? 'standard' : store.generationMode;
+            var tasks = story ? ['script', 'shots', ...(sk.tasks.includes('dialogue') ? ['dialogue'] : [])] : sk.tasks || [];
+            if (mode === 'ip_two_stage') tasks = Array.from(new Set(['script', 'shots', ...tasks]));
             var automation = (store.project.interaction && store.project.interaction.automationEnabled) ||
                 (store.project.pv && store.project.pv.enabled);
-            if (!tasks.length && !automation) { flash('请先在「导演 Skill」选择要生成的任务（台本 / 分镜 / 台词）'); return; }
+            if (mode !== 'continue' && mode !== 'card' && !tasks.length && !automation) { flash('请选择台本、分镜或台词'); return; }
+            if (store.cardLoop.active && !loopRound) return;
             if (activeSkillRequest || store.skillBatch.active) { flash('已有模型任务正在运行'); return; }
-            var ids = scope === 'all'
-                ? store.scenes.map(function(scene) { return scene.id; })
+            if (mode === 'continue' && !store.continuation) { flash('请先从审片工作台回传已批准片段的尾帧'); return; }
+            if (sk.scheduleMode === 'model' && !(Number(sk.scheduleMinSeconds) >= 2 &&
+                Number(sk.scheduleMinSeconds) <= Number(sk.scheduleMaxSeconds) && Number(sk.scheduleMaxSeconds) <= 15)) {
+                flash('请设置 2 至 15 秒的交付时长区间');
+                return;
+            }
+            var ids = mode === 'continue' ? [store.continuation.sceneId] : scope === 'all'
+                ? store.scenes.filter(function(scene) { return !story || !String(scene.preamble || '').trim(); })
+                    .map(function(scene) { return scene.id; })
                 : [store.currentSceneId];
             if (!ids.length) { flash('没有可生成的场景'); return; }
             Object.assign(store.skillBatch, {
-                active:true, stopRequested:false,
+                active:true, stopRequested:false, mode:mode, loopRound:loopRound, tasks:tasks,
                 batchId:'h3skill-' + Date.now() + '-' + Math.random().toString(16).slice(2),
                 requestId:'', sceneIds:ids, cursor:0, completed:0, failed:0,
                 currentSceneId:null, status:'', lastError:''
             });
             submitSkillScene();
+            return true;
+        }
+        async function startCardLoop() {
+            var loop = store.cardLoop;
+            var count = Number(store.project.skill.cardRounds);
+            if (loop.active || store.skillBatch.active || activeSkillRequest) return;
+            if (!Number.isSafeInteger(count) || count < 1 || count > 1000) { flash('请输入 1 至 1000 轮'); return; }
+            if (!globalThis.crypto?.randomUUID) { flash('请在本机 ComfyUI 页面运行抽卡循环'); return; }
+            var node = props.node;
+            var graph = node.graph;
+            cardLoopController = new AbortController();
+            var signal = cardLoopController.signal;
+            Object.assign(loop, { active:true, stop:false, round:0, total:count, message:'' });
+            pauseReviewAutoQueue(app);
+            try {
+                for (var round = 1; round <= count; round += 1) {
+                    signal.throwIfAborted();
+                    if (node.graph !== graph || app.graph !== graph) throw new Error('工作流已切换');
+                    loop.round = round;
+                    loop.message = '第 ' + round + '/' + count + ' 轮正在生成新标签与台本';
+                    var ready = await new Promise(function(resolve) {
+                        resolveCardDraft = resolve;
+                        if (!generateSkill('all', true)) { resolveCardDraft = null; resolve(false); }
+                    });
+                    if (loop.stop) break;
+                    if (!ready) throw new Error(store.skillBatch.lastError || '无法生成本轮的台本与标签');
+                    loop.message = '第 ' + round + '/' + count + ' 轮正在采样或等待审片';
+                    var result = await renderH3CardRound(app, api, node, { id:crypto.randomUUID(), round:round }, signal);
+                    if (result.paused) { loop.message = '本轮审片已暂停循环'; return; }
+                    if (loop.stop) break;
+                }
+                loop.message = loop.stop ? '抽卡循环已停止' : '已完成 ' + count + ' 轮抽卡';
+            } catch (error) {
+                loop.message = '抽卡循环已结束：' + error.message;
+            } finally {
+                loop.active = false;
+                cardLoopController = null;
+                flash(loop.message);
+            }
+        }
+        async function renderStory() {
+            if (activeSkillRequest || store.storyPlanning || store.skillBatch.active || store.cardLoop.active) return;
+            if (!globalThis.crypto?.randomUUID) { flash('请在本机 ComfyUI 页面运行连续叙事'); return; }
+            var node = props.node;
+            var graph = node.graph;
+            var opening = store.scenes[0];
+            if (store.scenes.length === 1 && !opening.title?.trim() && !opening.storyBeat?.trim() &&
+                !opening.preamble?.trim() && !opening.shots?.length && !opening.dialogues?.length) {
+                var planned = await new Promise(function(resolve) {
+                    resolveStoryPlan = resolve;
+                    draftStory(true).then(function(started) {
+                        if (!started && resolveStoryPlan === resolve) {
+                            resolveStoryPlan = null;
+                            resolve(false);
+                        }
+                    });
+                });
+                if (!planned || node.graph !== graph || app.graph !== graph) return;
+                applyStoryDraft();
+            }
+            cardLoopController = new AbortController();
+            var signal = cardLoopController.signal;
+            Object.assign(store.cardLoop, {active:true, stop:false, message:''});
+            if (store.project.workflowType === 'character_interaction') {
+                store.project.interaction.outputMode = 'continuous_chain';
+            }
+            markDirty(true);
+            store.storyStatus = '正在展开场景台本和分镜…';
+            try {
+                var scripted = store.scenes.every(function(scene) { return String(scene.preamble || '').trim(); });
+                var ready = scripted || await new Promise(function(resolve) {
+                    resolveCardDraft = resolve;
+                    if (!generateSkill('all', true, true)) { resolveCardDraft = null; resolve(false); }
+                });
+                signal.throwIfAborted();
+                if (store.cardLoop.stop) { store.storyStatus = '已停止'; return; }
+                if (!ready) throw new Error(store.skillBatch.lastError || '请检查时长区间及文本模型');
+                if (node.graph !== graph || app.graph !== graph) throw new Error('工作流已切换');
+                store.storyStatus = 'H3 正在生成首段，然后按场景顺序接续采样';
+                var result = await renderH3CardRound(app, api, node, {id:crypto.randomUUID(), round:1}, signal);
+                store.storyStatus = result.paused ? 'H3 已按审片决定停止' : 'H3 场景生成完成';
+            } catch (error) {
+                store.storyStatus = error.message || String(error);
+            } finally {
+                store.cardLoop.active = false;
+                cardLoopController = null;
+                flash(store.storyStatus);
+            }
+        }
+        function stopCardLoop() {
+            store.cardLoop.stop = true;
+            if (store.skillBatch.active) stopSkillGeneration();
         }
         function stopSkillGeneration() {
             if (!store.skillBatch.active) return;
@@ -2039,7 +2600,21 @@ var H3DirectorApp = defineComponent({
         // 后端生成结果回填（由 app.api 事件触发）
         function applySkillResult(data) {
             if (!data || !activeSkillRequest || data.requestId !== activeSkillRequest.requestId) return;
+            var request = activeSkillRequest;
+            if (String(request.sceneId) !== String(data.sceneId) || (data.batchId && request.batchId !== data.batchId)) return;
             activeSkillRequest = null;
+            if (data.operation === 'plan_story') {
+                store.storyPlanning = false;
+                store.storyDraft = data.storyPlan || null;
+                store.storyStatus = data.error || '请检查世界观、角色和场景计划';
+                flash(store.storyStatus);
+                if (resolveStoryPlan) {
+                    var resolve = resolveStoryPlan;
+                    resolveStoryPlan = null;
+                    resolve(!!store.storyDraft && !data.error);
+                }
+                return;
+            }
             if (data.operation === 'pv_draw') {
                 var pv = store.project.pv || (store.project.pv = defaultPv());
                 pv.drawing = false;
@@ -2077,11 +2652,64 @@ var H3DirectorApp = defineComponent({
                 else flash(batch.lastError);
                 return;
             }
-            if (data.error) {
-                batch.lastError = '场景「' + (scene.title || data.sceneId) + '」生成出错: ' + data.error;
+            var continuing = request.operation === 'continue_scene';
+            var cardRound = request.operation === 'card_round';
+            var requiresScript = continuing || batch.tasks?.includes('script');
+            var error = data.error || (requiresScript && !(typeof data.preamble === 'string' && data.preamble.trim())
+                ? '模型未返回有效台本' : '');
+            if (!error && cardRound && (!Array.isArray(data.creativeTags) || !data.creativeTags.length ||
+                typeof data.preamble !== 'string' || !data.preamble.trim())) {
+                error = '模型未返回有效的新标签与台本';
+            }
+            if (error) {
+                batch.lastError = '场景「' + (scene.title || data.sceneId) + '」生成出错：' + error;
                 if (batch.active) { batch.failed += 1; batch.cursor += 1; setTimeout(submitSkillScene, 0); }
                 else flash(batch.lastError);
                 return;
+            }
+            var timing = request.timing;
+            var seconds = data.scheduledSeconds;
+            var sk = store.project.skill;
+            var useModelTiming = timing && sk.scheduleMode === 'model' && (continuing || !scene.lockTiming) &&
+                timing.original === Number(scene.defaultSeconds) && Number.isFinite(seconds) &&
+                seconds >= Math.max(timing.min, Number(sk.scheduleMinSeconds)) &&
+                seconds <= Math.min(timing.max, Number(sk.scheduleMaxSeconds));
+            if (continuing) {
+                var idx = store.scenes.indexOf(scene);
+                var next = createScene(allocSceneId(), scene.defaultSeconds);
+                next.title = String(data.sceneTitle || '续写 ' + (idx + 2)).slice(0, 120);
+                next.narrativeContinuation = true;
+                next.disabledTokens = (scene.disabledTokens || []).slice();
+                if (data.continuationVideo) {
+                    next.continuationVideo = data.continuationVideo;
+                    next.disabledTokens = next.disabledTokens.filter(function(token) {
+                        return token !== '<Video ' + data.continuationVideo.slot + '>';
+                    });
+                }
+                ['defaultSteps', 'contextLength', 'audioContextLength', 'continuationMode', 'lockTiming'].forEach(function(key) {
+                    if (scene[key] != null) next[key] = scene[key];
+                });
+                var record = storyRecord(request.continuation);
+                if (record && request.includeRecap && !String(record.summary || '').trim() && typeof data.storyRecap === 'string') {
+                    record.summary = data.storyRecap.trim().slice(0, 1200);
+                }
+                store.scenes.splice(idx + 1, 0, next);
+                scene = store.scenes[idx + 1];
+                store.currentSceneId = scene.id;
+                store.continuation = null;
+            }
+            if (useModelTiming) scene.defaultSeconds = seconds;
+            if (!String(scene.title || '').trim() && typeof data.sceneTitle === 'string') {
+                scene.title = data.sceneTitle.trim().slice(0, 120);
+            }
+            if (request.generationMode === 'card' && Array.isArray(data.pvHistory)) sk.cardHistory = data.pvHistory.slice(-50);
+            if (cardRound) {
+                scene.creativeTags = data.creativeTags.slice(0, 8);
+                sk.cardRoundHistory = sk.cardRoundHistory.concat({
+                    preamble:data.preamble.slice(0, 2400), tags:scene.creativeTags,
+                }).slice(-48);
+            } else if (data.preamble != null && !continuing) {
+                delete scene.creativeTags;
             }
             var mode = data.mergeMode || ((store.project.skill && store.project.skill.mergeMode) || 'overwrite');
             if (data.preamble != null) {
@@ -2089,6 +2717,9 @@ var H3DirectorApp = defineComponent({
                     ? (scene.preamble + '\n\n' + data.preamble).trim()
                     : data.preamble;
             }
+            if (data.motionBrief) scene.motionBrief = data.motionBrief;
+            else if (data.preamble != null) delete scene.motionBrief;
+            if (typeof data.music === 'string') scene.music = data.music;
             if (data.dialogues != null) {
                 var baseD = (mode === 'append') ? (scene.dialogues || []).slice() : [];
                 var mid = baseD.reduce(function(m, d) { return Math.max(m, d.id || 0); }, 0);
@@ -2130,9 +2761,9 @@ var H3DirectorApp = defineComponent({
             if (data.memoryRecord && typeof data.memoryRecord === 'object') {
                 var history = store.project.generationHistory || (store.project.generationHistory = []);
                 history = history.filter(function(item) {
-                    return item && String(item.sceneId) !== String(data.memoryRecord.sceneId);
+                    return item && String(item.sceneId) !== String(scene.id);
                 });
-                history.push(data.memoryRecord);
+                history.push({ ...data.memoryRecord, sceneId: scene.id });
                 store.project.generationHistory = history.slice(-40);
             }
             markDirty(true);
@@ -2145,6 +2776,18 @@ var H3DirectorApp = defineComponent({
             }
         }
         props.node._h3ApplySkillResult = applySkillResult;
+        function onSkillExecutionFailed(event) {
+            var detail = event.detail;
+            var request = activeSkillRequest;
+            if (!detail?.prompt_id || request?.executionId !== detail.prompt_id) return;
+            applySkillResult({ ...request, error: detail.exception_message || '执行已中断' });
+        }
+        api.addEventListener('execution_error', onSkillExecutionFailed);
+        api.addEventListener('execution_interrupted', onSkillExecutionFailed);
+        onBeforeUnmount(function() {
+            api.removeEventListener('execution_error', onSkillExecutionFailed);
+            api.removeEventListener('execution_interrupted', onSkillExecutionFailed);
+        });
 
         // provide
         provide('h3store', store);
@@ -2160,7 +2803,14 @@ var H3DirectorApp = defineComponent({
             triggerUpload: triggerUpload, clearRef: clearRef, addRef: addRef,
             removeLastRef: removeLastRef, onRefDrop: onRefDrop,
             generateSkill: generateSkill, stopSkillGeneration: stopSkillGeneration,
+            startCardLoop: startCardLoop, stopCardLoop: stopCardLoop,
+            draftStory: draftStory, applyStoryDraft: applyStoryDraft, renderStory: renderStory,
+            applyTailOverlap: function() {
+                Object.assign(store.project, H3_TAIL_OVERLAP_PRESET);
+                markDirty(true);
+            },
             loadDirectorLibrary: loadDirectorLibrary,
+            installOfficialDirectorSkill: installOfficialDirectorSkill,
             toggleDirectorLibrarySkill: toggleDirectorLibrarySkill,
             editDirectorLibrarySkill: editDirectorLibrarySkill,
             newDirectorLibrarySkill: newDirectorLibrarySkill,
@@ -2199,8 +2849,8 @@ var H3DirectorApp = defineComponent({
       <option value="commercial">商业 / 产品</option>
     </select>
     <span style="color:var(--h3d-muted);margin-left:auto">外接技能</span>
-    <select class="h3d-sel" v-model="store.project.skill.skillPolicy" style="width:auto">
-      <option value="merge">与内置合并</option>
+    <select class="h3d-sel" aria-label="外接技能优先级" v-model="store.project.skill.skillPolicy" style="width:auto">
+      <option value="merge">外接优先 · 内置补充</option>
       <option value="external_only">仅外接技能</option>
       <option value="internal_only">仅内置风格</option>
     </select>
@@ -2489,6 +3139,7 @@ var PlanPanel = defineComponent({
         var store = inject('h3store');
         var actions = inject('h3actions');
         var planOpen = ref(true);
+        var section = ref('scenes');
 
         function sceneDuration(s) {
             return (s.defaultSeconds || 10);
@@ -2506,7 +3157,7 @@ var PlanPanel = defineComponent({
             return (store.scenes || []).reduce(function(a, s) { return a + sceneDuration(s); }, 0);
         });
         return {
-            store: store, actions: actions, planOpen: planOpen,
+            store: store, actions: actions, planOpen: planOpen, section:section,
             sceneDuration: sceneDuration, timeBarPct: timeBarPct, estTokens: estTokens,
             totalDuration: totalDuration, pvTransitionOptions: PV_TRANSITION_OPTIONS,
             pvEffectOptions: PV_EFFECT_OPTIONS
@@ -2514,13 +3165,34 @@ var PlanPanel = defineComponent({
     },
     template: `
 <div class="h3d-col" style="display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--h3d-bd)">
-  <div class="h3d-col-hd">🎬 Plan · 规划</div>
-  <div class="h3d-col-body">
+  <div class="h3d-col-hd">
+    <button class="h3d-btn sm" :class="{primary:section==='scenes'}" @click="section='scenes'">场景 {{ store.scenes.length }}</button>
+    <button class="h3d-btn sm" :class="{primary:section==='project'}" @click="section='project'">项目设定</button>
+  </div>
+  <div v-show="section==='project'" class="h3d-col-body">
     <div class="h3d-card">
-      <div class="h3d-card-title" style="margin-bottom:6px">🌐 Shared prompt · 世界构建 & 风格基础</div>
-      <div class="h3d-hint" style="margin-bottom:6px">自动 prepend 到每个场景的 integrated_multimodal_description，作为全局共享提示。</div>
-      <textarea class="h3d-textarea" style="min-height:80px" v-model="store.project.foundation" placeholder="integrated_multimodal_description:\nHigh quality original 2D anime...\nWorldview: ...&#10;Visual style: ...&#10;Character base: ..."></textarea>
+      <div class="h3d-card-title" style="margin-bottom:6px">世界观与角色设定</div>
+      <div class="h3d-hint" style="margin-bottom:6px">所有场景共用。外接世界观输入优先。</div>
+      <textarea aria-label="世界观与角色设定" class="h3d-textarea" style="min-height:80px" v-model="store.project.foundation" placeholder="地点与时代、角色身份、常用道具、画面风格"></textarea>
     </div>
+    <details class="h3d-card">
+      <summary class="h3d-label" style="cursor:pointer">剧情走向与前情（{{ store.project.storyMemory.length }} 段）</summary>
+      <label v-if="['r2v','rv2v','v2v'].includes(store.project.mode)" class="h3d-row h3d-mini" style="gap:4px;margin-top:6px">
+        <input type="checkbox" v-model="store.project.returnContinuationVideo"> 续写时带上上一段视频
+      </label>
+      <label class="h3d-row col" style="margin-top:7px"><span class="h3d-label">剧情大纲</span>
+        <textarea class="h3d-textarea" v-model="store.project.storyOutline" maxlength="4000" style="min-height:80px" placeholder="下一步剧情、角色目标、尚待回收的线索"></textarea>
+      </label>
+      <div v-for="record in store.project.storyMemory.slice().reverse()" :key="JSON.stringify([record.runKey || record.runId, record.index, record.revision])" style="margin-top:8px">
+        <label class="h3d-row col" :title="record.runId"><span class="h3d-label">{{ record.title }} · 第 {{ record.revision }} 版</span>
+          <textarea class="h3d-textarea" v-model="record.summary" maxlength="1200" style="min-height:50px" placeholder="记录已确认的情节、人物状态和未解决的线索"></textarea>
+        </label>
+        <details v-if="record.planExcerpt">
+          <summary class="h3d-mini" style="cursor:pointer">查看该版原提示词摘录</summary>
+          <blockquote class="h3d-mini" style="margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere">{{ record.planExcerpt }}</blockquote>
+        </details>
+      </div>
+    </details>
     <div v-if="store.project.workflowType==='character_interaction'" class="h3d-card">
       <div class="h3d-card-title"><span>✨ 动态角色交互</span><span class="h3d-mini">素材驱动</span></div>
       <label class="h3d-row" style="gap:6px;cursor:pointer;margin-bottom:7px">
@@ -2558,16 +3230,21 @@ var PlanPanel = defineComponent({
             <option value="optional_chain">可独立使用 + 可选拼接</option><option value="continuous_chain">连续拼接</option>
           </select>
         </div>
-        <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.aiMotionAutofill" @change="actions.markDirty"> AI 自动补全动作、呼吸、眨眼与跟随运动</label>
-        <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.allowVideoReference" @change="actions.markDirty"> 启用参考视频（高级功能，默认关闭）</label>
-        <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.automationEnabled" @change="actions.markDirty"> 智能规划场景、特效、镜头与质检</label>
-        <div v-if="store.project.interaction.automationEnabled" style="display:flex;flex-wrap:wrap;gap:5px 9px;padding-left:18px">
-          <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoScene" @change="actions.markDirty"> 场景</label>
-          <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoEffects" @change="actions.markDirty"> 特效</label>
-          <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoCamera" @change="actions.markDirty"> 镜头</label>
-          <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoQualityCheck" @change="actions.markDirty"> 连续性/循环质检</label>
-        </div>
         <textarea class="h3d-textarea" style="min-height:48px" v-model="store.project.interaction.interactionIntent" @input="actions.markDirty" placeholder="互动意图：例如向观众挥手后害羞地移开视线，保持角色服装与配饰不变"></textarea>
+        <details>
+          <summary class="h3d-label" style="cursor:pointer">动作补全、参考视频与镜头规划</summary>
+          <div style="display:grid;gap:5px;margin-top:6px">
+            <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.aiMotionAutofill" @change="actions.markDirty"> AI 补全动作、呼吸、眨眼与跟随运动</label>
+            <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.allowVideoReference" @change="actions.markDirty"> 启用参考视频</label>
+            <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.automationEnabled" @change="actions.markDirty"> 模型参与编排</label>
+            <div v-if="store.project.interaction.automationEnabled" style="display:flex;flex-wrap:wrap;gap:5px 9px;padding-left:18px">
+              <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoScene" @change="actions.markDirty"> 场景</label>
+              <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoEffects" @change="actions.markDirty"> 特效</label>
+              <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoCamera" @change="actions.markDirty"> 镜头</label>
+              <label class="h3d-mini"><input type="checkbox" v-model="store.project.interaction.autoQualityCheck" @change="actions.markDirty"> 检查衔接</label>
+            </div>
+          </div>
+        </details>
         <div style="border-top:1px solid var(--h3d-bd);padding-top:7px">
           <label class="h3d-row" style="gap:6px;cursor:pointer"><input type="checkbox" v-model="store.project.interaction.adultEnabled" @change="actions.onAdultToggle"> 成人向技能（默认关闭）</label>
           <div v-if="store.project.interaction.adultEnabled" style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
@@ -2703,11 +3380,14 @@ var PlanPanel = defineComponent({
         <span class="arr">▶</span> <span>全局参数</span>
       </div>
       <div v-show="planOpen" style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
-        <div class="h3d-row"><span class="h3d-label" style="min-width:130px">context_length</span><input class="h3d-inp" v-model.number="store.project.contextLength" type="number" style="width:70px"></div>
+        <button v-if="store.project.continuationMode!=='masked_av' || Number(store.project.contextLength)<39 || store.project.anchorMode!=='head' || store.project.encodeMode!=='video'"
+                class="h3d-btn sm" style="align-self:flex-start" @click="actions.applyTailOverlap">启用 39 帧尾帧重叠</button>
+        <div class="h3d-row"><label class="h3d-label" style="min-width:130px" title="下一段使用的上一段尾部帧数">context_length</label><input aria-label="尾帧重叠帧数" class="h3d-inp" v-model.number="store.project.contextLength" type="number" style="width:70px"></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">encode_mode</span><select class="h3d-sel" v-model="store.project.encodeMode"><option value="video">video</option><option value="frames">frames</option></select></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">anchor_mode</span><select class="h3d-sel" v-model="store.project.anchorMode"><option value="head">head</option><option value="before">before</option></select></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">crop</span><select class="h3d-sel" v-model="store.project.crop"><option value="disabled">disabled</option><option value="center">center</option></select></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">audio_mode</span><select class="h3d-sel" v-model="store.project.audioMode"><option value="generated_audio">generated_audio</option><option value="source_track">source_track</option><option value="source_plus_timeline">source_plus_timeline</option></select></div>
+        <label class="h3d-row" style="gap:6px"><input type="checkbox" v-model="store.project.muteOutput"> 输出静音</label>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">music_context_length</span><input class="h3d-inp" v-model.number="store.project.audioContextLength" type="number" style="width:70px"></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">default_duration_seconds</span><input class="h3d-inp" v-model.number="store.project.globalDuration" type="number" step="0.5" style="width:70px"></div>
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">default_steps</span><input class="h3d-inp" v-model.number="store.project.globalSteps" type="number" style="width:70px"></div>
@@ -2718,9 +3398,42 @@ var PlanPanel = defineComponent({
         <div class="h3d-row"><span class="h3d-label" style="min-width:130px">素材标签预检</span><select class="h3d-sel" v-model="store.project.referencePolicy"><option value="warn">警告</option><option value="strict">严格阻止</option><option value="off">关闭</option></select></div>
       </div>
     </div>
+  </div>
+  <div v-show="section==='scenes'" class="h3d-col-body">
+    <div class="h3d-card">
+      <label class="h3d-row col"><span class="h3d-label">故事构思</span>
+        <textarea class="h3d-textarea" v-model="store.project.skill.hint" placeholder="可留空让 AI 构思，也可写角色关系或开场线索"></textarea>
+      </label>
+      <label class="h3d-row" style="margin:6px 0">本次最多规划
+        <input class="h3d-inp sm" type="number" min="1" max="12" v-model.number="store.project.skill.storySceneLimit" style="width:62px"> 场
+      </label>
+      <div class="h3d-row" style="flex-wrap:wrap;gap:4px">
+        <button class="h3d-btn sm" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active" @click="actions.draftStory">AI 规划</button>
+        <button class="h3d-btn sm primary" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active || !!store.storyDraft" @click="actions.renderStory">补写分镜并运行 H3</button>
+        <button v-if="store.cardLoop.active && store.skillBatch.active" class="h3d-btn sm" @click="actions.stopCardLoop">停止编写</button>
+      </div>
+      <div v-if="store.project.skill.scheduleMode==='model'" class="h3d-hint" style="margin-top:5px">
+        AI 按剧情决定场数，每场 {{ store.project.skill.scheduleMinSeconds }}–{{ store.project.skill.scheduleMaxSeconds }} 秒。
+      </div>
+      <div v-if="store.storyStatus" class="h3d-mini" role="status" style="margin-top:6px">{{ store.storyStatus }}</div>
+      <div v-if="store.storyDraft" style="margin-top:8px">
+        <strong>已规划 {{ store.storyDraft.scenes.length }} 场 · 待应用</strong>
+        <label class="h3d-row col">世界观与角色<textarea class="h3d-textarea" v-model="store.storyDraft.foundation"></textarea></label>
+        <label class="h3d-row col">剧情大纲<textarea class="h3d-textarea" v-model="store.storyDraft.storyOutline"></textarea></label>
+        <div v-for="(draft,index) in store.storyDraft.scenes" :key="index" style="margin:5px 0">
+          <strong>{{ index+1 }}. {{ draft.title }} · {{ draft.defaultSeconds }}s</strong>
+          <div class="h3d-mini">{{ draft.storyBeat }}</div>
+          <div v-if="draft.castTags?.length" class="h3d-mini">出场参考 {{ draft.castTags.join('、') }}</div>
+        </div>
+        <div class="h3d-row" style="gap:4px">
+          <button class="h3d-btn sm primary" @click="actions.applyStoryDraft">应用规划</button>
+          <button class="h3d-btn sm" @click="store.storyDraft=null;store.storyStatus=''">关闭</button>
+        </div>
+      </div>
+    </div>
     <div class="h3d-card">
       <div class="h3d-card-title">
-        <span>🎞️ 场景 ({{ store.scenes.length }})</span>
+        <span>场景列表</span>
         <button class="h3d-btn sm primary" @click="actions.addScene">+ 场景</button>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">
@@ -2732,10 +3445,16 @@ var PlanPanel = defineComponent({
               <button class="h3d-btn sm danger" @click.stop="actions.removeScene(s.id)" title="删除">×</button>
             </span>
           </div>
-          <div class="h3d-row" style="margin-top:4px;gap:6px">
-            <span class="h3d-mini">默认</span><input class="h3d-inp sm" type="number" v-model.number="s.defaultSeconds" min="1" max="30" style="width:44px" @click.stop>
-            <span class="h3d-mini">s</span>
+          <div class="h3d-row h3d-scene-timing" @click.stop>
+            <label class="h3d-row h3d-mini">
+              <input class="h3d-inp sm" type="number" v-model.number="s.defaultSeconds" min="1" max="30" aria-label="场景时长（秒）"> 秒
+            </label>
+            <label v-if="store.project.skill.scheduleMode==='model'" class="h3d-row h3d-mini h3d-timing-lock" title="AI 生成时沿用这里填写的时长">
+              <input type="checkbox" v-model="s.lockTiming" aria-label="锁定本场时长"> 锁定
+            </label>
           </div>
+          <div v-if="s.storyBeat" class="h3d-mini" style="overflow-wrap:anywhere">{{ s.storyBeat }}</div>
+          <div v-if="s.castTags?.length" class="h3d-mini">出场参考 {{ s.castTags.join('、') }}</div>
           <div class="h3d-row" style="margin-top:4px;gap:3px" @click.stop>
             <button v-for="seconds in [5,7,10,15]" :key="seconds" class="h3d-btn sm" :class="{primary:Number(s.defaultSeconds)===seconds}" @click="s.defaultSeconds=seconds;actions.markDirty()">{{ seconds }}s</button>
           </div>
@@ -2774,7 +3493,9 @@ var EditorPanel = defineComponent({
         var scriptEditor = ref(null);
         var mediaFileInput = ref(null);
         var trimPlayer = ref(null);
-        var dragIndex = ref(-1);
+        var draggedMediaId = ref(null);
+        var dragTarget = ref(-1);
+        var dragAfter = ref(false);
         var trimOpen = ref(false);
         var trimDraft = reactive({ id:'', type:'', filename:'', originalName:'', url:'', duration:0, start:0, end:0, current:0 });
         var trimFrames = ref([]);
@@ -2897,10 +3618,6 @@ var EditorPanel = defineComponent({
             return (size / 1024 / 1024).toFixed(1) + ' MB';
         }
         function inferFileType(file) {
-            var mime = (file.type || '').toLowerCase();
-            if (mime.indexOf('image/') === 0) return 'image';
-            if (mime.indexOf('video/') === 0) return 'video';
-            if (mime.indexOf('audio/') === 0) return 'audio';
             var ext = (file.name || '').split('.').pop().toLowerCase();
             if (['png','jpg','jpeg','webp','bmp','gif'].indexOf(ext) >= 0) return 'image';
             if (['mp4','webm','mov','mkv','avi','m4v'].indexOf(ext) >= 0) return 'video';
@@ -2970,19 +3687,30 @@ var EditorPanel = defineComponent({
                     return false;
                 });
         }
+        var mediaUploadQueue = Promise.resolve();
         function uploadFiles(files) {
             var selected = Array.from(files || []);
             if (!selected.length) return Promise.resolve();
-            var queue = Promise.resolve();
+            var queue = mediaUploadQueue;
             var successCount = 0;
             selected.forEach(function(file) {
                 queue = queue.then(function() { return uploadOne(file); })
                     .then(function(success) { if (success) successCount += 1; });
             });
+            mediaUploadQueue = queue.catch(function() {});
             return queue.then(function() {
                 if (successCount === selected.length) actions.flash('已添加 ' + successCount + ' 个素材');
                 else if (successCount > 0) actions.flash('已添加 ' + successCount + ' 个，失败 ' + (selected.length - successCount) + ' 个');
             });
+        }
+        function receiveReferencePaste(files) {
+            store.editorTab = 'ref';
+            actions.flash('正在上传剪贴板图片…');
+            uploadFiles(files.map(function(file, index) {
+                if (inferFileType(file) === 'image') return file;
+                var extension = CLIPBOARD_IMAGE_EXTENSIONS[file.type];
+                return new File([file], 'clipboard-' + Date.now() + '-' + (index + 1) + '.' + extension, {type:file.type});
+            }));
         }
         function onMediaFiles(e) {
             uploadFiles(e.target && e.target.files);
@@ -2991,29 +3719,103 @@ var EditorPanel = defineComponent({
         function onMediaWheel(e) {
             if (e.deltaY) { e.preventDefault(); e.currentTarget.scrollLeft += e.deltaY; }
         }
-        function onExternalDrop(e) {
-            var files = e.dataTransfer && e.dataTransfer.files;
-            if (files && files.length) uploadFiles(files);
+        async function uploadDroppedAsset(asset) {
+            try {
+                var response = await fetch(asset.url, { credentials:'same-origin', redirect:'error', signal:AbortSignal.timeout(30000) });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                var data = await response.blob();
+                var name = asset.names.filter(function(value) { return typeof value === 'string'; })
+                    .map(function(value) { return value.split(/[\\/]/).pop(); })
+                    .find(function(value) { return inferFileType({ name:value }); });
+                if (!name) {
+                    var extension = { 'image/png':'png', 'image/jpeg':'jpg', 'image/webp':'webp', 'image/gif':'gif', 'image/bmp':'bmp' }[data.type];
+                    if (extension) name = 'reference.' + extension;
+                }
+                if (!name || data.type.startsWith('text/')) throw new Error('素材格式不受支持');
+                await uploadFiles([new File([data], name, { type:data.type })]);
+            } catch (error) {
+                actions.flash('无法读取拖入的素材：' + error.message);
+            }
         }
         function receiveReferenceDrop(e) {
-            // Read File objects while the drop data store is still accessible.
-            // Claim media before ComfyUI inspects PNG workflow metadata.
-            var files = Array.from((e && e.dataTransfer && e.dataTransfer.files) || []);
-            if (!files.some(function(file) { return !!inferFileType(file); })) return false;
+            // Read the payload and claim it before ComfyUI opens embedded PNG workflows.
+            var transfer = e?.dataTransfer;
+            var files = Array.from(transfer?.files || []);
+            if (!files.length) files = Array.from(transfer?.items || []).filter(function(item) { return item.kind === 'file'; })
+                .map(function(item) { return item.getAsFile(); }).filter(Boolean);
+            var hasMedia = files.some(function(file) { return !!inferFileType(file); });
+            var asset = hasMedia ? null : droppedComfyAsset(transfer);
+            if (!hasMedia && !asset) return false;
             e.preventDefault();
             e.stopPropagation();
-            uploadFiles(files);
+            actions.flash(asset ? '正在读取拖入的素材…' : '正在上传拖入的素材…');
+            if (asset) uploadDroppedAsset(asset); else uploadFiles(files);
             return true;
         }
         directorNode._h3ReceiveReferenceDrop = receiveReferenceDrop;
+        directorNode._h3ReceiveReferencePaste = receiveReferencePaste;
         onBeforeUnmount(function() {
             if (directorNode._h3ReceiveReferenceDrop === receiveReferenceDrop) {
                 delete directorNode._h3ReceiveReferenceDrop;
             }
+            if (directorNode._h3ReceiveReferencePaste === receiveReferencePaste) {
+                delete directorNode._h3ReceiveReferencePaste;
+            }
         });
-        function onDragStart(e, index) {
-            dragIndex.value = index;
-            if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(index)); }
+        function endMediaDrag() {
+            draggedMediaId.value = null;
+            dragTarget.value = -1;
+        }
+        function onDragStart(e, item) {
+            draggedMediaId.value = item.id;
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('application/x-eagle-h3-media', String(item.id));
+            var preview = e.currentTarget.closest('.h3d-media-detail-preview, .h3d-media-card');
+            if (preview) {
+                var rect = preview.getBoundingClientRect();
+                e.dataTransfer.setDragImage(preview, e.clientX - rect.left, e.clientY - rect.top);
+            }
+        }
+        function mediaDragClasses(item, index) {
+            return {
+                dragging:draggedMediaId.value === item.id,
+                'drop-before':dragTarget.value === index && !dragAfter.value,
+                'drop-after':dragTarget.value === index && dragAfter.value
+            };
+        }
+        function updateMediaTarget(e) {
+            if (draggedMediaId.value === null) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            // The gutter between cards is a drop target too. Measure in viewport
+            // pixels so the insertion point follows the mouse at any canvas zoom.
+            var nearest = e.target.closest('[data-media-index]');
+            if (!nearest) {
+                var distance = Infinity;
+                for (var card of e.currentTarget.querySelectorAll('[data-media-index]')) {
+                    var box = card.getBoundingClientRect();
+                    var dx = Math.max(box.left - e.clientX, e.clientX - box.right, 0);
+                    var dy = Math.max(box.top - e.clientY, e.clientY - box.bottom, 0);
+                    var squared = dx * dx + dy * dy;
+                    if (squared < distance) { distance = squared; nearest = card; }
+                }
+            }
+            if (!nearest) return;
+            var rect = nearest.getBoundingClientRect();
+            dragTarget.value = Number(nearest.dataset.mediaIndex);
+            dragAfter.value = e.clientX >= rect.left + rect.width / 2;
+        }
+        function leaveMediaList(e) {
+            if (!e.currentTarget.contains(e.relatedTarget)) dragTarget.value = -1;
+        }
+        function dropMedia(e) {
+            if (draggedMediaId.value === null) { receiveReferenceDrop(e); return; }
+            updateMediaTarget(e);
+            var from = mediaItems.value.findIndex(function(item) { return item.id === draggedMediaId.value; });
+            var boundary = dragTarget.value + (dragAfter.value ? 1 : 0);
+            if (dragTarget.value >= 0) moveMedia(from, boundary - (from < boundary ? 1 : 0));
+            endMediaDrag();
         }
         function moveMedia(from, to) {
             if (from < 0 || to < 0 || from === to || from >= mediaItems.value.length || to >= mediaItems.value.length) return;
@@ -3021,14 +3823,7 @@ var EditorPanel = defineComponent({
             var moved = store.project.mediaRefs.splice(from, 1)[0];
             store.project.mediaRefs.splice(to, 0, moved);
             rebindMediaReferences(store.project, store.scenes, before, mediaNumberMap(mediaItems.value));
-            dragIndex.value = -1;
             actions.markDirty();
-        }
-        function onDropAt(e, index) {
-            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) { onExternalDrop(e); return; }
-            var from = dragIndex.value;
-            if (from < 0 && e.dataTransfer) from = parseInt(e.dataTransfer.getData('text/plain'), 10);
-            moveMedia(from, index);
         }
         function removeMedia(item) {
             var index = mediaItems.value.findIndex(function(x) { return x.id === item.id; });
@@ -3182,7 +3977,7 @@ var EditorPanel = defineComponent({
             mediaInputAccept:mediaInputAccept,
             projectAllowsVideoReferences:projectAllowsVideoReferences,
             scriptEditor:scriptEditor, mediaFileInput:mediaFileInput, trimPlayer:trimPlayer,
-            dragIndex:dragIndex, trimOpen:trimOpen, trimDraft:trimDraft,
+            trimOpen:trimOpen, trimDraft:trimDraft,
             trimFrames:trimFrames, trimFramesLoading:trimFramesLoading, trimFps:trimFps,
             trimFrameStep:trimFrameStep, trimStartPct:trimStartPct, trimEndPct:trimEndPct,
             trimPlayheadPct:trimPlayheadPct, trimSelectedSeconds:trimSelectedSeconds,
@@ -3198,8 +3993,10 @@ var EditorPanel = defineComponent({
             closeInputPicker:closeInputPicker, loadInputImages:loadInputImages,
             addInputImage:addInputImage, inputPreviewUrl:inputPreviewUrl, formatBytes:formatBytes,
             onMediaFiles:onMediaFiles,
-            onMediaWheel:onMediaWheel, onExternalDrop:onExternalDrop, onDragStart:onDragStart,
-            onDropAt:onDropAt, removeMedia:removeMedia, onLoadedMetadata:onLoadedMetadata,
+            onMediaWheel:onMediaWheel, onExternalDrop:receiveReferenceDrop, onDragStart:onDragStart,
+            mediaDragClasses:mediaDragClasses, updateMediaTarget:updateMediaTarget, leaveMediaList:leaveMediaList,
+            dropMedia:dropMedia, endMediaDrag:endMediaDrag, moveMedia:moveMedia,
+            removeMedia:removeMedia, onLoadedMetadata:onLoadedMetadata,
             openTrim:openTrim, clampTrim:clampTrim, resetTrim:resetTrim, previewTrim:previewTrim,
             onTrimLoadedMetadata:onTrimLoadedMetadata, onTrimTime:onTrimTime,
             seekTrimTimeline:seekTrimTimeline, markTrim:markTrim, formatTrimTime:formatTrimTime,
@@ -3226,25 +4023,26 @@ var EditorPanel = defineComponent({
       <div class="h3d-scroll-box">
         <!-- 台本 -->
         <div v-show="store.editorTab==='script'" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0">
-          <div class="h3d-hint">点击素材插入 &lt;Picture N&gt;、&lt;Video N&gt; 或 &lt;Audio N&gt;；拖拽卡片可手动调整位置。</div>
-          <div class="h3d-media-strip" @wheel="onMediaWheel" @dragover.prevent @drop.prevent="onExternalDrop">
-            <div v-for="(item,i) in mediaItems" :key="item.id" class="h3d-media-card"
-                 :class="{dragging:dragIndex===i}" draggable="true"
-                 @dragstart="onDragStart($event,i)" @dragend="dragIndex=-1"
-                 @dragover.prevent @drop.stop.prevent="onDropAt($event,i)" @click="insertMedia(item)"
+          <div class="h3d-hint">可从文件夹或资产面板拖入图片。点按卡片插入素材标签，拖动左下角手柄排序。</div>
+          <div class="h3d-media-strip" data-h3-reference-drop @wheel="onMediaWheel" @dragover="updateMediaTarget" @dragleave="leaveMediaList" @drop="dropMedia">
+            <div v-for="(item,i) in mediaItems" :key="item.id" class="h3d-media-card" :data-media-index="i"
+                 :class="mediaDragClasses(item,i)" @click="insertMedia(item)"
                  :title="'点击插入 ' + mediaTagFor(item, mediaItems)">
               <div v-if="item.type==='image' && mediaBroken(item)" class="h3d-media-missing">图片不可用</div>
-              <img v-if="item.type==='image' && !mediaBroken(item)" :src="mediaUrl(item)" alt="" @load="onMediaLoad($event,item)" @error="onMediaError($event,item)">
+              <img v-if="item.type==='image' && !mediaBroken(item)" :src="mediaUrl(item)" alt="" draggable="false" @load="onMediaLoad($event,item)" @error="onMediaError($event,item)">
               <video v-else-if="item.type==='video'" :src="mediaUrl(item)" muted preload="metadata" @loadedmetadata="onLoadedMetadata($event,item)" @error="onMediaError($event,item)"></video>
               <div v-else-if="item.type==='audio'" class="audio-icon">♪<audio :src="mediaUrl(item)" preload="metadata" style="display:none" @loadedmetadata="onLoadedMetadata($event,item)" @error="onMediaError($event,item)"></audio></div>
               <span class="media-tag">{{ mediaTagFor(item, mediaItems) }}</span>
+              <button type="button" class="h3d-media-grip" draggable="true" aria-label="素材排序" title="拖动排序，或使用左右方向键"
+                      @pointerdown.stop @click.stop @dragstart.stop="onDragStart($event,item)" @dragend.stop="endMediaDrag"
+                      @keydown.left.stop.prevent="moveMedia(i,i-1)" @keydown.right.stop.prevent="moveMedia(i,i+1)">⠿</button>
               <span v-if="item.type!=='image'" class="media-time">{{ formatDuration(selectedDuration(item)) }}</span>
               <div class="media-actions">
                 <button v-if="item.type!=='image'" class="media-action" title="裁剪" @click.stop="openTrim(item)">✂</button>
                 <button class="media-action" title="移除" @click.stop="removeMedia(item)">×</button>
               </div>
             </div>
-            <button class="h3d-media-add" @click="openMediaPicker" @drop.stop.prevent="onExternalDrop">＋ 添加素材</button>
+            <button class="h3d-media-add" @click="openMediaPicker">＋ 添加素材</button>
             <button class="h3d-media-add" @click="openInputPicker">▾ input 图片</button>
           </div>
           <input ref="mediaFileInput" type="file" :accept="mediaInputAccept" multiple style="display:none" @change="onMediaFiles">
@@ -3271,25 +4069,33 @@ var EditorPanel = defineComponent({
 
         <!-- 参考 -->
         <div v-show="store.editorTab==='ref'" style="display:flex;flex-direction:column;gap:8px">
-          <div class="h3d-media-dropzone" @click="openMediaPicker" @dragover.prevent @drop.stop.prevent="onExternalDrop">
+          <div class="h3d-media-dropzone" data-h3-reference-drop @click="openMediaPicker" @dragover.prevent @drop.stop.prevent="onExternalDrop">
             <div class="h3d-media-drop-actions">
               <button class="h3d-btn sm" @click.stop="openInputPicker">▾ input 图片</button>
               <button class="h3d-btn sm primary" @click.stop="openMediaPicker">＋ 添加素材</button>
             </div>
             <div class="drop-icon">⇩</div>
-            <div class="drop-title">将图片或音频拖入这里<span v-if="projectAllowsVideoReferences(store.project)">，也可添加参考视频</span></div>
+            <div class="drop-title">从文件夹或资产面板拖入图片、音频<span v-if="projectAllowsVideoReferences(store.project)">或视频</span></div>
+            <div class="drop-sub">也可复制图片，选中导演台后按 Ctrl+V（Mac 用 ⌘V）。</div>
             <div class="drop-sub">AI 默认依据角色立绘、互动意图和场景自动补全动作，不要求参考视频。<br>物理类型决定端口，主要用途决定控制内容，保留策略决定复制强度；图片最多9张，视频/音频各3个，混合最多12个；音频不能单独使用。</div>
           </div>
-          <div v-if="mediaItems.length" class="h3d-media-grid" @dragover.prevent @drop.prevent="onExternalDrop">
-            <div v-for="(item,i) in mediaItems" :key="item.id" class="h3d-media-detail" draggable="true"
-                 :class="{dragging:dragIndex===i}" @dragstart="onDragStart($event,i)" @dragend="dragIndex=-1"
-                 @dragover.prevent @drop.stop.prevent="onDropAt($event,i)">
+          <div v-if="scene.continuationVideo" class="h3d-media-detail" style="margin:8px 0">
+            <strong>&lt;Video {{ scene.continuationVideo.slot }}&gt; 上一段已批准视频</strong>
+            <video :src="mediaUrl({filename: scene.continuationVideo.subfolder + '/' + scene.continuationVideo.filename})"
+                   muted controls preload="none" style="display:block;max-width:100%;max-height:160px;margin-top:6px"></video>
+          </div>
+          <div v-if="mediaItems.length" class="h3d-media-grid" @dragover="updateMediaTarget" @dragleave="leaveMediaList" @drop="dropMedia">
+            <div v-for="(item,i) in mediaItems" :key="item.id" class="h3d-media-detail" :data-media-index="i"
+                 :class="mediaDragClasses(item,i)">
               <div class="h3d-media-detail-preview">
                 <div v-if="item.type==='image' && mediaBroken(item)" class="h3d-media-missing">找不到素材文件</div>
-                <img v-if="item.type==='image' && !mediaBroken(item)" :src="mediaUrl(item)" alt="" @load="onMediaLoad($event,item)" @error="onMediaError($event,item)">
+                <img v-if="item.type==='image' && !mediaBroken(item)" :src="mediaUrl(item)" alt="" draggable="false" @load="onMediaLoad($event,item)" @error="onMediaError($event,item)">
                 <video v-else-if="item.type==='video'" :src="mediaUrl(item)" muted controls preload="metadata" @loadedmetadata="onLoadedMetadata($event,item)" @error="onMediaError($event,item)"></video>
                 <div v-else-if="item.type==='audio'" class="audio-icon">♪<audio :src="mediaUrl(item)" preload="metadata" style="display:none" @loadedmetadata="onLoadedMetadata($event,item)" @error="onMediaError($event,item)"></audio></div>
                 <span class="h3d-tag" style="position:absolute;left:4px;top:4px">{{ mediaTagFor(item, mediaItems) }}</span>
+                <button type="button" class="h3d-media-grip" draggable="true" aria-label="素材排序" title="拖动排序，或使用左右方向键"
+                        @pointerdown.stop @click.stop @dragstart.stop="onDragStart($event,item)" @dragend.stop="endMediaDrag"
+                        @keydown.left.stop.prevent="moveMedia(i,i-1)" @keydown.right.stop.prevent="moveMedia(i,i+1)">⠿</button>
               </div>
               <input class="h3d-inp sm" v-model="item.name" :placeholder="item.originalName || '素材名称'" @input="actions.markDirty" style="width:100%;margin-top:6px">
               <select v-if="item.type==='image'" class="h3d-sel" v-model="item.role" @change="actions.markDirty" style="width:100%;margin-top:5px">
@@ -3320,6 +4126,13 @@ var EditorPanel = defineComponent({
                   <option value="fully_preserved">完全保留</option><option value="partially_preserved">部分保留</option>
                   <option value="attribute_transfer">属性迁移</option><option value="weak_reference">弱参考</option>
                 </template>
+              </select>
+              <select v-if="item.type==='image' && item.role==='subject_person'" class="h3d-sel" aria-label="角色性别"
+                      v-model="item.characterGender" @change="actions.markDirty" style="width:100%;margin-top:5px">
+                <option value="">角色性别 · 未指定</option>
+                <option value="female">女性角色</option>
+                <option value="male">男性角色</option>
+                <option value="nonbinary">非二元角色</option>
               </select>
               <input class="h3d-inp sm" v-model="item.purpose" placeholder="用途说明：绑定谁/控制什么（建议填写）" @input="actions.markDirty" style="width:100%;margin-top:5px">
               <input v-if="item.type==='audio' && item.role==='voice_timbre'" class="h3d-inp sm" v-model="item.speakerId" placeholder="绑定说话人，如 S1" @input="actions.markDirty" style="width:100%;margin-top:5px">
@@ -3376,23 +4189,90 @@ var EditorPanel = defineComponent({
 
         <!-- 生成 -->
         <div v-show="store.editorTab==='generate'" style="display:flex;flex-direction:column;gap:8px">
-          <div class="h3d-hint">选择任务后点击生成，AI 将按当前场景内容自动产出并回填。</div>
           <div class="h3d-card">
             <div class="h3d-card-title"><span>🎬 导演 Skill · AI 生成</span></div>
+            <div class="h3d-grid2" style="margin-bottom:8px">
+              <label class="h3d-row col"><span class="h3d-label">生成方式</span>
+                <select aria-label="生成方式" class="h3d-sel" v-model="store.generationMode" :disabled="store.skillBatch.active || store.cardLoop.active">
+                  <option value="standard">普通生成</option>
+                  <option value="ip_two_stage">IP 短片 · 视觉简报 → 台本</option>
+                  <option value="variation">提示词变体</option>
+                  <option value="card">抽卡生成</option>
+                  <option value="continue">尾帧续写</option>
+                </select>
+              </label>
+              <label class="h3d-row col"><span class="h3d-label">场景时长调度</span>
+                <select aria-label="场景时长调度" class="h3d-sel" v-model="store.project.skill.scheduleMode" :disabled="store.skillBatch.active">
+                  <option value="manual">人工设定</option>
+                  <option value="model">模型在区间内调整</option>
+                </select>
+              </label>
+            </div>
+            <div v-if="store.generationMode==='card'" style="margin-bottom:8px">
+              <div class="h3d-row" style="gap:8px;margin-bottom:5px">
+                <label class="h3d-row" style="gap:4px"><span>抽卡轮数</span><input class="h3d-inp sm" type="number" min="1" max="1000" v-model.number="store.project.skill.cardRounds" :disabled="store.cardLoop.active" style="width:65px"></label>
+                <button v-if="!store.cardLoop.active" class="h3d-btn primary" :disabled="store.skillBatch.active" @click="actions.startCardLoop">运行抽卡循环</button>
+                <button v-else class="h3d-btn danger" :disabled="store.cardLoop.stop" @click="actions.stopCardLoop">结束后停止</button>
+              </div>
+              <div v-if="store.cardLoop.message" class="h3d-mini" role="status">{{ store.cardLoop.message }}</div>
+              <div v-if="scene.creativeTags && scene.creativeTags.length" class="h3d-mini">创意标签 · {{ scene.creativeTags.join(' · ') }}</div>
+            </div>
+            <div v-if="store.project.skill.scheduleMode==='model'" class="h3d-grid2" style="margin-bottom:8px">
+              <label class="h3d-row col"><span class="h3d-label">最短时长（秒）</span>
+                <input class="h3d-inp" type="number" min="2" max="15" step="0.1" v-model.number="store.project.skill.scheduleMinSeconds" :disabled="store.skillBatch.active">
+              </label>
+              <label class="h3d-row col"><span class="h3d-label">最长时长（秒）</span>
+                <input class="h3d-inp" type="number" min="2" max="15" step="0.1" v-model.number="store.project.skill.scheduleMaxSeconds" :disabled="store.skillBatch.active">
+              </label>
+            </div>
+            <div class="h3d-row" style="flex-wrap:wrap;gap:8px 16px;margin-bottom:6px">
+              <label class="h3d-row h3d-mini" style="gap:4px" title="审片通过后将实际成片尾帧送回导演台">
+                <input type="checkbox" v-model="store.project.autoReturnTail"> 审片后自动回传尾帧
+              </label>
+              <label class="h3d-row h3d-mini" style="gap:4px" title="将参考图缩略图发给当前视觉模型，用于 AI 规划与生成">
+                <input type="checkbox" v-model="store.project.skill.readReferenceImages" :disabled="store.skillBatch.active || store.storyPlanning"> AI 读取参考图
+              </label>
+            </div>
+            <div v-if="store.generationMode==='continue'" class="h3d-row h3d-mini" style="margin-bottom:8px">
+              <span>尾帧重叠 {{ store.project.anchorMode==='head' ? store.project.contextLength : 0 }} 帧</span>
+              <button v-if="store.project.continuationMode!=='masked_av' || Number(store.project.contextLength)<39 || store.project.anchorMode!=='head' || store.project.encodeMode!=='video'"
+                class="h3d-btn sm" :disabled="store.cardLoop.active || store.skillBatch.active" @click="actions.applyTailOverlap">启用 39 帧重叠</button>
+            </div>
+            <div v-if="store.project.skill.readReferenceImages" class="h3d-hint" style="margin-bottom:8px">
+              规划时读取参考图，按场生成时读取本场启用的图。使用 API 时会向所用模型发送缩略图。
+            </div>
+            <div v-if="store.generationMode==='ip_two_stage'" class="h3d-hint" style="margin-bottom:8px">
+              给场景图选「首帧锚点」，可选的角色三视图设为「主体 · 人物/角色」。打开「AI 读取参考图」后，两阶段均读取本场素材。
+              <details v-if="scene.motionBrief">
+                <summary>查看本场动态简报</summary>
+                <pre style="white-space:pre-wrap;max-height:240px;overflow:auto">{{ JSON.stringify(scene.motionBrief, null, 2) }}</pre>
+              </details>
+            </div>
+            <div v-if="store.generationMode==='continue'" style="margin-bottom:8px">
+              <div v-if="store.continuation" class="h3d-row" style="gap:8px;margin-bottom:6px">
+                <img :src="store.continuation.url" alt="上一段已批准尾帧" style="width:64px;height:50px;object-fit:contain;border-radius:4px;background:var(--h3d-bg3)">
+                <span class="h3d-hint">从「{{ store.continuation.title }}」第 {{ store.continuation.request.revision }} 版的尾帧续写，并在该场景后新增一段。</span>
+              </div>
+              <div v-if="store.continuation && store.project.returnContinuationVideo && store.continuation.request.video" class="h3d-hint">已收到上一段视频，将用作新场景的动作参考。</div>
+              <div v-else-if="!store.continuation" class="h3d-hint">已有成片时可从审片台回传尾帧。空白项目可直接生成首段并接续。</div>
+              <label class="h3d-row h3d-mini" style="gap:4px" title="已有手写纪要时保留原文">
+                <input type="checkbox" v-model="store.project.skill.includeRecap" :disabled="store.skillBatch.active"> 补写前情概要
+              </label>
+            </div>
             <div style="display:flex;flex-wrap:wrap;gap:8px 12px;margin-bottom:8px;align-items:center">
               <label class="h3d-row" style="gap:4px;cursor:pointer;font-size:11px"><input type="checkbox" value="script" v-model="store.project.skill.tasks"> 台本</label>
               <label class="h3d-row" style="gap:4px;cursor:pointer;font-size:11px"><input type="checkbox" value="shots" v-model="store.project.skill.tasks"> 分镜</label>
               <label class="h3d-row" style="gap:4px;cursor:pointer;font-size:11px"><input type="checkbox" value="dialogue" v-model="store.project.skill.tasks"> 台词</label>
-              <div class="h3d-row" style="gap:4px;margin-left:auto"><span class="h3d-label" style="margin:0">temp</span><input class="h3d-inp sm" v-model.number="store.project.skill.temperature" type="number" step="0.1" min="0" max="2" style="width:52px"></div>
+              <label class="h3d-row" style="gap:4px;margin-left:auto"><span class="h3d-label" style="margin:0">生成温度</span><input class="h3d-inp sm" v-model.number="store.project.skill.temperature" type="number" step="0.1" min="0" max="2" style="width:52px"></label>
             </div>
             <div class="h3d-grid2" style="margin-bottom:8px">
-              <div class="h3d-row col"><label class="h3d-label">画面提示词模板</label>
+              <div class="h3d-row col"><label class="h3d-label">提示词语言（标题与画面）</label>
                 <select class="h3d-sel" v-model="store.project.skill.promptLanguage">
                   <option value="en">English（H3 推荐）</option>
                   <option value="zh">中文</option>
                 </select>
               </div>
-              <div class="h3d-row col"><label class="h3d-label">台词文本语言</label>
+              <div class="h3d-row col"><label class="h3d-label">台词语言</label>
                 <select class="h3d-sel" v-model="store.project.skill.dialogueLanguage">
                   <option>Chinese</option><option>Chinese,Yue</option><option>English</option>
                   <option>Japanese</option><option>Korean</option><option>Spanish</option>
@@ -3411,7 +4291,7 @@ var EditorPanel = defineComponent({
                 </select>
               </div>
             </div>
-            <div class="h3d-hint" style="margin:-2px 0 8px">推荐：英文画面模板 + 中文台词。台词语言只控制生成文本；本地 H3 检查点的实际发音覆盖度取决于模型版本。</div>
+            <div class="h3d-hint" style="margin:-2px 0 8px">默认使用英文标题与画面描述、中文台词。实际发音取决于本地 H3 检查点。</div>
             <div class="h3d-grid2" style="margin-bottom:8px">
               <div class="h3d-row col"><label class="h3d-label">模型优先级</label>
                 <select class="h3d-sel" v-model="store.project.skill.modelPref">
@@ -3440,30 +4320,33 @@ var EditorPanel = defineComponent({
               <div v-else-if="store.directorLibrary.fallbackReason" class="h3d-mini" style="color:#d5a84b;margin-bottom:5px">已回退到 {{ store.directorLibrary.source }}：{{ store.directorLibrary.fallbackReason }}</div>
               <div v-if="store.directorLibrary.items.length" style="display:flex;flex-wrap:wrap;gap:5px">
                 <span v-for="skill in store.directorLibrary.items" :key="skill.id" style="display:inline-flex;gap:2px">
-                  <button class="h3d-btn sm" :class="{primary:store.project.skill.librarySkillIds.includes(skill.id)}"
+                  <button v-if="skill.read_only && !skill.available" class="h3d-btn sm" :disabled="store.directorLibrary.saving" @click="actions.installOfficialDirectorSkill">安装 MiniMax H3 官方 Skill</button>
+                  <button v-if="!skill.read_only || skill.available || store.project.skill.librarySkillIds.includes(skill.id)" class="h3d-btn sm" :class="{primary:store.project.skill.librarySkillIds.includes(skill.id)}"
                           :title="(skill.category || 'custom') + (skill.tasks && skill.tasks.length ? ' · ' + skill.tasks.join('/') : '')"
                           @click="actions.toggleDirectorLibrarySkill(skill)">
                     {{ store.project.skill.librarySkillIds.includes(skill.id) ? '✓ ' : '' }}{{ skill.name }}
                   </button>
-                  <button class="h3d-btn sm" title="编辑 Skill" @click="actions.editDirectorLibrarySkill(skill)">✎</button>
+                  <button v-if="!skill.read_only || skill.available" class="h3d-btn sm" :title="skill.read_only ? '预览官方 Skill' : '编辑 Skill'" @click="actions.editDirectorLibrarySkill(skill)">{{ skill.read_only ? '预览' : '✎' }}</button>
                 </span>
               </div>
               <div v-else-if="!store.directorLibrary.loading && !store.directorLibrary.error" class="h3d-mini">技能库为空，可直接在这里新建或反推。</div>
               <div v-if="store.directorLibrary.path" class="h3d-mini" :title="store.directorLibrary.path" style="margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ store.directorLibrary.source }} · {{ store.directorLibrary.path }}</div>
               <div v-if="store.directorLibrary.editorOpen" style="border-top:1px solid var(--h3d-bd);margin-top:8px;padding-top:8px">
-                <div class="h3d-grid2" style="margin-bottom:6px">
-                  <div class="h3d-row col"><label class="h3d-label">Skill 名称</label><input class="h3d-inp" v-model="store.directorLibrary.draft.name"></div>
-                  <div class="h3d-row col"><label class="h3d-label">分类</label><input class="h3d-inp" v-model="store.directorLibrary.draft.category"></div>
-                </div>
-                <label class="h3d-label">标签（逗号分隔）</label>
-                <input class="h3d-inp" style="width:100%;margin-bottom:6px" v-model="store.directorLibrary.draft.tagsText" placeholder="video-reference, identity-lock">
+                <template v-if="!store.directorLibrary.draft.readOnly">
+                  <div class="h3d-grid2" style="margin-bottom:6px">
+                    <div class="h3d-row col"><label class="h3d-label">Skill 名称</label><input class="h3d-inp" v-model="store.directorLibrary.draft.name"></div>
+                    <div class="h3d-row col"><label class="h3d-label">分类</label><input class="h3d-inp" v-model="store.directorLibrary.draft.category"></div>
+                  </div>
+                  <label class="h3d-label">标签（逗号分隔）</label>
+                  <input class="h3d-inp" style="width:100%;margin-bottom:6px" v-model="store.directorLibrary.draft.tagsText" placeholder="video-reference, identity-lock">
+                </template>
+                <div v-else class="h3d-row" style="gap:8px;margin-bottom:6px"><b>{{ store.directorLibrary.draft.name }}</b><a :href="store.directorLibrary.draft.sourceUrl" target="_blank" rel="noopener noreferrer">官方原文</a><a :href="store.directorLibrary.draft.licenseUrl" target="_blank" rel="noopener noreferrer">许可</a></div>
                 <label class="h3d-label">Skill Markdown</label>
-                <textarea class="h3d-textarea" style="min-height:150px" v-model="store.directorLibrary.draft.content"></textarea>
-                <div class="h3d-hint" style="margin-top:5px">反推会分析当前已编译提示词和素材角色元数据；当前文本模型链路不会读取视频像素。草稿需确认后才会保存。</div>
+                <textarea class="h3d-textarea" style="min-height:150px" v-model="store.directorLibrary.draft.content" :readonly="store.directorLibrary.draft.readOnly"></textarea>
                 <div class="h3d-row" style="justify-content:flex-end;margin-top:7px">
-                  <button class="h3d-btn sm danger" v-if="store.directorLibrary.draft.id" :disabled="store.directorLibrary.saving" @click="actions.deleteDirectorLibrarySkill">删除</button>
+                  <button class="h3d-btn sm danger" v-if="store.directorLibrary.draft.id && !store.directorLibrary.draft.readOnly" :disabled="store.directorLibrary.saving" @click="actions.deleteDirectorLibrarySkill">删除</button>
                   <button class="h3d-btn sm" @click="store.directorLibrary.editorOpen=false">关闭</button>
-                  <button class="h3d-btn sm primary" :disabled="store.directorLibrary.saving || store.directorLibrary.inference" @click="actions.saveDirectorLibrarySkill">{{ store.directorLibrary.saving ? '保存中…' : '保存 Skill' }}</button>
+                  <button v-if="!store.directorLibrary.draft.readOnly" class="h3d-btn sm primary" :disabled="store.directorLibrary.saving || store.directorLibrary.inference" @click="actions.saveDirectorLibrarySkill">{{ store.directorLibrary.saving ? '保存中…' : '保存 Skill' }}</button>
                 </div>
               </div>
             </div>
@@ -3474,9 +4357,10 @@ var EditorPanel = defineComponent({
               <div v-if="store.skillBatch.lastError" class="h3d-mini" style="color:var(--h3d-danger);margin-top:3px">{{ store.skillBatch.lastError }}</div>
             </div>
             <div class="h3d-row" style="gap:6px">
-              <button class="h3d-btn" :disabled="store.skillBatch.active" @click="actions.generateSkill('current')" style="flex:1">🎬 生成当前</button>
-              <button v-if="!store.skillBatch.active" class="h3d-btn primary" @click="actions.generateSkill('all')" style="flex:1">🎬 生成全部 {{ store.scenes.length }} 场景</button>
-              <button v-else class="h3d-btn danger" @click="actions.stopSkillGeneration" style="flex:1">■ 生成后停止</button>
+              <button v-if="store.generationMode==='continue' && !store.continuation" class="h3d-btn primary" :disabled="store.storyPlanning || store.cardLoop.active || store.skillBatch.active || !!store.storyDraft" @click="actions.renderStory" style="flex:1">生成首段并接续</button>
+              <button v-else class="h3d-btn" :class="{primary:store.generationMode==='continue'}" :disabled="store.cardLoop.active || store.skillBatch.active" @click="actions.generateSkill('current')" style="flex:1">{{ store.generationMode==='continue' ? '续写下一段' : '🎬 生成当前' }}</button>
+              <button v-if="!store.skillBatch.active && !store.cardLoop.active && store.generationMode!=='continue'" class="h3d-btn primary" @click="actions.generateSkill('all')" style="flex:1">🎬 生成全部 {{ store.scenes.length }} 场景</button>
+              <button v-if="store.skillBatch.active" class="h3d-btn danger" @click="actions.stopSkillGeneration" style="flex:1">■ 生成后停止</button>
             </div>
           </div>
         </div>
@@ -3641,14 +4525,9 @@ app.registerExtension({
         console.log('[EagleH3Director] beforeRegisterNodeDef:', nodeData && nodeData.name);
         if (nodeData.name !== 'EagleH3DirectorNode') return;
 
-        var isReferenceFileDrag = function(e) {
-            var transfer = e && e.dataTransfer;
-            return !!transfer && (Array.from(transfer.types || []).indexOf('Files') >= 0 ||
-                !!(transfer.files && transfer.files.length));
-        };
         var previousDragOver = nodeType.prototype.onDragOver;
         nodeType.prototype.onDragOver = function(e) {
-            if (isReferenceFileDrag(e)) return true;
+            if (isReferenceDrag(e)) return true;
             return previousDragOver ? previousDragOver.apply(this, arguments) : false;
         };
         var previousDragDrop = nodeType.prototype.onDragDrop;
@@ -3771,25 +4650,7 @@ app.registerExtension({
                 var appInstance = createApp(H3DirectorApp, { node: node });
                 appInstance.mount(el);
                 this._vueApp = appInstance;
-                // Cover blank areas of the DOM widget as well as its explicit
-                // drop boxes. Internal text/card drags keep their own handlers.
-                var captureFileDrag = function(e) {
-                    if (!isReferenceFileDrag(e)) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    e.dataTransfer.dropEffect = 'copy';
-                };
-                var captureReferenceDrop = function(e) {
-                    if (node._h3ReceiveReferenceDrop) node._h3ReceiveReferenceDrop(e);
-                };
-                el.addEventListener('dragenter', captureFileDrag, true);
-                el.addEventListener('dragover', captureFileDrag, true);
-                el.addEventListener('drop', captureReferenceDrop, true);
-                node._h3ReleaseReferenceDrop = function() {
-                    el.removeEventListener('dragenter', captureFileDrag, true);
-                    el.removeEventListener('dragover', captureFileDrag, true);
-                    el.removeEventListener('drop', captureReferenceDrop, true);
-                };
+                node._h3ReleaseReferenceDrop = bindDirectorReferenceDrop(el, node);
                 console.log('[EagleH3Director] Vue mounted OK');
             } catch(e) {
                 el.replaceChildren();
@@ -3809,11 +4670,8 @@ app.registerExtension({
                         _h3Api.addEventListener('h3_director_skill_result', function(e) {
                             var data = (e && e.detail) ? e.detail : e;
                             if (!data) return;
-                            var nodes = (app.graph && app.graph.nodes) || [];
-                            var target = null;
-                            for (var ni = 0; ni < nodes.length; ni++) {
-                                if (String(nodes[ni].id) === String(data.node_id)) { target = nodes[ni]; break; }
-                            }
+                            var graph = app.graph;
+                            var target = graph && (graph.getNodeById?.(data.node_id) || graph.getNodeById?.(Number(data.node_id)));
                             if (target && target._h3ApplySkillResult) target._h3ApplySkillResult(data);
                         });
                     }
@@ -3882,6 +4740,9 @@ app.registerExtension({
             this._h3ReloadColumnLayout = null;
             this._h3ContextLoopPlanJson = null;
             this._h3FlushState = null;
+            this._h3ReceiveContinuationFrame = null;
+            this._h3AutoReturnEnabled = null;
+            this._h3IncludeContinuationVideo = null;
             this._h3SkillRequest = '';
             this._eagleSyncContextLoopBridges = null;
             if (onRemoved) onRemoved.apply(this, arguments);

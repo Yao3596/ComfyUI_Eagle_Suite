@@ -556,9 +556,9 @@ class ImageMaskEditorTests(unittest.TestCase):
                 prompt_id, submission["prompt"], submission["partial_execution_targets"]))
             self.assertTrue(valid, error)
             self.assertFalse(node_errors)
-            executor.execute(submission["prompt"], prompt_id, {}, execute_outputs=targets)
-            self.assertTrue(executor.success, executor.status_messages)
-            return executor.history_result["outputs"]["2"]["eagle_image_editor"][0]
+            run = executor.execute(submission["prompt"], prompt_id, {}, execute_outputs=targets) or executor
+            self.assertTrue(run.success, run.status_messages)
+            return run.history_result["outputs"]["2"]["eagle_image_editor"][0]
 
         with patch.dict(NODE_CLASS_MAPPINGS, registry):
             preview = execute('{"id":"preview-1","action":"preview"}', "test-preview")
@@ -968,9 +968,9 @@ class ImageMaskEditorTests(unittest.TestCase):
                 prompt_id, submission["prompt"], submission["partial_execution_targets"]))
             self.assertTrue(valid, error)
             self.assertFalse(node_errors)
-            executor.execute(submission["prompt"], prompt_id, {}, execute_outputs=targets)
-            self.assertTrue(executor.success, executor.status_messages)
-            return executor.history_result["outputs"]["3"]["eagle_image_editor"][0]
+            run = executor.execute(submission["prompt"], prompt_id, {}, execute_outputs=targets) or executor
+            self.assertTrue(run.success, run.status_messages)
+            return run.history_result["outputs"]["3"]["eagle_image_editor"][0]
 
         selection = torch.ones((1, 5, 9))
         with patch.dict(NODE_CLASS_MAPPINGS, registry), \

@@ -81,7 +81,9 @@ assert.match(danbooru, /onKeydown: deleteSelectedTags/);
 assert.match(danbooru, /event\.stopPropagation\(\); \/\/ ComfyUI must not delete the node itself/);
 assert.doesNotMatch(danbooru, /class: "dbs-root", onContextmenu: e =>/);
 assert.match(danbooru, /onContextmenu: e => \{ e\.preventDefault\(\); e\.stopPropagation\(\); openDetail\(post, e\)/);
-assert.match(danbooru, /onContextmenu: e => \{ e\.preventDefault\(\); e\.stopPropagation\(\); editingIndex/);
+assert.match(danbooru, /onContextmenu: e => \{ e\.preventDefault\(\); e\.stopPropagation\(\); showInspector\(item\)/);
+assert.match(danbooru, /function showInspector\(item\) \{\s*if \(item\) inspectedKey\.value = itemKey\(item\);\s*inspectorOpen\.value = true/,
+  'right-click must open the inspector for the clicked tag');
 assert.match(danbooru, /document\.addEventListener\("click", hideCtxMenu\)[\s\S]*?document\.removeEventListener\("click", hideCtxMenu\)/);
 assert.match(danbooru, /selected_tags: selectedOutputTags\.value[\s\S]*?widget\.value = JSON\.stringify/);
 assert.match(danbooru, /kind: raw\.kind \|\| defaults\.kind/);
@@ -101,7 +103,9 @@ assert.match(danbooru, /"identity", "appearance", "body", "face", "outfit"/);
 assert.match(danbooru, /title: "选择标签后按 Delete 删除；用途分类保存到工作流"/);
 assert.match(danbooru, /selected_tag_enrichment_request = request[\s\S]*?queueNodeTask\(app, props\.node\)/,
   'tag enrichment must queue only the Danbooru node and its ancestors');
-assert.match(danbooru, /async function togglePortFill\(\)[\s\S]*?saveEnrichmentState\(true\);[\s\S]*?queueNodeTask\(app, props\.node\)/,
+const startBackground = danbooru.match(/async function startBackground\([\s\S]*?\n    \}/)?.[0];
+assert.ok(startBackground, 'expected the continuous dictionary task handler');
+assert.match(startBackground, /payload\.library_background_request = request;[\s\S]*?widget\.value = JSON\.stringify\(payload\);[\s\S]*?await queueNodeTask\(app, props\.node\)/,
   'the first continuous dictionary batch must not queue unrelated sampler nodes');
 assert.match(danbooru, /await queueNodeTask\(app, props\.node\);[\s\S]*?delete current\.selected_tag_enrichment_request;[\s\S]*?widget\.value = JSON\.stringify\(current\)/,
   'accepted one-shot enrichment must not remain in a saved workflow after the queue snapshot');

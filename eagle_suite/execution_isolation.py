@@ -6,14 +6,26 @@ Explicit node tasks remain executable, including non-output director nodes.
 """
 
 import json
+import logging
+import re
 from collections import deque
 from copy import deepcopy
 from functools import lru_cache
+from uuid import UUID
 
 
 ANCHOR_CLASS_TYPE = "EagleExecutionAnchor"
 _HANDLER_ATTR = "_eagle_execution_isolation_handler"
 _WIDGET_TYPES = {"STRING", "INT", "FLOAT", "BOOLEAN", "COMBO"}
+_CARD_RENDER_META = "eagle_h3_card_render"
+_H3_DIRECTOR = "EagleH3DirectorNode"
+_H3_NATIVE_START = "EagleH3NativeLoopStartNode"
+_H3_NATIVE_END = "EagleH3NativeLoopEndNode"
+_CARD_RUN_NAME_BYTES = 120
+
+
+class _CardRenderError(ValueError):
+    """A marked render could not be queued safely."""
 
 
 class _ReviewPrompt(dict):
@@ -42,9 +54,18 @@ class EagleExecutionAnchor:
 
     @classmethod
     def INPUT_TYPES(cls):
-        return {"optional": {"value": (_AnyType("*"), {"forceInput": True})}}
+        return {"optional": {
+            "value": (_AnyType("*"), {"forceInput": True}),
+            "error": ("STRING",),
+        }}
 
-    def finish(self, value=None):
+    @classmethod
+    def VALIDATE_INPUTS(cls, error=""):
+        return error or True
+
+    def finish(self, value=None, error=""):
+        if error:
+            raise ValueError(error)
         if value is None:
             return {"ui": {"eagle_inactive_execution": [True]}, "result": ()}
         return ()
@@ -55,7 +76,7 @@ def _link(value):
             and isinstance(value[0], (str, int)) and isinstance(value[1], int))
 
 
-def _upstream_scope(prompt, roots):
+def _upstream_scope(prompt, roots, stop_at=()):
     scope = set()
     pending = list(roots)
     while pending:
@@ -63,8 +84,151 @@ def _upstream_scope(prompt, roots):
         if key in scope or key not in prompt:
             continue
         scope.add(key)
-        pending.extend(value[0] for value in prompt[key].get("inputs", {}).values() if _link(value))
+        if key not in stop_at:
+            pending.extend(value[0] for value in prompt[key].get("inputs", {}).values() if _link(value))
     return scope
+
+
+def _downstream_scope(prompt, roots):
+    followers = {key: set() for key in prompt}
+    for key, entry in prompt.items():
+        for value in entry.get("inputs", {}).values():
+            if _link(value) and value[0] in followers:
+                followers[value[0]].add(key)
+    scope = set()
+    pending = list(roots)
+    while pending:
+        key = pending.pop()
+        if key in scope:
+            continue
+        scope.add(key)
+        pending.extend(followers[key])
+    return scope
+
+
+def _card_render_markers(prompt):
+    return [
+        (key, meta[_CARD_RENDER_META]) for key, entry in prompt.items()
+        if isinstance(entry, dict)
+        and isinstance(meta := entry.get("_meta"), dict)
+        and _CARD_RENDER_META in meta
+    ]
+
+
+def _card_render_id(payload, prompt, markers):
+    if len(markers) != 1:
+        raise _CardRenderError("抽卡渲染每次只能指定一个 H3 导演台。")
+    director, marker = markers[0]
+    if prompt[director].get("class_type") != _H3_DIRECTOR:
+        raise _CardRenderError("抽卡渲染标记必须放在 H3 导演台。")
+    if not isinstance(marker, dict) or marker.keys() != {"id", "round"}:
+        raise _CardRenderError("抽卡渲染标记无效。")
+    prompt_id = marker["id"]
+    round_number = marker["round"]
+    if not isinstance(prompt_id, str) or type(round_number) is not int or round_number < 1:
+        raise _CardRenderError("抽卡渲染的队列 ID 或轮次无效。")
+    try:
+        canonical_id = str(UUID(prompt_id))
+    except ValueError:
+        canonical_id = None
+    if prompt_id != canonical_id:
+        raise _CardRenderError("抽卡渲染的队列 ID 无效。")
+    if payload.get("prompt_id") not in (None, prompt_id):
+        raise _CardRenderError("抽卡渲染的队列 ID 冲突。")
+    return director, prompt_id
+
+
+def _reject_card_render(payload, error):
+    # ComfyUI catches exceptions in on-prompt handlers and otherwise keeps the
+    # original graph. A validation error follows its ordinary HTTP 400 path.
+    target = "__eagle_card_render_invalid"
+    return {
+        **payload,
+        "prompt_id": None,
+        "prompt": {target: {
+            "class_type": ANCHOR_CLASS_TYPE,
+            "inputs": {"error": error},
+            "_meta": {"title": "H3 抽卡渲染"},
+        }},
+        "partial_execution_targets": [target],
+    }
+
+
+def _card_run_name(prefix, prompt_id, loop):
+    prefix = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", prefix).strip(" .") or "eagle_h3_director"
+    suffix = (f"-loop-{loop}" if loop else "") + f"-card-{prompt_id}"
+    available = _CARD_RUN_NAME_BYTES - len(suffix)
+    prefix = prefix.encode("utf-8")[:available].decode("utf-8", errors="ignore").rstrip(" .")
+    return prefix + suffix
+
+
+def _scope_card_render(prompt, director, prompt_id, requested, node_class):
+    if requested is not None and (
+        not isinstance(requested, list) or any(not isinstance(key, str) for key in requested)
+    ):
+        raise _CardRenderError("抽卡渲染的执行目标无效。")
+    if any(
+        not isinstance(entry, dict) or not isinstance(entry.get("class_type"), str)
+        or not isinstance(entry.get("inputs", {}), dict)
+        for entry in prompt.values()
+    ):
+        raise _CardRenderError("抽卡渲染的工作流节点格式无效。")
+    explicit = set(requested or [])
+    directors = {key for key, entry in prompt.items() if entry.get("class_type") == _H3_DIRECTOR}
+    starts = {key for key, entry in prompt.items() if entry.get("class_type") == _H3_NATIVE_START}
+    owned_starts = set()
+    for key in starts:
+        plan = prompt[key].get("inputs", {}).get("plan")
+        if not _link(plan):
+            continue
+        plan_directors = _upstream_scope(prompt, [plan[0]], directors) & directors
+        if plan_directors == {director}:
+            owned_starts.add(key)
+
+    ends = {}
+    for key, entry in prompt.items():
+        if entry.get("class_type") != _H3_NATIVE_END or (explicit and key not in explicit):
+            continue
+        flow = entry.get("inputs", {}).get("flow")
+        if _link(flow) and flow[0] in owned_starts:
+            ends[key] = flow[0]
+    if not ends:
+        raise _CardRenderError("抽卡渲染需要连接此导演台的原生循环开始和结束节点。")
+
+    selected_starts = set(ends.values())
+    downstream = _downstream_scope(prompt, selected_starts)
+    other_starts = starts - selected_starts
+    targets = []
+    scope = set()
+    for key, entry in prompt.items():
+        if (key not in downstream or (explicit and key not in explicit)
+                or not getattr(node_class(entry), "OUTPUT_NODE", False)):
+            continue
+        upstream = _upstream_scope(prompt, [key])
+        if upstream & other_starts:
+            continue
+        targets.append(key)
+        scope.update(upstream)
+    if not ends.keys() <= set(targets):
+        raise _CardRenderError("抽卡渲染关联了其他原生循环，无法隔离本轮。")
+
+    scoped_prompt = {key: entry for key, entry in prompt.items() if key in scope}
+    director_entry = scoped_prompt[director]
+    meta = {key: value for key, value in director_entry["_meta"].items() if key != _CARD_RENDER_META}
+    scoped_prompt[director] = {**director_entry, "_meta": meta}
+    default_prefix = director_entry.get("inputs", {}).get("LLM_HINT")
+    for index, key in enumerate(sorted(selected_starts), start=1):
+        entry = scoped_prompt[key]
+        inputs = entry.get("inputs", {})
+        prefix = inputs.get("run_name_override")
+        if not isinstance(prefix, str) or not prefix.strip():
+            prefix = default_prefix if isinstance(default_prefix, str) else ""
+        scoped_prompt[key] = {**entry, "inputs": {
+            **inputs,
+            "run_name_override": _card_run_name(prefix, prompt_id, index if len(selected_starts) > 1 else 0),
+            "resume_policy": "fail",
+        }}
+    return scoped_prompt, targets, set(ends)
 
 
 def _has_editor_request(entry):
@@ -81,6 +245,23 @@ def _has_editor_request(entry):
             and bool(request["id"].strip()) and request.get("action") in ("preview", "segment"))
 
 
+def _has_review_edit_request(entry):
+    return (entry.get("class_type") in {"EagleReviewGate", "EagleReviewGateEager", "EagleReviewGateEdit"}
+            and not entry.get("inputs", {}).get("确认令牌")
+            and isinstance(entry.get("inputs", {}).get("编辑请求"), str)
+            and bool(entry["inputs"]["编辑请求"].strip()))
+
+
+def _review_external_upscale(inputs):
+    try:
+        request = json.loads(inputs.get("编辑请求", ""))
+        recipe = request.get("editor", {}) if isinstance(request, dict) else {}
+        upscale = recipe.get("upscale", {}) if isinstance(recipe, dict) else {}
+        return isinstance(upscale, dict) and upscale.get("enabled") is True and upscale.get("source") == "external"
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _danbooru_background_control(entry):
     if entry.get("class_type") != "DanbooruVueSearchNode":
         return None
@@ -94,7 +275,7 @@ def _danbooru_background_control(entry):
     return request if isinstance(request, dict) else {}
 
 
-def make_prompt_filter(eagle_nodes, all_nodes=None):
+def make_prompt_filter(eagle_nodes, all_nodes=None, *, reserve_card_id=None):
     registry = all_nodes if all_nodes is not None else eagle_nodes
 
     def node_class(entry):
@@ -116,11 +297,15 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
                 ports.append(name)
         return tuple(ports)
 
-    def filter_prompt(payload):
-        prompt = payload.get("prompt")
-        if not isinstance(prompt, dict) or not prompt:
-            return payload
+    def apply_filter(payload, prompt, markers):
         requested = payload.get("partial_execution_targets")
+        card_id = None
+        card_ends = set()
+        if markers:
+            director, card_id = _card_render_id(payload, prompt, markers)
+            prompt, requested, card_ends = _scope_card_render(
+                prompt, director, card_id, requested, node_class,
+            )
         background_ids = [key for key, entry in prompt.items() if _danbooru_background_control(entry) is not None] \
             if "DanbooruVueSearchNode" in eagle_nodes else []
         if background_ids:
@@ -139,6 +324,17 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
                 if port:
                     kept[port] = inputs[port]
                 prompt[key] = {**entry, "inputs": kept}
+        review_edit_ids = [key for key, entry in prompt.items() if _has_review_edit_request(entry)] \
+            if "EagleReviewGateEdit" in eagle_nodes else []
+        if review_edit_ids:
+            prompt = dict(prompt)
+            for key in review_edit_ids:
+                entry = prompt[key]
+                original_inputs = entry.get("inputs", {})
+                keep_model = _review_external_upscale(original_inputs)
+                inputs = {name: value for name, value in original_inputs.items()
+                          if name == "编辑请求" or (name == "upscale_model" and keep_model)}
+                prompt[key] = {**entry, "class_type": "EagleReviewGateEdit", "inputs": inputs}
         editor_ids = [key for key, entry in prompt.items() if _has_editor_request(entry)] \
             if "EagleImageMaskEditor" in eagle_nodes else []
         director_ids = [
@@ -148,7 +344,9 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             and isinstance(request := entry.get("inputs", {}).get("skill_request"), str)
             and request.strip()
         ]
-        tool_ids = background_ids or editor_ids or director_ids
+        tool_ids = background_ids or review_edit_ids or editor_ids or director_ids
+        if card_id and tool_ids:
+            return _reject_card_render(payload, "抽卡渲染与当前导演台或编辑器生成请求冲突。")
         if tool_ids:
             # Keep node tools isolated even when a frontend drops partial targets.
             requested = [key for key in tool_ids if key in (requested or [])] or tool_ids
@@ -159,25 +357,14 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             gate_types = {"EagleReviewGate", "EagleReviewGateEager", "EagleReviewGateResume"}
             resume_ids = {key for key, entry in prompt.items()
                           if entry.get("class_type") in gate_types
-                          and entry.get("inputs", {}).get("需要确认", True)
                           and entry.get("inputs", {}).get("确认令牌")}
         if resume_ids:
+            if card_id:
+                return _reject_card_render(payload, "抽卡渲染与当前预览确认请求冲突。")
             # Some frontend queue wrappers discard partial-execution options.
             # Derive approval scope on the server, so an upstream PreviewImage
             # cannot become a second output root and rerun the sampler.
-            followers = {key: set() for key in prompt}
-            for key, entry in prompt.items():
-                for value in entry.get("inputs", {}).values():
-                    if _link(value) and value[0] in followers:
-                        followers[value[0]].add(key)
-            downstream = set()
-            pending = list(resume_ids)
-            while pending:
-                key = pending.pop()
-                if key in downstream:
-                    continue
-                downstream.add(key)
-                pending.extend(followers[key])
+            downstream = _downstream_scope(prompt, resume_ids)
             allowed = [key for key, entry in prompt.items()
                        if key in downstream and getattr(node_class(entry), "OUTPUT_NODE", False)]
             if requested is not None:
@@ -187,33 +374,51 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             for key in resume_ids:
                 entry = prompt[key]
                 inputs = {name: value for name, value in entry.get("inputs", {}).items()
-                          if name not in {"value", "对比图像"}}
+                          if name not in {"value", "对比图像", "颜色校准强度", "颜色校准方式",
+                                          "图像编辑设置", "编辑请求", "upscale_model"}}
                 prompt[key] = {**entry, "class_type": "EagleReviewGateResume", "inputs": inputs}
-        omitted_reference = False
-        if "EagleReviewGate" in eagle_nodes and "EagleImageMaskEditor" in registry:
+        pruned_review_inputs = False
+        if "EagleReviewGate" in eagle_nodes:
             for key, entry in tuple(prompt.items()):
-                if entry.get("class_type") != "EagleReviewGate":
+                if entry.get("class_type") not in {"EagleReviewGate", "EagleReviewGateEager"}:
                     continue
                 inputs = entry.get("inputs", {})
-                reference = inputs.get("对比图像")
-                if not _link(reference):
-                    continue
-                source = prompt.get(reference[0], {})
-                source_inputs = source.get("inputs", {})
-                if (source.get("class_type") == "EagleImageMaskEditor"
-                        and not (source_inputs.get("image") or _link(source_inputs.get("image_input")))):
-                    # An empty editor blocks its own consumers. The reference
-                    # is optional, so let the main result reach the gate alone.
-                    if not omitted_reference:
+                try:
+                    recipe = json.loads(inputs.get("图像编辑设置") or "{}")
+                    upscale = recipe.get("upscale", {}) if isinstance(recipe, dict) else {}
+                    keep_model = (isinstance(upscale, dict) and upscale.get("enabled") is True
+                                  and upscale.get("source") == "external")
+                except (TypeError, ValueError, RecursionError):
+                    keep_model = False
+                if not keep_model and "upscale_model" in inputs:
+                    if not pruned_review_inputs:
                         prompt = dict(prompt)
-                        omitted_reference = True
-                    trimmed = dict(inputs)
-                    trimmed.pop("对比图像")
+                        pruned_review_inputs = True
+                    inputs = {name: value for name, value in inputs.items() if name != "upscale_model"}
+                    entry = {**entry, "inputs": inputs}
+                    prompt[key] = entry
+                reference = inputs.get("对比图像")
+                no_reference = reference is None
+                if _link(reference) and "EagleImageMaskEditor" in registry:
+                    source = prompt.get(reference[0], {})
+                    source_inputs = source.get("inputs", {})
+                    no_reference = (source.get("class_type") == "EagleImageMaskEditor"
+                                    and not (source_inputs.get("image") or _link(source_inputs.get("image_input"))))
+                if no_reference and any(name in inputs for name in {"对比图像", "颜色校准强度", "颜色校准方式"}):
+                    # Without a loaded reference, neither input participates in
+                    # execution or pre-validation of the remaining preview.
+                    if not pruned_review_inputs:
+                        prompt = dict(prompt)
+                        pruned_review_inputs = True
+                    trimmed = {name: value for name, value in inputs.items()
+                               if name not in {"对比图像", "颜色校准强度", "颜色校准方式"}}
                     prompt[key] = {**entry, "inputs": trimmed}
         eagle_ids = {key for key, entry in prompt.items()
                      if entry.get("class_type") in eagle_nodes
                      and entry.get("class_type") != ANCHOR_CLASS_TYPE}
         if not eagle_ids:
+            if card_id:
+                return _reject_card_render(payload, "抽卡渲染的 H3 节点未注册。")
             return payload
         explicit = set(requested or [])
         parents = {key: set() for key in prompt}
@@ -253,6 +458,11 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
                     pending.append(parent)
 
         remaining = {key: entry for key, entry in prompt.items() if key not in skipped}
+        if review_edit_ids and not set(review_edit_ids).issubset(remaining):
+            target = "__eagle_review_edit_invalid"
+            return {**payload, "prompt": {target: {"class_type": ANCHOR_CLASS_TYPE,
+                "inputs": {"error": "图像编辑所需的超分模型依赖不完整，请检查连线。"},
+                "_meta": {"title": "预览图像编辑"}}}, "partial_execution_targets": [target]}
         eager_gate_count = 0
         if "EagleReviewGateEager" in eagle_nodes:
             for key, entry in tuple(remaining.items()):
@@ -264,6 +474,11 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
                     remaining[key] = {**entry, "class_type": "EagleReviewGateEager"}
                     eager_gate_count += 1
         targets = [key for key in (requested or []) if key in remaining]
+        if card_id:
+            if not card_ends <= set(targets):
+                return _reject_card_render(payload, "抽卡渲染的原生循环缺少必要连线。")
+            if reserve_card_id is not None and not reserve_card_id(card_id):
+                return _reject_card_render(payload, "抽卡渲染的队列 ID 已存在或冲突。")
         anchor_count = 0
 
         def add_anchor(value=None):
@@ -299,9 +514,50 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             scope = _upstream_scope(remaining, targets)
             remaining = {key: entry for key, entry in remaining.items() if key in scope}
 
-        if not (skipped or anchor_count or eager_gate_count or resume_ids or tool_ids or omitted_reference):
+        # Only TE's skill input needs a dict. Inline the library's selected
+        # Markdown on this edge, leaving the workflow and text fan-out intact.
+        # Index 2 was the dedicated output in older API-format prompts.
+        adapted_skill = False
+        library = eagle_nodes.get("EagleDirectorSkillNode")
+        if library is not None:
+            inline_skills = {}
+            for key, entry in remaining.items():
+                if entry.get("class_type") not in ("QwenTE_ImageInfer", "QwenTE_MultiTurnChat"):
+                    continue
+                inputs = entry.get("inputs", {})
+                link = inputs.get("skill加载器")
+                if not _link(link) or link[1] not in (1, 2):
+                    continue
+                source = remaining.get(link[0], {})
+                if source.get("class_type") != "EagleDirectorSkillNode":
+                    continue
+                text = source.get("inputs", {}).get("director_skill", "")
+                if not isinstance(text, str):
+                    continue  # Never interpret an unresolved input link as Markdown.
+                if link[0] not in inline_skills:
+                    inline_skills[link[0]] = library.inline_skill(text)
+                adapted = dict(inputs)
+                if inline_skills[link[0]] is None:
+                    adapted.pop("skill加载器")
+                else:
+                    adapted["skill加载器"] = inline_skills[link[0]]
+                remaining[key] = {**entry, "inputs": adapted}
+                adapted_skill = True
+
+        if not (card_id or skipped or anchor_count or eager_gate_count or resume_ids or tool_ids
+                or pruned_review_inputs or adapted_skill):
             return payload
         result = {**payload, "prompt": remaining}
+        if card_id:
+            result["prompt_id"] = card_id
+        if not editor_ids and len(director_ids) == 1 and not payload.get("prompt_id"):
+            try:
+                request = json.loads(prompt[director_ids[0]]["inputs"]["skill_request"])
+                execution_id = request.get("executionId", "") if isinstance(request, dict) else ""
+                if isinstance(execution_id, str) and str(UUID(execution_id)) == execution_id:
+                    result["prompt_id"] = execution_id
+            except (ValueError, RecursionError):
+                pass
         if resume_ids:
             lookup = getattr(eagle_nodes["EagleReviewGateResume"], "pending_metadata", None)
             if lookup is not None:
@@ -326,6 +582,21 @@ def make_prompt_filter(eagle_nodes, all_nodes=None):
             result["partial_execution_targets"] = targets
         return result
 
+    def filter_prompt(payload):
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, dict) or not prompt:
+            return payload
+        markers = _card_render_markers(prompt)
+        if not markers:
+            return apply_filter(payload, prompt, markers)
+        try:
+            return apply_filter(payload, prompt, markers)
+        except _CardRenderError as error:
+            return _reject_card_render(payload, str(error))
+        except Exception as error:
+            logging.getLogger(__name__).error("H3 card render preparation failed (%s)", type(error).__name__)
+            return _reject_card_render(payload, "无法准备 H3 抽卡渲染。")
+
     return filter_prompt
 
 
@@ -336,7 +607,26 @@ def register_prompt_filter(server, eagle_nodes, all_nodes=None):
     handlers = getattr(server, "on_prompt_handlers", [])
     if previous in handlers:
         handlers.remove(previous)
-    run_filter = make_prompt_filter(eagle_nodes, all_nodes)
+    recent_card_ids = deque(maxlen=1024)
+
+    def reserve_card_id(prompt_id):
+        if prompt_id in recent_card_ids:
+            return False
+        queue = getattr(server, "prompt_queue", None)
+        current = getattr(queue, "get_current_queue_volatile", None)
+        if not callable(current):
+            current = getattr(queue, "get_current_queue", None)
+        if callable(current) and any(
+            item[1] == prompt_id for group in current() for item in group
+        ):
+            return False
+        history = getattr(queue, "get_history", None)
+        if callable(history) and prompt_id in history(prompt_id=prompt_id):
+            return False
+        recent_card_ids.append(prompt_id)
+        return True
+
+    run_filter = make_prompt_filter(eagle_nodes, all_nodes, reserve_card_id=reserve_card_id)
 
     def handler(payload):
         result = run_filter(payload)

@@ -6,6 +6,7 @@
   <title>Eagle · 姿势工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./pose.css">
+  <script type="importmap">{"imports": {"./local-fbx.js": "/extensions/ComfyUI_Eagle_Suite/lib/eagle-pose-fbx.mjs?v=9d455c5c5ad0", "eagle-pose-three": "./vendor/three.module.js"}}</script>
   <script type="module" src="./pose.js"></script>
 </head>
 <body>
@@ -21,15 +22,16 @@
       </div>
       <span class="action-divider" aria-hidden="true"></span>
       <button type="button" class="button" data-action="reset">重置姿势</button>
-      <button type="button" class="button" data-action="import-pose">导入姿势</button>
+      <button type="button" class="button" data-action="import-pose" title="导入 Eagle 姿势、OpenPose 或光照 JSON">导入姿势</button>
       <input type="file" id="pose-file" accept=".json,application/json" hidden>
       <button type="button" class="button primary" data-action="outputs">查看输出</button>
       <button type="button" class="button primary" data-action="apply-node" hidden disabled>应用到节点</button>
+      <button type="button" class="button" data-action="close-window" title="退出大窗（Esc）" aria-label="关闭大窗" hidden>✕ 关闭</button>
     </div>
   </header>
 
   <main class="pose-workspace">
-    <aside class="pose-panel rig-panel" aria-labelledby="rig-heading">
+    <aside id="rig-panel" class="pose-panel rig-panel" aria-labelledby="rig-heading">
       <div class="panel-title"><h2 id="rig-heading">骨骼</h2><span class="muted" id="rig-count"></span></div>
       <div class="panel-section rig-settings">
         <label class="field"><span>模型</span>
@@ -38,11 +40,26 @@
             <option value="quaternius">角色白模</option>
             <option value="segments">分段白模</option>
             <option value="linked-mesh" hidden>连线角色网格</option>
+            <optgroup id="fbx-model-options" label="本地导入 · FBX" hidden></optgroup>
             <optgroup id="local-model-options" label="本机模型" hidden></optgroup>
           </select>
         </label>
         <p class="panel-note model-source" id="model-source"></p>
-        <button type="button" class="button compact" data-action="read-model" hidden disabled>读取连线网格</button>
+        <label class="field" id="preview-quality-field" hidden title="自动模式下拖动时使用轻量网格，停止后逐步恢复精细网格。导出始终使用完整网格。">
+          <span>预览精度</span>
+          <select id="preview-quality">
+            <option value="auto">自动 · 拖动时简化</option>
+            <option value="high">精细 · 完整网格</option>
+            <option value="standard">标准</option>
+            <option value="light">轻量</option>
+          </select>
+        </label>
+        <div class="model-inputs">
+          <button type="button" class="button compact" data-action="import-fbx" disabled title="导入带人形骨架与蒙皮的 FBX（不超过 128 MB）。原文件仅保存在这个浏览器中，也可拖入视口。">导入 FBX</button>
+          <input type="file" id="fbx-file" accept=".fbx" hidden>
+          <button type="button" class="button compact" data-action="read-model" hidden disabled>读取连线网格</button>
+        </div>
+        <p class="panel-note" id="fbx-status" role="status" hidden></p>
         <p class="panel-note" id="linked-model-status" role="status" hidden></p>
         <div id="human-model-recovery" hidden>
           <p class="panel-note" id="human-model-error" role="status"></p>
@@ -198,8 +215,13 @@
           </div>
         </div>
       </div>
-      <div id="rig-tree" class="rig-tree" aria-label="骨骼层级" data-requires-rig></div>
+      <div id="rig-tree" class="rig-tree" aria-label="整体控制与骨骼层级"></div>
     </aside>
+
+    <div class="panel-divider" data-panel="left">
+      <div class="panel-grip" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="rig-panel" aria-label="骨骼面板宽度" title="拖动或按左右键调宽，双击恢复默认宽度"></div>
+      <button type="button" class="panel-toggle" aria-controls="rig-panel" aria-expanded="true" aria-label="收起骨骼面板"><span>骨骼面板</span></button>
+    </div>
 
     <section class="pose-editor" aria-labelledby="viewport-title">
       <div class="editor-heading">
@@ -208,7 +230,7 @@
           <button type="button" class="button viewport-icon-button" data-action="frame" aria-label="适应视图" title="适应视图，让模型完整显示">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 4H4v4m12-4h4v4M8 20H4v-4m12 4h4v-4"/><rect x="8" y="8" width="8" height="8" rx="1.2"/></svg>
           </button>
-          <button type="button" class="button viewport-icon-button" data-action="fullscreen" aria-label="全窗口" title="全窗口" aria-pressed="false">
+          <button type="button" class="button viewport-icon-button" data-action="fullscreen" aria-label="大窗预览" title="大窗预览" aria-pressed="false">
             <svg class="window-enter-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5M4 4l5 5m11-5-5 5M4 20l5-5m11 5-5-5"/></svg>
             <svg class="window-exit-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9h5V4m6 0v5h5M9 20v-5H4m11 5v-5h5M4 4l5 5m11-5-5 5M4 20l5-5m11 5-5-5"/></svg>
           </button>
@@ -233,7 +255,7 @@
           </button>
         </div>
         <div class="toolbar-group toolbar-guides" role="group" aria-label="视图辅助">
-          <button type="button" class="tool-button viewport-icon-button" data-guide="skeleton" aria-label="骨骼" title="显示或隐藏骨骼" aria-pressed="true">
+          <button type="button" class="tool-button viewport-icon-button" data-guide="skeleton" aria-label="骨骼" title="显示或隐藏骨骼，可在属性面板调节样式和大小" aria-pressed="true">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="4.5" r="2"/><circle cx="12" cy="14" r="1.5"/><path d="M12 6.5v6m-7.5 2L7 10l5-1 5 1 2.5 4.5M12 15.5l-4 2-1.5 4m5.5-6 4 2 1.5 4"/></svg>
           </button>
           <button type="button" class="tool-button viewport-icon-button" data-guide="light" aria-label="灯位标记" title="显示或隐藏灯位标记" aria-pressed="false">
@@ -250,7 +272,10 @@
       <div id="viewport" class="viewport-frame">
         <canvas id="pose-canvas" class="pose-canvas" tabindex="0" aria-label="可交互的 3D 姿势画布，拖入图片以识别姿势"></canvas>
         <div id="camera-output-frame" class="camera-output-frame" aria-hidden="true" hidden></div>
-        <div class="viewport-overlay"><span id="view-status" class="viewport-badge">自由视角</span></div>
+        <div class="viewport-overlay">
+          <span id="view-status" class="viewport-badge">自由视角</span>
+          <span id="ground-contact" class="viewport-badge" role="status" hidden></span>
+        </div>
         <section id="viewport-reference-card" class="viewport-reference-card" aria-label="悬浮参考图">
           <button type="button" id="viewport-reference-pick" class="viewport-reference-pick" aria-label="选择或替换参考图" title="点击选择或拖入参考图">
             <span id="viewport-reference-empty">拖图作参考</span>
@@ -269,32 +294,95 @@
         <button type="button" class="button compact" data-action="commit-motion">应用当前帧</button>
         <button type="button" class="button compact" data-action="close-motion">关闭播放</button>
       </div>
+      <section id="key-timeline" class="motion-controls key-timeline" aria-label="关键帧时间轴" hidden>
+        <div class="key-tools">
+          <button type="button" class="button compact" id="key-prev" title="上一个关键帧" aria-label="上一个关键帧">◀◆</button>
+          <button type="button" class="button compact" id="key-play" aria-pressed="false">播放</button>
+          <button type="button" class="button compact" id="key-next" title="下一个关键帧" aria-label="下一个关键帧">◆▶</button>
+          <button type="button" class="button compact primary" id="key-save" title="记录当前姿态、镜头和灯光（K）">插入 K 帧</button>
+          <button type="button" class="button compact" id="key-delete" title="删除当前关键帧">删除</button>
+          <label><input type="number" id="key-duration" aria-label="时长（秒）" min="1" max="60" value="5"> 秒</label>
+          <label><input type="number" id="key-fps" aria-label="帧率" min="1" max="60" value="30"> fps</label>
+        </div>
+        <div class="key-track">
+          <input id="key-scrub" type="range" aria-label="时间轴帧" min="0" max="150" step="1" value="0">
+          <div id="key-marks" aria-label="已记录的关键帧"></div>
+        </div>
+        <label class="key-position"><input type="number" id="key-frame" aria-label="当前帧" value="0" min="0" max="150"><output id="key-time"></output></label>
+      </section>
       <div class="viewport-footer">
+        <button type="button" id="key-toggle" class="button compact" aria-controls="key-timeline" aria-expanded="false" title="展开关键帧时间轴，按 K 记录当前帧">◇ K 帧</button>
         <span class="viewport-tip">E 移动 · R 旋转 · Alt+左键环绕 · Alt+中键平移 · 滚轮缩放</span>
         <div class="axis-key" aria-label="坐标轴颜色"><span data-axis-key="x">X</span><span data-axis-key="y">Y</span><span data-axis-key="z">Z</span></div>
       </div>
     </section>
 
-    <aside class="pose-panel inspector-panel" aria-labelledby="inspector-title">
+    <div class="panel-divider" data-panel="right">
+      <div class="panel-grip" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="inspector-panel" aria-label="属性面板宽度" title="拖动或按左右键调宽，双击恢复默认宽度"></div>
+      <button type="button" class="panel-toggle" aria-controls="inspector-panel" aria-expanded="true" aria-label="收起属性面板"><span>属性面板</span></button>
+    </div>
+
+    <aside id="inspector-panel" class="pose-panel inspector-panel" aria-labelledby="inspector-title">
       <div class="panel-title"><h2 id="inspector-title">属性面板</h2></div>
-      <section class="panel-section" aria-labelledby="joint-heading" data-requires-rig>
+      <section class="panel-section" aria-labelledby="joint-heading">
         <div class="section-heading"><h3 id="joint-heading">当前关节</h3></div>
         <div class="selection-card">
           <strong id="joint-title">未选择关节</strong>
           <small id="joint-breadcrumb"></small>
         </div>
-        <details id="finger-editor" class="pose-details finger-editor">
+        <details id="finger-editor" class="pose-details finger-editor" data-requires-rig>
           <summary>手指关节</summary>
           <div class="finger-editor-toolbar" role="group" aria-label="手部选择">
             <button type="button" class="button compact" data-hand-side="left" aria-pressed="true">左手</button>
             <button type="button" class="button compact" data-hand-side="right" aria-pressed="false">右手</button>
             <button type="button" class="button compact" id="frame-hand">聚焦手部</button>
           </div>
+          <div id="hand-curls">
+            <div class="hand-presets" role="group" aria-label="当前手型">
+              <button type="button" class="button compact" data-hand-pose="open" title="伸直并分开五指">张开</button>
+              <button type="button" class="button compact" data-hand-pose="relax" title="五指自然微弯">放松</button>
+              <button type="button" class="button compact" data-hand-pose="fist" title="向掌心收拢手指">握拳</button>
+              <button type="button" class="button compact" data-hand-pose="reset" title="仅还原当前手的指节和虎口">归零</button>
+            </div>
+            <button type="button" class="button compact" id="hand-more-toggle" aria-expanded="false" aria-controls="hand-more">更多手势</button>
+            <div id="hand-more" hidden>
+              <div class="hand-presets" role="group" aria-label="指势">
+                <span>指势</span>
+                <button type="button" class="button compact" data-hand-pose="flat" title="四指伸直靠拢">并指</button>
+                <button type="button" class="button compact" data-hand-pose="point" title="伸出食指指向前方">指向</button>
+                <button type="button" class="button compact" data-hand-pose="three" title="伸出三根手指">三指</button>
+              </div>
+              <div class="hand-presets" role="group" aria-label="交流">
+                <span>交流</span>
+                <button type="button" class="button compact" data-hand-pose="like" title="握拳并伸出拇指">点赞</button>
+                <button type="button" class="button compact" data-hand-pose="call" title="伸出拇指和小指">电话</button>
+                <button type="button" class="button compact" data-hand-pose="ok" title="拇指和食指围成圈">OK</button>
+              </div>
+              <div class="hand-presets" role="group" aria-label="拍照">
+                <span>拍照</span>
+                <button type="button" class="button compact" data-hand-pose="peace" title="食指和中指分成 V 形">剪刀手</button>
+                <button type="button" class="button compact" data-hand-pose="heart" title="拇指和食指交叠比心">指尖心</button>
+                <button type="button" class="button compact" data-hand-pose="orchid" title="拇指与中指相靠，其他手指舒展">兰花指</button>
+              </div>
+              <div class="hand-presets" role="group" aria-label="抓握">
+                <span>抓握</span>
+                <button type="button" class="button compact" data-hand-pose="pinch" title="拇指与食指指尖轻捏">轻捏</button>
+                <button type="button" class="button compact" data-hand-pose="claw" title="五指张开并勾起">爪形</button>
+                <button type="button" class="button compact" data-hand-pose="cup" title="手指弯成托物的弧形">虚托</button>
+              </div>
+            </div>
+            <label class="curl-row"><span>整手弯曲</span><input id="hand-curl" type="range" min="0" max="100" step="1"><output for="hand-curl"></output></label>
+            <div id="thumb-closure-row" hidden>
+              <label class="curl-row"><span>虎口并拢</span><input id="thumb-closure" type="range" min="-100" max="100" step="1" value="0" aria-describedby="thumb-closure-hint"><output for="thumb-closure">0%</output></label>
+              <p class="panel-note" id="thumb-closure-hint">负值外展，0 为原位，正值内收</p>
+            </div>
+          </div>
           <div id="finger-grid"></div>
+          <label class="curl-row" id="joint-curl-row" hidden><span></span><input id="joint-curl" type="range" min="-15" max="100" step="1"><output for="joint-curl"></output></label>
           <p id="finger-status" class="panel-note" role="status"></p>
         </details>
       </section>
-      <section class="panel-section" aria-labelledby="rotation-heading" data-requires-rig>
+      <section class="panel-section" aria-labelledby="rotation-heading">
         <div class="section-heading">
           <h3 id="rotation-heading">局部旋转</h3>
           <button type="button" class="button compact" data-action="reset-joint">归零</button>
@@ -316,8 +404,30 @@
             <div class="angle-value"><input type="number" data-axis-value="z" min="-180" max="180" step="1" value="0" aria-label="Z 轴角度数值"><span aria-hidden="true">°</span></div>
           </div>
         </div>
-        <p class="panel-note">角度以父骨骼为基准</p>
-        <button type="button" class="button compact mirror-button" data-action="mirror">镜像姿势</button>
+        <label class="setting-range"><span>旋转轴大小</span><input type="range" data-setting="gizmoScale" min=".5" max="2.5" step=".05"><output></output></label>
+        <div class="skeleton-controls" data-requires-rig>
+          <div class="skeleton-styles" role="group" aria-label="骨架样式">
+            <button type="button" class="button compact" data-skeleton-style="diamond" aria-pressed="true" title="显示菱锥骨段和关节点">
+              <svg viewBox="0 0 20 16" aria-hidden="true"><path d="M2 8 8 4 18 8 8 12Z M8 4v8 M2 8h16"/></svg>菱锥
+            </button>
+            <button type="button" class="button compact" data-skeleton-style="line" aria-pressed="false" title="显示细线骨段和关节点">
+              <svg viewBox="0 0 20 16" aria-hidden="true"><path d="m5 11 10-6"/><circle cx="3" cy="12" r="2"/><circle cx="17" cy="4" r="2"/></svg>细线
+            </button>
+            <button type="button" class="button compact" data-skeleton-style="points" aria-pressed="false" title="只显示关节点，隐藏骨段">
+              <svg viewBox="0 0 20 16" aria-hidden="true"><circle cx="3" cy="12" r="2"/><circle cx="10" cy="5" r="2"/><circle cx="17" cy="8" r="2"/></svg>关节点
+            </button>
+          </div>
+          <label class="setting-range" title="只影响编辑视图，保持关节点击范围"><span>骨架大小</span><input type="range" data-setting="skeletonScale" min=".35" max="1.25" value=".65" step=".05"><output>65%</output></label>
+        </div>
+        <p id="angle-hint" class="panel-note">角度以父骨骼为基准</p>
+        <p id="move-hint" class="panel-note">按 E 沿世界坐标轴移动骨盆、躯干或四肢控制点。</p>
+        <div class="axis-positions" id="axis-positions" hidden>
+          <label class="field"><span>X</span><input type="number" min="-20" max="20" step=".01" data-move-axis="x" aria-label="世界坐标 X"></label>
+          <label class="field"><span>Y</span><input type="number" min="-20" max="20" step=".01" data-move-axis="y" aria-label="世界坐标 Y"></label>
+          <label class="field"><span>Z</span><input type="number" min="-20" max="20" step=".01" data-move-axis="z" aria-label="世界坐标 Z"></label>
+        </div>
+        <button type="button" class="button compact" data-action="reset-offset" hidden>还原此关节位移</button>
+        <button type="button" class="button compact mirror-button" data-action="mirror" data-requires-rig>镜像姿势</button>
       </section>
       <section class="panel-section" data-requires-rig>
         <details class="pose-details" open>
@@ -330,14 +440,11 @@
               <button type="button" class="button compact" data-action="ground-feet">双脚落地</button>
             </div>
             <p id="pin-hint" class="panel-note">可先锁脚，再移动骨盆或角色。</p>
-            <label class="joint-limit-toggle"><input type="checkbox" id="joint-limits">关节限位</label>
-            <p id="move-hint" class="panel-note">按 E 沿世界坐标轴移动骨盆、躯干或四肢控制点。</p>
-            <div class="axis-positions" id="axis-positions" hidden>
-              <label class="field"><span>X</span><input type="number" min="-20" max="20" step=".01" data-move-axis="x" aria-label="世界坐标 X"></label>
-              <label class="field"><span>Y</span><input type="number" min="-20" max="20" step=".01" data-move-axis="y" aria-label="世界坐标 Y"></label>
-              <label class="field"><span>Z</span><input type="number" min="-20" max="20" step=".01" data-move-axis="z" aria-label="世界坐标 Z"></label>
-            </div>
-            <button type="button" class="button compact" data-action="reset-offset" hidden>还原此关节位移</button>
+            <label class="joint-limit-toggle" title="移动整个人物，让最低的可见表面贴地。需要腾空时请关闭。">
+              <input type="checkbox" id="ground-snap" aria-describedby="ground-contact">地面吸附
+            </label>
+            <label class="joint-limit-toggle"><input type="checkbox" id="joint-limits" checked>关节限位</label>
+            <label class="joint-limit-toggle" title="拖动手腕时，尽量让手掌和手指停在躯干表面"><input type="checkbox" id="hand-contact" checked>手腕拖动防穿模（躯干）</label>
           </div>
         </details>
       </section>
@@ -353,7 +460,58 @@
               <button type="button" class="button compact" data-action="remove-shot" disabled>删除</button>
               <button type="button" class="button compact" data-action="open-batch" disabled>批量导出</button>
             </div>
-            <label class="setting-range"><span>视野角</span><input type="range" data-setting="fov" min="20" max="85" step="1"><output></output></label>
+            <div class="lens-controls">
+              <div class="lens-heading"><h3 id="lens-heading">镜头预设</h3><span>选择后自动取景</span></div>
+              <div class="lens-presets" role="group" aria-labelledby="lens-heading">
+                <button type="button" class="button compact" data-lens-preset="standard" title="50 mm · 水平取景，关闭鱼眼和景深">标准</button>
+                <button type="button" class="button compact" data-lens-preset="wide" title="24 mm · 广角透视">广角</button>
+                <button type="button" class="button compact" data-lens-preset="telephoto" title="135 mm · f/2.8 · 开启景深">长焦</button>
+                <button type="button" class="button compact" data-lens-preset="portrait" title="85 mm · f/1.8 · 开启景深">人像</button>
+                <button type="button" class="button compact" data-lens-preset="dutch" title="35 mm · 画面倾斜 20°">荷兰角</button>
+                <button type="button" class="button compact" data-lens-preset="fisheye" title="12 mm · 鱼眼强度 100%">鱼眼</button>
+                <button type="button" class="button compact" data-lens-preset="low" title="28 mm · 低机位仰拍 22°">仰拍</button>
+                <button type="button" class="button compact" data-lens-preset="high" title="35 mm · 高机位俯拍 35°">俯拍</button>
+                <button type="button" class="button compact" data-lens-preset="overhead" title="28 mm · 近垂直俯拍 85°">顶拍</button>
+              </div>
+              <div class="setting-range lens-range">
+                <label for="lens-focalLength" title="按画幅高度 24 mm 换算，焦距越长，视野越窄">焦距</label>
+                <input type="range" id="lens-focalLength" data-setting="focalLength" min="7.6" max="137.2" step=".1">
+                <span class="lens-value"><input type="number" data-lens-value="focalLength" aria-label="焦距（毫米）">mm</span>
+              </div>
+              <div class="setting-range lens-range">
+                <label for="lens-fov" title="画面垂直视野角，与焦距联动">视野角</label>
+                <input type="range" id="lens-fov" data-setting="fov" min="10" max="115" step=".1">
+                <span class="lens-value"><input type="number" data-lens-value="fov" aria-label="垂直视野角（度）">°</span>
+              </div>
+              <div class="setting-range lens-range">
+                <label for="lens-roll" title="绕视轴旋转，0° 恢复水平">画面倾斜</label>
+                <input type="range" id="lens-roll" data-setting="roll" min="-180" max="180" step=".1">
+                <span class="lens-value"><input type="number" data-lens-value="roll" aria-label="画面倾斜（度）">°</span>
+              </div>
+              <div class="setting-range lens-range">
+                <label for="lens-fisheye" title="数值越大，画面边缘的直线弯曲越明显">鱼眼强度</label>
+                <input type="range" id="lens-fisheye" data-setting="fisheye" min="0" max="100" step="1">
+                <span class="lens-value"><input type="number" data-lens-value="fisheye" aria-label="鱼眼强度（百分比）">%</span>
+              </div>
+              <p class="panel-note">焦距与垂直视角联动。鱼眼使画面边缘弯曲。</p>
+              <div class="lens-heading">
+                <label class="joint-limit-toggle"><input type="checkbox" id="depth-of-field" aria-controls="lens-focus-settings">景深</label>
+                <button type="button" class="button compact" data-action="focus-target" title="将对焦距离设为摄像机到当前观察目标的距离" hidden>对焦至目标</button>
+              </div>
+              <div id="lens-focus-settings" hidden>
+                <div class="setting-range lens-range">
+                  <label for="lens-aperture" title="光圈值越小，焦外越模糊">光圈</label>
+                  <input type="range" id="lens-aperture" data-setting="aperture" min="1" max="22" step=".1">
+                  <span class="lens-value f-number">f/<input type="number" data-lens-value="aperture" aria-label="光圈值"></span>
+                </div>
+                <div class="setting-range lens-range">
+                  <label for="lens-focusDistance" title="从摄像机到清晰平面的距离">对焦距离</label>
+                  <input type="range" id="lens-focusDistance" data-setting="focusDistance" min=".1" max="30" step=".01">
+                  <span class="lens-value"><input type="number" data-lens-value="focusDistance" aria-label="对焦距离（米）">m</span>
+                </div>
+                <p class="panel-note">光圈值越小，焦外越模糊。景深仅影响预览和白模图。</p>
+              </div>
+            </div>
             <div class="output-dimensions" role="group" aria-label="输出画框尺寸">
               <label class="field"><span>输出宽度（px）</span><input id="output-width" type="number" min="64" max="4096" step="1" value="768"></label>
               <button type="button" id="output-ratio-lock" class="button output-ratio-lock" aria-pressed="false" aria-label="锁定输出宽高比例" title="锁定输出宽高比例">
@@ -417,6 +575,7 @@
           <option value="sam3d">SAM 3D Body · 三维骨骼</option>
           <option value="wholebody">WholeBody · 二维全身关键点</option>
         </select></label>
+        <label class="joint-limit-toggle" title="按图像亮度估算，保留原有灯距、颜色和强度"><input type="checkbox" id="estimate-light">同时估算并应用主光方向</label>
         <div class="reference-actions">
           <button type="button" class="button compact" data-action="pick-image">选择识别图</button>
           <button type="button" class="button compact" data-action="detect" disabled>估计姿势</button>
@@ -437,6 +596,9 @@
         <button type="button" class="tool-button" data-output="depth" aria-pressed="false">深度图</button>
         <button type="button" class="tool-button" data-output="pose" aria-pressed="false">姿态图</button>
         <button type="button" class="tool-button" data-output="json" aria-pressed="false">Eagle JSON</button>
+        <button type="button" class="tool-button" data-output="lighting" aria-pressed="false">光照 JSON</button>
+        <button type="button" class="tool-button" data-output="moss" aria-pressed="false">MOSS JSON</button>
+        <button type="button" class="tool-button" data-output="universal" aria-pressed="false">通用 JSON</button>
         <button type="button" class="tool-button" data-output="openpose" aria-pressed="false">OpenPose JSON</button>
         <button type="button" class="tool-button" data-output="openpose25" aria-pressed="false">BODY_25 JSON</button>
       </div>
@@ -464,7 +626,7 @@
           <label><input type="checkbox" data-batch-kind="white" value="white" checked>白模图</label>
           <label><input type="checkbox" data-batch-kind="depth" value="depth" checked>深度图</label>
           <label><input type="checkbox" data-batch-kind="pose" value="pose" checked>姿态图</label>
-          <label><input type="checkbox" data-batch-kind="json" value="json" checked>姿势 JSON（含 OpenPose）</label>
+          <label><input type="checkbox" data-batch-kind="json" value="json" checked>JSON（姿势、光照、MOSS 与通用布局）</label>
         </div>
       </fieldset>
       <progress id="batch-progress" class="batch-progress" max="1" value="0" aria-label="批量导出进度" hidden></progress>
@@ -482,9 +644,12 @@
         <div class="action-library-filter">
           <label class="field"><span>搜索</span><input type="search" id="action-search" placeholder="动作名称"></label>
           <label class="field"><span>类型</span><select id="action-category">
-            <option value="all">全部</option><option value="pose">姿势</option><option value="gesture">手势</option><option value="idle">待机</option>
+            <option value="all">全部</option><option value="featured">新版动作</option><option value="pose">姿势</option><option value="gesture">手势</option><option value="idle">待机</option>
           </select></label>
         </div>
+        <label class="reference-toggle" id="portrait-camera-row" hidden>
+          <input type="checkbox" id="portrait-camera" checked>成人写真使用推荐机位
+        </label>
         <div id="action-list" class="action-list"></div>
       </section>
       <div class="action-library-secondary">

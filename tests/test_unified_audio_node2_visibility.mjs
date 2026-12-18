@@ -13,12 +13,13 @@ function exerciseBrowser(
   splitProperty,
 ) {
   const source = fs.readFileSync(new URL(`../web/js/${file}`, import.meta.url), 'utf8')
-    .replace('import { app } from "../../../scripts/app.js";', '');
+    .replace(/^import .*;\r?\n/gm, '');
   let extension;
   const timers = [];
   const element = () => ({ style: {}, appendChild() {}, replaceChildren() {} });
   vm.runInNewContext(source, {
     app: { registerExtension(value) { extension = value; } },
+    loadGalleryWhenVisible() { return () => {}; },
     document: { getElementById() { return true; }, createElement: element },
     setTimeout(callback, delay = 0) { timers.push({ callback, delay }); },
     console: { log() {}, warn() {}, error() {} },
@@ -98,11 +99,12 @@ function exerciseBrowser(
   node.widgets[0].hidden = false;
   node.onConfigure();
   assert.equal(node.widgets[0].hidden, true, 'workflow reconfiguration must re-hide persistent controls');
-  assert.match(source, /\.umb-body\{[^}]*min-height:0/, 'long file trees must scroll inside the fixed node height');
-  assert.match(source, /\.umb-grid\{[^}]*min-height:0/, 'media grid must not grow the Vue node body');
+  const prefix = file === 'audio_browser.js' ? 'aub' : 'umb';
+  assert.match(source, new RegExp(`\\.${prefix}-body\\{[^}]*min-height:0`), 'long file trees must scroll inside the fixed node height');
+  assert.match(source, new RegExp(`\\.${prefix}-grid\\{[^}]*min-height:0`), 'media grid must not grow the Vue node body');
   if (file === 'unified_media_browser.js') {
     assert.match(source, /nodeHeight - 140/, 'six output slots need a fixed header/socket margin');
-    assert.match(source, /destroy\(\)[\s\S]*?_eventController\?\.abort\(\)[\s\S]*?_fetchController\?\.abort\(\)[\s\S]*?_timers\.clear\(\)/,
+    assert.match(source, /destroy\(\)[\s\S]*?_eventController\?\.abort\(\)[\s\S]*?_directoryController\?\.abort\(\)[\s\S]*?cancelItemRequest\(\)[\s\S]*?_timers\.clear\(\)/,
       'browser disposal must stop listeners, requests, and lifecycle timers');
     assert.match(source, /_restoreRetries >= 20/,
       'widget restoration retries must be bounded when the node is removed or incomplete');

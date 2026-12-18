@@ -1,3 +1,5 @@
+import { Matrix4, Mesh, Vector3 } from './vendor/three.module.js';
+
 const enabled = new WeakSet();
 const cacheTag = 'eagle-volume-skinning-v1';
 const blend = '0.8';
@@ -169,4 +171,217 @@ export function enableVolumeSkinning(material) {
   enabled.add(material);
   material.needsUpdate = true;
   return material;
+}
+
+// Manual wrist IK keeps the hand's world orientation. Sample the posed torso
+// once per drag and constrain that rigid hand, without modifying the mesh.
+const torsoTopology = new WeakMap();
+
+function torsoSkin(mesh) {
+  if (torsoTopology.has(mesh)) return torsoTopology.get(mesh);
+  const { skinIndex, skinWeight } = mesh.geometry.attributes;
+  const core = mesh.skeleton.bones.map(b => /^(pelvis$|spine_|chest_soft_|shoulder_center$)/.test(b.name));
+  const weights = new Float32Array(skinWeight.count);
+  const vertices = [], triangles = [];
+  for (let i = 0; i < weights.length; ++i) {
+    let weight = 0;
+    for (let j = 0; j < skinWeight.itemSize; ++j) {
+      if (core[skinIndex.getComponent(i, j)]) weight += skinWeight.getComponent(i, j);
+    }
+    // Fade out toward the arms and thighs. They should never repel their own hands.
+    if (weight > .55) {
+      vertices.push(i);
+      weights[i] = Math.min(1, (weight - .55) / .35);
+    }
+  }
+  const index = mesh.geometry.index.array;
+  for (let i = 0; i < index.length; i += 3) {
+    const a = index[i], b = index[i + 1], c = index[i + 2];
+    if (weights[a] && weights[b] && weights[c]) triangles.push(a, b, c);
+  }
+  const skin = { weights, vertices, triangles };
+  torsoTopology.set(mesh, skin);
+  return skin;
+}
+
+function sampleTorso(mesh, cell) {
+  const { weights, vertices, triangles } = torsoSkin(mesh);
+  const samples = new Array(weights.length), grid = new Map();
+  const key = (x, y, z) => (x * 1024 + y) * 1024 + z;
+  const bin = x => Math.floor(x / cell);
+  for (const i of vertices) {
+    const p = mesh.getVertexPosition(i, new Vector3()).applyMatrix4(mesh.matrixWorld);
+    const id = key(bin(p.x), bin(p.y), bin(p.z));
+    if (!grid.has(id)) grid.set(id, []);
+    samples[i] = { p, n: new Vector3(), weight: weights[i] };
+    grid.get(id).push(samples[i]);
+  }
+  // Area-weighted normals of the current morph and bind transforms, including
+  // independent chest controls and any non-uniform body scaling.
+  const ab = new Vector3(), ac = new Vector3();
+  for (let i = 0; i < triangles.length; i += 3) {
+    const a = samples[triangles[i]], b = samples[triangles[i + 1]], c = samples[triangles[i + 2]];
+    const n = ab.subVectors(b.p, a.p).cross(ac.subVectors(c.p, a.p));
+    a.n.add(n); b.n.add(n); c.n.add(n);
+  }
+  for (const i of vertices) samples[i].n.normalize();
+
+  return point => {
+    let best = cell * cell, nearest;
+    const x = bin(point.x), y = bin(point.y), z = bin(point.z);
+    for (let i = x - 1; i <= x + 1; ++i)
+      for (let j = y - 1; j <= y + 1; ++j)
+        for (let k = z - 1; k <= z + 1; ++k) {
+          const bucket = grid.get(key(i, j, k));
+          if (!bucket) continue;
+          for (const sample of bucket) {
+            const distance = point.distanceToSquared(sample.p);
+            if (distance < best) { best = distance; nearest = sample; }
+          }
+        }
+    return nearest;
+  };
+}
+
+/** Optional near-surface wrist target correction for the modular adult rigs. */
+export function createHandContact(root, wrist) {
+  if (!wrist?.isBone || !/^hand_[lr]$/.test(wrist.name)) return null;
+  let mesh;
+  root.traverseVisible(part => {
+    if (part.isSkinnedMesh && part.geometry.index && part.skeleton.bones.includes(wrist)
+        && Object.hasOwn(part.morphTargetDictionary || {}, 'WaistWidth')) mesh = part;
+  });
+  const knuckle = wrist.getObjectByName('middle_01_' + wrist.name.slice(-1));
+  if (!mesh || !knuckle) return null;
+  root.updateMatrixWorld(true);
+  const origin = wrist.getWorldPosition(new Vector3());
+  const palm = knuckle.getWorldPosition(new Vector3()).sub(origin);
+  const span = palm.length();
+  if (!(span > 1e-5)) return null;
+  const limit = span * .60;
+  const nearest = sampleTorso(mesh, limit);
+  const probes = [{ offset: new Vector3(), radius: span * .24 },
+                  { offset: palm.multiplyScalar(.5), radius: span * .20 }];
+  wrist.traverse(bone => {
+    if (!bone.isBone || bone === wrist) return;
+    const offset = bone.getWorldPosition(new Vector3()).sub(origin);
+    probes.push({ offset, radius: span * (bone.name.includes('_01_') ? .13 : .09) });
+    if (bone.userData.fingerTip) {
+      const tip = bone.localToWorld(new Vector3().fromArray(bone.userData.fingerTip));
+      probes.push({ offset: tip.sub(origin), radius: span * .025 });
+    }
+  });
+
+  // Bound both the search radius and the displacement. Dragging a hand near
+  // a cut edge of the torso mask must not project onto an infinite tangent plane.
+  const point = new Vector3(), delta = new Vector3(), push = new Vector3();
+  return target => {
+    const requested = new Vector3().fromArray(target);
+    const corrected = requested.clone();
+    for (let pass = 0; pass < 3; ++pass) {
+      let depth = 0;
+      for (const { offset, radius } of probes) {
+        point.copy(corrected).add(offset);
+        const hit = nearest(point);
+        if (!hit || !hit.n.lengthSq()) continue;
+        delta.subVectors(point, hit.p);
+        const gap = delta.dot(hit.n);
+        if (delta.lengthSq() - gap * gap > (span * .23) ** 2) continue;
+        const amount = (radius - gap) * hit.weight;
+        if (amount > depth) { depth = amount; push.copy(hit.n); }
+      }
+      if (depth < span * .002) break;
+      corrected.addScaledVector(push, depth);
+      delta.subVectors(corrected, requested);
+      if (delta.lengthSq() >= limit * limit) {
+        corrected.copy(requested).add(delta.setLength(limit));
+        break;
+      }
+    }
+    return corrected.toArray();
+  };
+}
+
+const floorMeshes = new WeakMap();
+
+// Ignore orphaned vertices (including hidden garments). Cache the morphed,
+// pre-skinning points, which need not be rebuilt for joint or root edits.
+function floorSurface(mesh) {
+  const { index, attributes: { position }, drawRange: { start, count } } = mesh.geometry;
+  const signature = [position.version, index?.version, start, count, ...(mesh.morphTargetInfluences || [])].join(',');
+  let surface = floorMeshes.get(mesh);
+  if (surface?.signature === signature && surface.index === index && surface.position === position) return surface;
+  const used = new Uint8Array(position.count);
+  const end = Math.min(start + count, index?.count ?? position.count);
+  for (let i = start; i < end; i++) used[index ? index.getX(i) : i] = 1;
+  const xyz = new Float64Array(3 * position.count);
+  const vertex = new Vector3();
+  for (let i = 0; i < used.length; i++) {
+    if (used[i]) Mesh.prototype.getVertexPosition.call(mesh, i, vertex).toArray(xyz, i * 3);
+  }
+  surface = { index, position, signature, used, xyz, heights: new Float64Array(position.count).fill(Infinity) };
+  floorMeshes.set(mesh, surface);
+  return surface;
+}
+
+// Compute only the world-space Y row of linear skinning per bone. This is the
+// same posed surface as getVertexPosition, without multiplying matrices per vertex.
+function surfaceHeights(mesh, { xyz, heights, used }) {
+  const { skinIndex, skinWeight } = mesh.geometry.attributes;
+  const world = mesh.matrixWorld.elements;
+  const rows = mesh.isSkinnedMesh && mesh.skeleton.bones.map((bone, i) => {
+    const matrix = new Matrix4().multiplyMatrices(mesh.matrixWorld, mesh.bindMatrixInverse)
+      .multiply(bone.matrixWorld).multiply(mesh.skeleton.boneInverses[i]).multiply(mesh.bindMatrix);
+    return matrix.elements;
+  });
+  let low = Infinity;
+  for (let i = 0; i < used.length; i++) {
+    if (!used[i]) continue;
+    const x = xyz[i*3], y = xyz[i*3+1], z = xyz[i*3+2];
+    let height = 0;
+    if (rows) {
+      for (let k = 0; k < 4; k++) {
+        const w = skinWeight.getComponent(i, k);
+        if (!w) continue;
+        const m = rows[skinIndex.getComponent(i, k)];
+        height += w * (x * m[1] + y * m[5] + z * m[9] + m[13]);
+      }
+    } else height = x * world[1] + y * world[5] + z * world[9] + world[13];
+    heights[i] = height;
+    if (height < low) low = height;
+  }
+  return low;
+}
+
+/** Full-resolution floor height and nearby contact labels in world metres. */
+export function posedFloor(root, markers) {
+  const parts = [];
+  let height = Infinity;
+  root.traverseVisible(mesh => {
+    if (!mesh.isMesh || !mesh.geometry.attributes.position || mesh.material?.visible === false) return;
+    const surface = floorSurface(mesh);
+    const low = surfaceHeights(mesh, surface);
+    height = Math.min(height, low);
+    parts.push({ mesh, low, heights: surface.heights });
+  });
+  if (!Number.isFinite(height)) return;
+  const point = new Vector3();
+  const gaps = new Map();
+  for (const { mesh, low, heights } of parts) {
+    if (low > height + .02) continue;
+    for (let i = 0; i < heights.length; i++) {
+      const gap = heights[i] - height;
+      if (gap > .02) continue;
+      mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld);
+      let closest = Infinity, name;
+      for (const marker of markers) {
+        const distance = marker.point.distanceToSquared(point);
+        if (distance < closest) { closest = distance; name = marker.name; }
+      }
+      if (name && gap < (gaps.get(name) ?? Infinity)) gaps.set(name, gap);
+    }
+  }
+  const sorted = [...gaps].sort((a, b) => a[1] - b[1]);
+  return { height, contacts: sorted.filter(([, gap]) => gap <= .005).map(([name]) => name),
+    nearby: sorted.filter(([, gap]) => gap > .005).map(([name]) => name) };
 }

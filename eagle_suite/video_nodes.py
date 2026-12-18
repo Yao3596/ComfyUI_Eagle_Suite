@@ -12,16 +12,20 @@ import shutil
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import torch
 import numpy as np
 from PIL import Image
 import folder_paths
-from comfy_api.input_impl import VideoFromFile
+from comfy_api.latest import VideoFromFile, VideoInput
 from .logger import logger
 from .workflow_metadata import persist_workflow_for_media
+from .media_inputs import split_media_inputs
+from .video_sources import direct_video_path, native_video, materialized_video_path
 from .utils import (
     get_cached_ffmpeg,
+    get_audio,
     is_safe_path,
     validate_path,
     strip_path,
@@ -86,42 +90,29 @@ def _tensor_to_np_uint8(frame_tensor) -> np.ndarray:
     else:
         arr = np.array(frame_tensor)
     return (arr * 255 + 0.5).clip(0, 255).astype(np.uint8)
-def _resolve_video_path(video):
-    """解析视频路径"""
-    if video is None:
-        return None
+
+
+def _primary_video(video):
     if isinstance(video, (list, tuple)):
-        if not video:
-            return None
-        video = video[0]
-    if isinstance(video, str):
-        path = video.strip()
-        return path if path and os.path.isfile(path) else None
-    try:
-        if hasattr(video, "get_stream_source"):
-            source = video.get_stream_source()
-            if isinstance(source, (str, Path)) and os.path.isfile(source):
-                return str(source)
-        for attr in ['video_path', 'path', 'file', 'filename']:
-            if hasattr(video, attr):
-                path = getattr(video, attr)
-                if isinstance(path, str) and os.path.isfile(path):
-                    return path
-        if isinstance(video, dict):
-            for key in ['video', 'path', 'file']:
-                if key in video:
-                    path = video[key]
-                    if isinstance(path, str) and os.path.isfile(path):
-                        return path
-    except Exception as e:
-        logger.warning(f"视频路径解析失败: {e}")
-    try:
-        path = str(video)
-        if os.path.isfile(path):
-            return path
-    except Exception:
-        pass
-    return None
+        return video[0] if video else None
+    return video
+
+
+def _resolve_video_path(video):
+    """Inspect only unmodified native file sources without encoding."""
+    return direct_video_path(video)
+
+
+@contextmanager
+def _video_source_file(video):
+    """Keep conversion-only temporary encodes scoped to this execution."""
+    with ExitStack() as sources:
+        try:
+            path = sources.enter_context(materialized_video_path(video, cache=False))
+        except Exception as error:
+            logger.warning(f"无法生成临时视频: {error}")
+            path = None
+        yield path
 
 
 def _native_video(path):
@@ -136,12 +127,7 @@ def _native_video(path):
 
 
 def _coerce_native_video(video):
-    """Keep native inputs unchanged and upgrade legacy path inputs."""
-    if video is None:
-        return None
-    if hasattr(video, "get_components") or hasattr(video, "save_to"):
-        return video
-    return _native_video(_resolve_video_path(video))
+    return native_video(video)
 def _extract_frames(video_path, target_fps, frame_limit=0):
     """从视频提取帧"""
     cap = None
@@ -365,7 +351,7 @@ class EagleImagesToVideo:
                 "resolution":      (RESOLUTION_PRESETS, {"default": "1080p (1920x1080)"}),
             },
             "optional": {
-                "images":        ("IMAGE",),
+                "images":        ("IMAGE,VIDEO", {"tooltip": "接入图像帧序列或原生视频。"}),
                 "input_video":   ("VIDEO",),
                 "frame_skip":    ("INT",     {
                     "default": 0, "min": 0, "max": 100, "step": 1,
@@ -412,6 +398,7 @@ class EagleImagesToVideo:
              custom_width=1920, custom_height=1080,
              tags="", annotation="", star=STAR_OPTIONS[0],
              prompt=None, extra_pnginfo=None):
+        images, input_video = split_media_inputs(images, input_video)
         _check_ffmpeg()
         star_val = _parse_star(star)
         save_to_eagle = bool(eagle_folder.strip())
@@ -419,13 +406,18 @@ class EagleImagesToVideo:
         if not save_to_eagle and not save_to_local:
             return ("", "请至少指定 Eagle 文件夹或本地保存路径", None, images, _coerce_native_video(input_video))
         if input_video is not None:
-            video_path = _resolve_video_path(input_video)
-            if video_path:
+            with _video_source_file(input_video) as video_path:
+                if not video_path:
+                    return ("", "无法解析视频路径", None, images, _coerce_native_video(input_video))
                 images = _extract_frames(video_path, fps, frame_limit)
                 if images is None:
                     return ("", "无法从视频提取帧", None, images, _coerce_native_video(input_video))
-            else:
-                return ("", "无法解析视频路径", None, images, _coerce_native_video(input_video))
+                if audio is None and frame_limit <= 0 and format not in {"gif", "apng", "webp"}:
+                    try:
+                        audio = get_audio(video_path, duration=len(images) / fps if fps > 0 else 0)
+                    except (RuntimeError, ValueError):
+                        # Source videos can legitimately have no audio track.
+                        pass
         elif images is None:
             return ("", "请提供 images 图像序列或 input_video 视频", None, images, _coerce_native_video(input_video))
         if not isinstance(images, torch.Tensor):
@@ -700,7 +692,7 @@ class EagleVideoConverter:
                 "resolution":      (RESOLUTION_PRESETS, {"default": "1080p (1920x1080)"}),
             },
             "optional": {
-                "video":         ("VIDEO",),
+                "video":         ("VIDEO,IMAGE", {"tooltip": "接入原生视频或图像帧序列。"}),
                 "images":        ("IMAGE",),
                 "fps":           ("FLOAT",   {"default": 24.0, "min": 1.0,
                                               "max": 120.0, "step": 0.5}),
@@ -734,6 +726,7 @@ class EagleVideoConverter:
                 target_fps=0, custom_width=1920, custom_height=1080,
                 tags="", annotation="", star=STAR_OPTIONS[0],
                 prompt=None, extra_pnginfo=None):
+        images, video = split_media_inputs(images, video)
         _check_ffmpeg()
         star_val = _parse_star(star)
         target   = _parse_resolution(resolution, custom_width, custom_height)
@@ -743,9 +736,10 @@ class EagleVideoConverter:
             return ("", "请至少指定 Eagle 文件夹或本地保存路径", "", _coerce_native_video(video), images)
         input_path     = None
         temp_video_path = None
+        source_files = ExitStack()
         try:
             if video is not None:
-                input_path = _resolve_video_path(video)
+                input_path = source_files.enter_context(_video_source_file(video))
                 if not input_path:
                     return ("", "无法解析视频路径", "", _coerce_native_video(video), images)
                 if frame_limit > 0:
@@ -902,6 +896,7 @@ class EagleVideoConverter:
             return (out_path, info, out_path, _native_video(out_path), images)
         finally:
             _cleanup_temp_file(temp_video_path)
+            source_files.close()
     def _export_sequence(self, input_path, format, eagle_folder, local_save_path,
                          filename_prefix, size_mode, width, height,
                          tags, annotation, star_val):

@@ -24,6 +24,7 @@
       <input id="project-file" type="file" accept=".json,application/json" hidden>
       <button class="button" id="presets"><span data-icon="folder"></span>预设</button>
       <button class="button" id="prompt-library"><span data-icon="type"></span>提示词库</button>
+      <button class="button" id="prompt-assist" type="button" hidden>AI 补全</button>
       <button class="button primary" id="export-layout"><span data-icon="code"></span>导出</button>
       <button class="button primary" id="apply-node" hidden>应用到节点</button>
     </div>
@@ -218,6 +219,37 @@
       <div class="inspector-footer"><span data-icon="code"></span><span>MOSS-Image</span><span class="muted" id="export-count"></span></div>
     </aside>
   </main>
+  <dialog id="prompt-assist-dialog" aria-labelledby="prompt-assist-title">
+    <form id="prompt-assist-form">
+      <div class="dialog-header">
+        <h2 id="prompt-assist-title">AI 补全</h2>
+        <button class="button compact icon-button" id="prompt-assist-close" type="button" aria-label="关闭"><span data-icon="close"></span></button>
+      </div>
+      <div class="dialog-body">
+        <fieldset id="prompt-assist-fields">
+          <div class="form-grid">
+            <label class="field"><span>场景</span><select id="prompt-assist-scene">
+              <option value="turnaround">角色三视图</option><option value="pose">视角与动作</option><option value="custom">自由补全</option>
+            </select></label>
+            <label class="field"><span>文案语言</span><select id="prompt-assist-language">
+              <option value="zh">中文</option><option value="en">English</option>
+            </select></label>
+            <label class="field wide"><span>你的需求</span><textarea id="prompt-assist-request" rows="3" maxlength="2000" placeholder="例如：薄荷色短发的狐狸信使，正面、左侧面和背面，三栏统一服装与站姿"></textarea></label>
+          </div>
+          <div class="prompt-assist-options">
+            <label><input id="prompt-assist-missing" type="checkbox">仅补空白</label>
+            <label><input id="prompt-assist-reference" type="checkbox">发送一张参考图给模型</label>
+          </div>
+        </fieldset>
+        <p id="prompt-assist-status" role="status" aria-live="polite" hidden></p>
+        <section id="prompt-assist-preview" aria-label="文案草案" hidden></section>
+      </div>
+      <div class="dialog-footer">
+        <button class="button" id="prompt-assist-generate" type="submit">生成草案</button>
+        <button class="button primary" id="prompt-assist-apply" type="button" hidden>应用到草稿</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="layout-dialog">
     <div class="dialog-header"><h2 id="dialog-title">导出提示词</h2><button class="button compact icon-button" id="close-dialog" aria-label="关闭"><span data-icon="close"></span></button></div>
     <div class="dialog-body">

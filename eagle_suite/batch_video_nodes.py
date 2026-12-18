@@ -20,6 +20,8 @@ from aiohttp import web
 from comfy_api.input_impl import VideoFromFile
 from .route_registry import route
 from .utils import get_audio, get_cached_ffmpeg
+from .media_inputs import split_media_inputs
+from .video_sources import resolve_video_source, retain_video_path, video_filenames, native_video
 from ..tools_utils import is_trusted_browser_request
 
 
@@ -44,7 +46,7 @@ def _register_video_preview(video_path):
     """Expose a runtime VIDEO source through an opaque, same-origin token."""
     token = secrets.token_urlsafe(24)
     with _VIDEO_PREVIEW_LOCK:
-        _VIDEO_PREVIEW_TOKENS[token] = os.path.abspath(video_path)
+        _VIDEO_PREVIEW_TOKENS[token] = retain_video_path(os.path.abspath(video_path), video_path)
         while len(_VIDEO_PREVIEW_TOKENS) > 128:
             _VIDEO_PREVIEW_TOKENS.pop(next(iter(_VIDEO_PREVIEW_TOKENS)))
     return f"/eagle/video_frame_selector/media?token={token}"
@@ -67,46 +69,7 @@ async def video_frame_selector_media(request):
 
 
 def _resolve_video_path(video):
-    """将任意视频类型解析为文件路径字符串"""
-    if video is None:
-        return None
-    if isinstance(video, (list, tuple)):
-        if not video:
-            return None
-        for item in video:
-            if isinstance(item, str) and os.path.isfile(item):
-                return item
-        video = video[0]
-    if isinstance(video, str):
-        path = video.strip()
-        return path if path and os.path.isfile(path) else None
-    try:
-        if hasattr(video, "get_stream_source"):
-            source = video.get_stream_source()
-            if isinstance(source, (str, os.PathLike)) and os.path.isfile(source):
-                return str(source)
-    except Exception:
-        pass
-    if isinstance(video, dict):
-        for key in ['video', 'path', 'file', 'filename', 'video_path']:
-            val = video.get(key)
-            if isinstance(val, str) and os.path.isfile(val):
-                return val
-    try:
-        for attr in ['video_path', 'path', 'file', 'filename', 'source']:
-            if hasattr(video, attr):
-                path = getattr(video, attr)
-                if isinstance(path, str) and os.path.isfile(path):
-                    return path
-    except Exception:
-        pass
-    try:
-        path = str(video).strip()
-        if os.path.isfile(path):
-            return path
-    except Exception:
-        pass
-    return None
+    return resolve_video_source(video)
 
 
 _VIDEO_FILE_EXTENSIONS = {
@@ -162,14 +125,14 @@ def _native_videos(paths):
 def _passthrough_video_list(video):
     if video is None:
         return []
-    items = list(video) if isinstance(video, (list, tuple)) else [video]
+    vhs = (isinstance(video, (list, tuple)) and len(video) == 2 and
+           isinstance(video[0], bool) and isinstance(video[1], (list, tuple)))
+    items = list(video) if isinstance(video, (list, tuple)) and not vhs else [video]
     output = []
     for item in items:
-        if hasattr(item, "get_components") or hasattr(item, "save_to"):
-            output.append(item)
-            continue
-        resolved = _resolve_video_path(item)
-        output.extend(_native_videos([resolved]) if resolved else [])
+        normalized = native_video(item)
+        if normalized is not None:
+            output.append(normalized)
     return output
 
 
@@ -245,7 +208,7 @@ class EagleBatchVideoLoader:
                 "resize_height": ("INT", {"default": 512, "min": 64, "max": 4096, "step": 64}),
             },
             "optional": {
-                "video":               ("VIDEO",),
+                "video":               ("VIDEO,IMAGE", {"tooltip": "透传原生视频或图像帧序列；目录加载参数不受影响。"}),
                 "images":              ("IMAGE",),
                 "recursive":           ("BOOLEAN", {"default": False}),
                 "sort_by":             (["文件", "修改时间", "大小", "时长"],
@@ -265,6 +228,7 @@ class EagleBatchVideoLoader:
                     resize_width, resize_height,
                     recursive=False, sort_by="文件", preview_first_frame=True,
                     video=None, images=None):
+        images, video = split_media_inputs(images, video)
         if not video_folder:
             video_folder = folder_paths.get_input_directory()
         if not os.path.exists(video_folder):
@@ -1039,20 +1003,24 @@ class EagleVideoInfo:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video_path": ("VIDEO",),
+                "video_path": ("VIDEO,VHS_FILENAMES,STRING",),
             }
         }
 
-    RETURN_TYPES = ("STRING", "FLOAT", "FLOAT", "INT", "INT", "INT", "VIDEO")
-    RETURN_NAMES = ("info", "duration", "fps", "total_frames", "width", "height", "video")
+    RETURN_TYPES = ("STRING", "FLOAT", "FLOAT", "INT", "INT", "INT", "VIDEO", "VHS_FILENAMES", "STRING")
+    RETURN_NAMES = ("info", "duration", "fps", "total_frames", "width", "height", "video", "filenames", "file_path")
+    DESCRIPTION = "分析视频并转换端口：原生 VIDEO ↔ VHS Filenames / 文件路径。原有 VIDEO 输出保持原生对象。"
     FUNCTION = "analyze_video"
     CATEGORY = "🦅 Eagle/视频"
 
     def analyze_video(self, video_path):
         video_input = video_path
         resolved = _resolve_video_path(video_path)
+        def result(info, duration, fps, total_frames, width, height):
+            return (info, duration, fps, total_frames, width, height,
+                    native_video(video_input), video_filenames(video_input), resolved or "")
         if not resolved:
-            return ("视频文件不存在或路径无法解析", 0.0, 0.0, 0, 0, 0, _passthrough_video(video_input))
+            return result("视频文件不存在或路径无法解析", 0.0, 0.0, 0, 0, 0)
         video_path = resolved
         try:
             import cv2
@@ -1060,7 +1028,7 @@ class EagleVideoInfo:
             raise ImportError("需要安装 opencv-python: pip install opencv-python")
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            return ("无法打开视频", 0.0, 0.0, 0, 0, 0, _passthrough_video(video_input))
+            return result("无法打开视频", 0.0, 0.0, 0, 0, 0)
         fps = float(cap.get(cv2.CAP_PROP_FPS))
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -1078,7 +1046,7 @@ class EagleVideoInfo:
         if bitrate > 0:
             info += f"📡 比特率: {bitrate} kbps\n"
         info += f"💾 文件大小: {file_size:.2f} MB"
-        return (info, duration, fps, total_frames, width, height, _passthrough_video(video_input))
+        return result(info, duration, fps, total_frames, width, height)
 
 
 __all__ = ["EagleBatchVideoLoader", "EagleVideoFrameExtractor", "EagleVideoInfo"]

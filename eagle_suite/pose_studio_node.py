@@ -15,7 +15,7 @@ import torch
 from aiohttp import web
 from PIL import Image
 
-from . import pose_inference, pose_mesh
+from . import moss_layout_node, pose_inference, pose_mesh
 from .moss_layout_node import asset_path
 from .pose_model_node import existing_model_asset
 from .route_registry import route
@@ -69,6 +69,105 @@ def _rigless_actor(pose):
     )
 
 
+def _lighting_document(pose):
+    rig = pose.get('light_rig')
+    if rig is not None:
+        if (not isinstance(rig, dict) or rig.get('schema') != 'eagle-lighting' or
+                type(rig.get('version')) is not int or rig['version'] != 1 or
+                not isinstance(rig.get('lights'), list) or not all(isinstance(light, dict) for light in rig['lights'])):
+            raise ValueError('已保存的光照 JSON 无效，请从工作台重新应用到节点。')
+        return rig
+
+    # Older workflows have local settings but no resolved world-space light targets.
+    legacy = pose.get('lighting')
+    result = {'schema': 'eagle-lighting', 'version': 1, 'source': 'missing', 'ambient': None, 'lights': []}
+    if isinstance(legacy, dict) and legacy:
+        result.update(source='legacy', ambient=legacy.get('ambient'))
+        slots = legacy.get('slots')
+        if isinstance(slots, dict):
+            result['lights'] = [{**slot, 'id': name} for name, slot in slots.items() if isinstance(slot, dict)]
+        else:
+            result['settings'] = legacy
+    return result
+
+
+def _json_text(document):
+    """Keep vectors inline and wrap long OpenPose arrays on point boundaries."""
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
+
+    def format_value(value, indent='', key='', parent=''):
+        if not value or not isinstance(value, (dict, list)):
+            return encode(value)
+        pad = indent + '  '
+        if isinstance(value, dict):
+            start, end = '{', '}'
+            lines = (encode(name) + ': ' + format_value(item, pad, name, key) for name, item in value.items())
+        elif all(type(n) in (int, float) for n in value):
+            # Round only derived coordinates. Never quantize confidence, editable transforms or quaternions.
+            if parent == 'joints_3d':
+                value = [round(n, 6) or 0 for n in value]
+            elif key.endswith('_keypoints_2d'):
+                value = [n if i % 3 == 2 else round(n, 3) or 0 for i, n in enumerate(value)]
+            if len(value) <= 9:
+                return encode(value)
+            width = 12 if key.endswith('_keypoints_3d') else 9
+            start, end = '[', ']'
+            lines = (encode(value[i:i + width])[1:-1] for i in range(0, len(value), width))
+        else:
+            start, end = '[', ']'
+            lines = (format_value(item, pad, '', key) for item in value)
+        return start + '\n' + pad + (',\n' + pad).join(lines) + '\n' + indent + end
+
+    return format_value(document)
+
+
+def _legacy_layout(pose, lighting, depth):
+    """Old captures used a black background and a visible depth floor of 0.18."""
+    image = depth[0, :, :, 0].numpy()
+    height, width = image.shape
+    # Only allocate row and column masks, even for high resolution captures.
+    xs = np.flatnonzero(image.max(axis=0))
+    ys = np.flatnonzero(image.max(axis=1))
+    items = []
+    caption = '空镜头'
+    if xs.size and ys.size:
+        static = pose.get('modelRigless') is True
+        caption = '模型主体' if static else '人物'
+        items.append({'label': 'object' if static else 'character', 'caption': caption,
+                      'bbox': [int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1]})
+    camera = pose.get('camera') if isinstance(pose.get('camera'), dict) else {}
+    view = {k: camera[k] for k in ('azimuth', 'elevation', 'roll', 'distance', 'projection') if k in camera}
+    people = pose['openpose']['people']
+    return {
+        'schema': 'eagle-layout', 'version': 1, 'width': width, 'height': height,
+        'bbox_coord_space': 'abs', 'bbox_format': 'xyxy',
+        'summary': {'caption': caption, 'canvas': 'single'}, 'prefix': '', 'suffix': '', 'items': items,
+        'camera': camera, 'light_rig': lighting, 'view': view,
+        'actor': {'model': pose.get('model'), 'position': pose.get('position'),
+                  'rotation': pose.get('actorRotation'), 'rotation_order': pose.get('rotation_order'),
+                  'joints_3d': pose.get('joints_3d', {}),
+                  'pose_keypoints_2d': people[0]['pose_keypoints_2d'] if people else []},
+    }
+
+
+def _layout_documents(pose, dimensions, lighting, depth):
+    generic = pose.get('universal_layout')
+    if generic is None:
+        generic = _legacy_layout(pose, lighting, depth)
+    if (not isinstance(generic, dict) or generic.get('schema') != 'eagle-layout' or
+            type(generic.get('version')) is not int or generic['version'] != 1 or
+            (generic.get('width'), generic.get('height')) != dimensions or
+            generic.get('bbox_coord_space') != 'abs' or generic.get('bbox_format') != 'xyxy' or
+            not isinstance(generic.get('items'), list) or len(generic['items']) > 1):
+        raise ValueError('已保存的通用布局与构图不符，请从工作台重新应用到节点。')
+    # Compile with the director itself so its rounding and model-only fields are
+    # authoritative even when the workflow carries a stale MOSS preview.
+    summary, regions, prefix, suffix = moss_layout_node._layout(generic, dimensions)
+    regions = moss_layout_node._scaled_regions(regions, dimensions, dimensions)
+    _, moss = moss_layout_node._document_outputs(summary, regions, *dimensions, prefix, suffix)
+    return moss, _json_text(generic)
+
+
 def _pose_state(raw):
     if not isinstance(raw, str) or len(raw) > _MAX_STATE:
         raise ValueError('姿态工作台数据过大或不是 JSON 文本。')
@@ -96,12 +195,7 @@ def _pose_state(raw):
         if (not isinstance(points, list) or len(points) not in (54, 75) or
                 not all(type(value) in (int, float) and abs(value) < 1e12 and math.isfinite(value) for value in points)):
             raise ValueError('已保存的 OpenPose 关键点无效。')
-    try:
-        pose_text = json.dumps(pose, ensure_ascii=False, indent=2, allow_nan=False)
-        openpose_text = json.dumps(openpose, ensure_ascii=False, indent=2, allow_nan=False)
-    except (ValueError, RecursionError) as exc:
-        raise ValueError('姿态 JSON 含无效数值，请从工作台重新应用到节点。') from exc
-    return assets, tuple(dimensions), pose_text, openpose_text
+    return assets, tuple(dimensions), pose, _lighting_document(pose)
 
 
 def _captured_image(digest, dimensions, label):
@@ -128,9 +222,9 @@ def _captured_image(digest, dimensions, label):
 class EaglePoseStudio:
     CATEGORY = '🦅 Eagle Suite/图像'
     FUNCTION = 'run'
-    RETURN_TYPES = ('IMAGE', 'IMAGE', 'IMAGE', 'STRING', 'STRING')
-    RETURN_NAMES = (*_OUTPUTS.values(), 'Eagle 姿态 JSON', 'OpenPose JSON')
-    DESCRIPTION = '编辑三维姿态并输出已保存的白模、深度、OpenPose 图及姿态数据。'
+    RETURN_TYPES = ('IMAGE', 'IMAGE', 'IMAGE', 'STRING', 'STRING', 'STRING', 'STRING', 'STRING')
+    RETURN_NAMES = (*_OUTPUTS.values(), 'Eagle 姿态 JSON', 'OpenPose JSON', '光照 JSON', 'MOSS JSON', '通用 JSON')
+    DESCRIPTION = '输出白模、深度、OpenPose 图和姿态、光照及构图数据。通用 JSON 可接入 MOSS 布局导演并保留画布尺寸。'
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -155,9 +249,13 @@ class EaglePoseStudio:
 
     def run(self, pose_state='{}', reference_image=None, model_mesh=None):
         # The workbench uses both optional inputs during editing. Execution reads the applied pose.
-        assets, dimensions, pose_text, openpose_text = _pose_state(pose_state)
+        assets, dimensions, pose, lighting = _pose_state(pose_state)
+        try:
+            documents = tuple(_json_text(doc) for doc in (pose, pose['openpose'], lighting))
+        except (ValueError, RecursionError) as exc:
+            raise ValueError('姿态 JSON 含无效数值，请从工作台重新应用到节点。') from exc
         images = tuple(_captured_image(assets[kind], dimensions, label) for kind, label in _OUTPUTS.items())
-        return (*images, pose_text, openpose_text)
+        return (*images, *documents, *_layout_documents(pose, dimensions, lighting, images[1]))
 
 
 def _request_authority(request):

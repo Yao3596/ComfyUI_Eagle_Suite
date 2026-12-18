@@ -72,6 +72,17 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(["value"], self.gate.check_lazy_status(False, "", "node-3"))
         self.assertIs(self.gate.run(value, False, "", "node-3")["result"][0], value)
 
+    def test_non_image_rewired_after_upscaling_keeps_its_original_value(self):
+        editor = json.dumps({"upscale": {"enabled": True, "source": "external"}})
+        for value in ("预览文本", {"samples": torch.zeros(1, 4, 8, 8)}, torch.ones(1, 8, 8)):
+            with self.subTest(value=type(value).__name__):
+                self.assertEqual([], self.gate.check_lazy_status(value=value, 图像编辑设置=editor))
+                direct = self.gate.run(value, False, 图像编辑设置=editor)
+                self.assertIs(value, direct["result"][0])
+                pending = self.gate.run(value, True, 图像编辑设置=editor)["ui"]["eagle_review"][0]
+                approved = self.gate.run(确认令牌=pending["token"])
+                self.assertIs(value, approved["result"][0])
+
     def test_pending_batch_previews_each_full_size_image_and_reuses_the_value(self):
         import folder_paths
         from PIL import Image
@@ -162,9 +173,248 @@ class ReviewGateTests(unittest.TestCase):
             self.assertEqual(saved, set(pathlib.Path(directory).rglob("*.png")))
 
     def test_comparison_input_does_not_replace_text_or_create_a_preview_for_it(self):
-        result = self.gate.run("文字结果", False, 对比图像=torch.zeros((1, 2, 2, 3)))
+        result = self.gate.run("文字结果", False, 对比图像=torch.zeros((1, 2, 2, 3)), 颜色校准强度=1.0)
         self.assertEqual(("文字结果",), result["result"])
         self.assertEqual([], result["ui"]["eagle_review"][0].get("reference_images", []))
+
+    def test_color_match_preview_and_approval_use_the_same_corrected_pixels(self):
+        import folder_paths
+        from PIL import Image
+
+        edited = torch.tensor([0.57, 0.42, 0.35]).expand(1, 12, 20, 3).clone()
+        reference = torch.full((1, 8, 15, 3), 0.45)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            pending = self.gate.run(edited, True, "", "color-review", 对比图像=reference, 颜色校准强度=1.0)
+            payload = pending["ui"]["eagle_review"][0]
+            approved = self.gate.run(None, True, payload["token"], "color-review", 颜色校准强度=0.0)
+            corrected = approved["result"][0]
+            self.assertEqual(edited.shape, corrected.shape)
+            self.assertLess(float(corrected[..., 0].mean() - corrected[..., 2].mean()), 0.02)
+            self.assertAlmostEqual(float(edited[0, 0, 0, 0]), 0.57, places=6)
+            preview = payload["images"][0]
+            with Image.open(pathlib.Path(directory, preview["subfolder"], preview["filename"])) as image:
+                self.assertEqual(tuple((corrected[0, 0, 0] * 255).int().tolist()), image.getpixel((0, 0)))
+            self.assertTrue(payload["reference_images"])
+
+    def test_color_match_is_optional_and_available_with_confirmation_disabled(self):
+        import folder_paths
+
+        edited = torch.tensor([0.45, 0.40, 0.32]).expand(1, 7, 9, 3)
+        reference = torch.full_like(edited, 0.40)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            for inputs in ({"对比图像": reference, "颜色校准强度": 0.0},
+                           {"颜色校准强度": 1.0}, {"颜色校准强度": ""}):
+                self.assertIs(edited, self.gate.run(edited, False, **inputs)["result"][0])
+            bypass = self.gate.run(edited, False, 对比图像=reference, 颜色校准强度=0.5)
+            self.assertEqual("bypass", bypass["ui"]["eagle_review"][0]["state"])
+            self.assertLess(float(bypass["result"][0][0, 0, 0, 0]), float(edited[0, 0, 0, 0]))
+
+    async def _request_color_preview(self, candidate, revision, strength, *, origin="http://localhost", **options):
+        from aiohttp.test_utils import make_mocked_request
+        from eagle_suite_review_test_package.eagle_suite import review_gate
+
+        request = make_mocked_request("POST", "/eagle_review/color_preview",
+                                      headers={"Host": "localhost", "Origin": origin})
+        request.json = mock.AsyncMock(return_value={
+            "node_id": "51", "candidate_id": candidate["candidate_id"],
+            "revision": revision, "strength": strength, **options,
+        })
+        result = await review_gate.review_color_preview(request)
+        return result.status, json.loads(result.text)
+
+    def test_color_controls_advertise_full_matching_and_default_to_lab(self):
+        methods, options = self.gate.INPUT_TYPES()["optional"]["颜色校准方式"]
+        self.assertEqual([
+            "Lab 颜色匹配", "RGB 颜色匹配", "直方图匹配", "保亮度纠偏", "参考色彩匹配",
+        ], methods)
+        self.assertEqual("Lab 颜色匹配", options["default"])
+        self.assertIn("亮度", options["tooltip"])
+
+    def test_full_color_methods_live_preview_report_actual_settings_and_approve_exact_pixels(self):
+        import folder_paths
+        from PIL import Image
+        from eagle_suite_review_test_package.eagle_suite.review_color_match import match_reference_colors
+
+        ramp = torch.linspace(.16, .54, 12 * 20).reshape(1, 12, 20, 1)
+        image = ramp * torch.tensor([.90, .65, .55]) + .03
+        reference = ramp * torch.tensor([.70, .80, .95]) + .20
+        original = image.clone()
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            for method in ("Lab 颜色匹配", "RGB 颜色匹配", "直方图匹配", "参考色彩匹配"):
+                with self.subTest(method=method):
+                    prompt = {"51": {"class_type": "EagleReviewGate", "inputs": {}}}
+                    extra = {"workflow": {"nodes": [{"id": 51, "type": "EagleReviewGate"}]}}
+                    pending = self.gate.run(image, unique_id="51", 对比图像=reference,
+                                            prompt=prompt, extra_pnginfo=extra)["ui"]["eagle_review"][0]
+                    self.assertIn("原图", pending["summary"])
+                    status, updated = asyncio.run(self._request_color_preview(pending, 1, .85, method=method))
+                    self.assertEqual(200, status, updated)
+                    self.assertIn("Lab 颜色匹配" if method == "参考色彩匹配" else method, updated["summary"])
+                    self.assertIn("强度 0.85", updated["summary"])
+                    stored, stored_extra = self.gate.pending_metadata("51", updated["token"])
+                    self.assertEqual({"颜色校准强度": .85, "颜色校准方式": method}, stored["51"]["inputs"])
+                    self.assertEqual(method, stored_extra["workflow"]["nodes"][0]["widgets_values_named"]["颜色校准方式"])
+                    approved = self.gate.run(unique_id="51", 确认令牌=updated["token"])
+                    expected = match_reference_colors(image, reference, .85, method)
+                    torch.testing.assert_close(expected, approved["result"][0])
+                    [preview] = updated["images"]
+                    with Image.open(pathlib.Path(directory, preview["subfolder"], preview["filename"])) as png:
+                        self.assertEqual(tuple((expected[0, 2, 3] * 255).int().tolist()), png.getpixel((3, 2)))
+                    self.assertEqual(updated["summary"], approved["ui"]["eagle_review"][0]["summary"])
+            torch.testing.assert_close(original, image)
+
+    def test_live_color_recomputes_from_original_and_approves_the_displayed_full_resolution(self):
+        import folder_paths
+        from PIL import Image
+        from eagle_suite_review_test_package.eagle_suite.review_color_match import match_reference_colors
+
+        edited = torch.tensor([0.57, 0.42, 0.35]).expand(1, 12, 20, 3).clone()
+        reference = torch.full((1, 8, 15, 3), 0.45)
+        node = {"id": 51, "type": "EagleReviewGate", "widgets_values": [True, "", False, 0.2]}
+        prompt = {"51": {"class_type": "EagleReviewGate", "inputs": {"颜色校准强度": 0.2}}}
+        extra = {"workflow": {"nodes": [node]}}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            candidate = self.gate.run(edited, unique_id="51", 对比图像=reference,
+                                      颜色校准强度=.2, prompt=prompt, extra_pnginfo=extra)["ui"]["eagle_review"][0]
+            self.assertTrue(candidate.get("color_adjustable"))
+            for revision, strength in [(1, 1), (2, 0), (3, .5)]:
+                status, latest = asyncio.run(self._request_color_preview(
+                    candidate, revision, strength, method="参考色彩匹配",
+                ))
+                self.assertEqual(200, status, latest)
+                self.assertEqual(candidate["candidate_id"], latest["candidate_id"])
+                self.assertEqual(revision, latest["revision"])
+                expected = match_reference_colors(edited, reference, strength, method="参考色彩匹配")
+                [image] = latest["images"]
+                with Image.open(pathlib.Path(directory, image["subfolder"], image["filename"])) as png:
+                    self.assertEqual((20, 12), png.size)
+                    self.assertEqual(tuple((expected[0, 0, 0] * 255).int().tolist()), png.getpixel((0, 0)))
+            self.assertEqual(5, len(list(pathlib.Path(directory).rglob("*.png"))),
+                             "retain the original once alongside revised previews")
+            stored_prompt, stored_extra = self.gate.pending_metadata("51", latest["token"])
+            self.assertEqual({"颜色校准强度": .5, "颜色校准方式": "参考色彩匹配"}, stored_prompt["51"]["inputs"])
+            self.assertEqual([True, "", False, .5, "参考色彩匹配"], stored_extra["workflow"]["nodes"][0]["widgets_values"])
+            self.assertEqual(stored_extra["workflow"], latest["workflow"])
+            self.assertEqual(.2, prompt["51"]["inputs"]["颜色校准强度"])
+            self.assertEqual([True, "", False, .2], node["widgets_values"])
+            expired = self.gate.run(unique_id="51", 确认令牌=candidate["token"])
+            self.assertEqual("expired", expired["ui"]["eagle_review"][0]["state"])
+            approved = self.gate.run(unique_id="51", 确认令牌=latest["token"])
+            torch.testing.assert_close(expected, approved["result"][0])
+            history = approved["ui"]["eagle_review"][0]
+            self.assertEqual("approved", history["state"])
+            self.assertEqual(latest["images"], history.get("images"))
+            self.assertEqual(latest["workflow"], history["workflow"])
+            self.assertEqual(candidate["reference_images"], history["reference_images"])
+            self.assertNotIn("token", history)
+            self.assertEqual(candidate["candidate_id"], history["candidate_id"])
+
+    def test_failed_live_adjustment_cannot_release_a_previous_revision(self):
+        import folder_paths
+
+        image = torch.zeros(1, 2, 3, 3)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            candidate = self.gate.run(image, unique_id="51", 对比图像=image)["ui"]["eagle_review"][0]
+            with mock.patch.object(type(self.gate), "_render_color_revision", side_effect=OSError("fixture")):
+                with self.assertLogs(level="ERROR"):
+                    self.assertEqual(500, asyncio.run(self._request_color_preview(candidate, 1, .5))[0])
+            expired = self.gate.run(unique_id="51", 确认令牌=candidate["token"])
+            self.assertEqual("expired", expired["ui"]["eagle_review"][0]["state"])
+            status, latest = asyncio.run(self._request_color_preview(candidate, 2, .5))
+            self.assertEqual(200, status, latest)
+            approved = self.gate.run(unique_id="51", 确认令牌=latest["token"])
+            self.assertEqual("approved", approved["ui"]["eagle_review"][0]["state"])
+
+    def test_live_adjustment_uses_the_nested_gate_execution_id(self):
+        import folder_paths
+
+        image = torch.zeros(1, 2, 3, 3)
+        prompt = {"5:3": {"class_type": "EagleReviewGate", "inputs": {"颜色校准强度": 0}}}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            pending = self.gate.run(image, unique_id="5:3", 对比图像=image,
+                                    prompt=prompt)["ui"]["eagle_review"][0]
+            self.assertEqual("5:3", pending.get("node_id"))
+            self.assertEqual(409, asyncio.run(self._request_color_preview(pending, 1, .5, node_id="3"))[0])
+            status, latest = asyncio.run(self._request_color_preview(pending, 1, .5, node_id=pending["node_id"]))
+            self.assertEqual(200, status, latest)
+            corrected_prompt, _ = self.gate.pending_metadata("5:3", latest["token"])
+            self.assertEqual(.5, corrected_prompt["5:3"]["inputs"]["颜色校准强度"])
+
+    def test_live_color_rejects_unsupported_reference_invalid_strength_and_foreign_origin(self):
+        import folder_paths
+
+        image = torch.zeros(1, 2, 3, 3)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            def pending(reference):
+                return self.gate.run(image, unique_id="51", 对比图像=reference)["ui"]["eagle_review"][0]
+
+            unsupported = pending(image.expand(2, -1, -1, -1))
+            self.assertFalse(unsupported["color_adjustable"])
+            status, _ = asyncio.run(self._request_color_preview(unsupported, 1, .5))
+            self.assertEqual(409, status)
+            supported = pending(image)
+            for strength in (float("nan"), float("inf"), -1, 2, True, "0.5"):
+                status, _ = asyncio.run(self._request_color_preview(supported, 1, strength))
+                self.assertEqual(400, status, strength)
+            status, _ = asyncio.run(self._request_color_preview(supported, 1, .5, origin="http://evil.example"))
+            self.assertEqual(403, status)
+            status, _ = asyncio.run(self._request_color_preview(supported, 1, .5, method="无效方式"))
+            self.assertEqual(400, status)
+            self.assertEqual(200, asyncio.run(self._request_color_preview(supported, 1, .5))[0])
+            self.assertEqual(409, asyncio.run(self._request_color_preview(supported, 1, .5))[0])
+
+    def test_live_color_cannot_approve_during_a_render_or_publish_after_candidate_replacement(self):
+        import threading
+        import folder_paths
+
+        image = torch.zeros(1, 2, 3, 3)
+        original_render = self.gate._render_color_revision
+
+        async def during_render():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+
+            def delayed_render(*args):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the color worker")
+                return original_render(*args)
+
+            candidate = self.gate.run(image, unique_id="51", 对比图像=image)["ui"]["eagle_review"][0]
+            with mock.patch.object(type(self.gate), "_render_color_revision", side_effect=delayed_render):
+                task = asyncio.create_task(self._request_color_preview(candidate, 1, .5))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    self.assertIsNone(self.gate.pending_metadata("51", candidate["token"]))
+                    approval = self.gate.run(unique_id="51", 确认令牌=candidate["token"])
+                    self.assertEqual("expired", approval["ui"]["eagle_review"][0]["state"])
+                    replacement = self.gate.run("新候选", unique_id="51")["ui"]["eagle_review"][0]
+                finally:
+                    release.set()
+                self.assertEqual(409, (await task)[0])
+            approved = self.gate.run(unique_id="51", 确认令牌=replacement["token"])
+            self.assertEqual(("新候选",), approved["result"])
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            folder_paths, "get_temp_directory", return_value=directory,
+        ):
+            asyncio.run(during_render())
+            self.assertEqual([], list(pathlib.Path(directory).rglob("LiveColor_*.png")))
 
     def test_input_thumbnail_is_resized_and_cannot_read_outside_media_directories(self):
         import io
@@ -193,6 +443,50 @@ class ReviewGateTests(unittest.TestCase):
                 self.assertEqual(404, thumbnail("../private.png").status)
                 self.assertEqual(404, thumbnail(str(root / "private.png")).status)
 
+    def test_preview_transfer_copies_exact_file_and_keeps_existing_input(self):
+        from aiohttp.test_utils import make_mocked_request
+        import folder_paths
+        from eagle_suite_review_test_package.eagle_suite import review_gate
+
+        def transfer(item, origin="http://localhost"):
+            async def request_transfer():
+                request = make_mocked_request("POST", "/eagle_review/transfer_image",
+                                              headers={"Host": "localhost", "Origin": origin})
+                request.json = mock.AsyncMock(return_value=item)
+                result = await review_gate.review_transfer_image(request)
+                return result.status, json.loads(result.text)
+
+            return asyncio.run(request_transfer())
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            temp_dir = root / "temp"
+            input_dir = root / "input"
+            temp_dir.mkdir()
+            input_dir.mkdir()
+            with mock.patch.object(folder_paths, "get_temp_directory", return_value=str(temp_dir)), \
+                    mock.patch.object(folder_paths, "get_input_directory", return_value=str(input_dir)):
+                pending = self.gate.run(torch.ones((1, 8, 12, 4)), True, "", "transfer-preview")
+                item = pending["ui"]["eagle_review"][0]["images"][0]
+                original = temp_dir / item["subfolder"] / item["filename"]
+                copied = input_dir / item["filename"]
+                self.assertEqual(403, transfer(item, "http://different.local")[0])
+                self.assertEqual(400, transfer({**item, "filename": "../private.png"})[0])
+                self.assertEqual(400, transfer({**item, "subfolder": "../"})[0])
+                expected = {"name": item["filename"], "subfolder": "", "type": "input"}
+                self.assertEqual((200, expected), transfer(item))
+                self.assertEqual((200, expected), transfer(item))
+                self.assertEqual(original.read_bytes(), copied.read_bytes())
+                copied.write_bytes(b"existing input")
+                status, alternate = transfer(item)
+                self.assertEqual(200, status)
+                self.assertNotEqual(expected["name"], alternate["name"])
+                self.assertEqual(b"existing input", copied.read_bytes())
+                self.assertEqual(original.read_bytes(), (input_dir / alternate["name"]).read_bytes())
+                original.unlink()
+                self.assertEqual(404, transfer(item)[0])
+                self.assertFalse(list(input_dir.glob(".eagle-review-*")))
+
     def test_any_contract_and_comfy_ui_payload(self):
         from comfy_execution.graph_utils import ExecutionBlocker
         from execution import get_output_from_returns
@@ -201,6 +495,8 @@ class ReviewGateTests(unittest.TestCase):
         definition = self.gate.INPUT_TYPES()
         self.assertEqual("*", definition["required"]["value"][0])
         self.assertTrue(definition["required"]["value"][1]["lazy"])
+        self.assertEqual(("*",), self.gate.RETURN_TYPES)
+        self.assertEqual(("结果",), self.gate.RETURN_NAMES)
         self.assertIs(NODE_CLASS_MAPPINGS["EagleReviewGate"], type(self.gate))
         output, ui, _, = get_output_from_returns(
             [self.gate.run("review text", True, "", "node-4")], type(self.gate)
@@ -374,9 +670,9 @@ class ExecutionIsolationIntegrationTests(unittest.TestCase):
                 prompt_id, inputs, submission.get("partial_execution_targets")))
             self.assertTrue(valid, error)
             self.assertFalse(node_errors)
-            executor.execute(inputs, prompt_id, submission["extra_data"], execute_outputs=outputs)
-            self.assertTrue(executor.success, executor.status_messages)
-            return executor.history_result["outputs"]["2"]["eagle_review"][0]
+            run = executor.execute(inputs, prompt_id, submission["extra_data"], execute_outputs=outputs) or executor
+            self.assertTrue(run.success, run.status_messages)
+            return run.history_result["outputs"]["2"]["eagle_review"][0]
 
         with tempfile.TemporaryDirectory() as scratch, mock.patch.dict(comfy_nodes.NODE_CLASS_MAPPINGS, registry), \
                 mock.patch.object(comfy_nodes.args, "disable_metadata", False):

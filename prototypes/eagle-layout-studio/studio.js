@@ -1570,6 +1570,190 @@ async function prepareLayout(includeHidden = false) {
   return { state: snapshot, draft: snapshotDraft() };
 }
 
+function setupPromptAssist() {
+  const trigger = byId('prompt-assist');
+  const dialog = byId('prompt-assist-dialog');
+  const form = byId('prompt-assist-form');
+  const fields = byId('prompt-assist-fields');
+  const brief = byId('prompt-assist-request');
+  const generate = byId('prompt-assist-generate');
+  const apply = byId('prompt-assist-apply');
+  const status = byId('prompt-assist-status');
+  const preview = byId('prompt-assist-preview');
+  let nextId = 0;
+  let active;
+  let proposal;
+
+  function projectVersion(project) {
+    // Uploading a local preview can add a server digest without changing the layout.
+    return JSON.stringify(project, (key, value) => key === 'serverAsset' ? undefined : value);
+  }
+
+  function showStatus(message, error = false) {
+    status.textContent = message;
+    status.hidden = !message;
+    status.toggleAttribute('data-error', error);
+  }
+
+  function finishRequest() {
+    clearTimeout(active?.timer);
+    active = null;
+    fields.disabled = false;
+    generate.disabled = false;
+    generate.textContent = '生成草案';
+  }
+
+  function clearProposal() {
+    proposal = null;
+    preview.replaceChildren();
+    preview.hidden = true;
+    apply.hidden = true;
+  }
+
+  function reset(message = '') {
+    const interrupted = Boolean(active || proposal);
+    finishRequest();
+    clearProposal();
+    showStatus(interrupted ? message : '', interrupted && Boolean(message));
+  }
+
+  function buildProposal(suggestion, request) {
+    const next = snapshotDraft();
+    const entries = [];
+    if (typeof suggestion?.summary === 'string' && suggestion.summary.trim() &&
+        suggestion.summary !== next.summary && (!request.onlyMissing || !next.summary.trim())) {
+      next.summary = suggestion.summary;
+      entries.push(['整体描述', suggestion.summary]);
+    }
+    if (!next.regions.length && Array.isArray(suggestion?.new_regions)) {
+      const newIds = new Set();
+      for (const row of suggestion.new_regions) {
+        if (!row || typeof row.id !== 'string' || !row.id || newIds.has(row.id) || !REGION_TYPES.includes(row.type)) continue;
+        const region = makeRegion(next, row.type, row, {
+          id: row.id, name: textValue(row.name), caption: textValue(row.caption),
+        });
+        newIds.add(region.id);
+        next.regions.push(region);
+        entries.push([region.name, region.caption]);
+      }
+    }
+    const captions = new Map((Array.isArray(suggestion?.regions) ? suggestion.regions : [])
+      .filter(row => typeof row?.id === 'string' && typeof row.caption === 'string' && row.caption.trim())
+      .map(row => [row.id, row.caption]));
+    for (const row of next.regions) {
+      const caption = captions.get(row.id);
+      if (!caption || caption === row.caption || row.hidden || isFieldLocked(row, 'caption') ||
+          (request.onlyMissing && row.caption.trim())) continue;
+      row.caption = caption;
+      entries.push([row.name, caption]);
+    }
+    return { next, entries };
+  }
+
+  function receive(message) {
+    if (!active || message.requestId !== active.id) return;
+    const request = active;
+    finishRequest();
+    if (projectVersion(snapshotDraft()) !== request.version) {
+      showStatus('布局已更改，请重新生成草案。', true);
+      return;
+    }
+    if (message.error) {
+      showStatus(textValue(message.error) || '无法生成模型草案。', true);
+      return;
+    }
+    const { next, entries } = buildProposal(message.suggestion, request);
+    if (!entries.length) {
+      showStatus('模型没有返回可应用的文案。');
+      return;
+    }
+    proposal = { version: request.version, next };
+    for (const [label, content] of entries) {
+      const row = document.createElement('div');
+      const heading = document.createElement('strong');
+      const paragraph = document.createElement('p');
+      heading.textContent = label;
+      paragraph.textContent = content;
+      row.append(heading, paragraph);
+      preview.append(row);
+    }
+    showStatus('请预览后应用。');
+    preview.hidden = false;
+    apply.hidden = false;
+  }
+
+  trigger.hidden = false;
+  trigger.onclick = () => dialog.showModal();
+  byId('prompt-assist-close').onclick = () => dialog.close();
+  dialog.addEventListener('close', () => reset());
+  form.addEventListener('input', () => {
+    if (proposal) {
+      clearProposal();
+      showStatus('需求已更改，请重新生成草案。');
+    }
+  });
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (active) return;
+    const description = brief.value.trim();
+    const useReference = byId('prompt-assist-reference').checked;
+    clearProposal();
+    if (!description && !useReference) {
+      showStatus('请填写需求，或选择发送参考图。', true);
+      brief.focus();
+      return;
+    }
+
+    const source = snapshotDraft();
+    const request = { id: ++nextId, version: projectVersion(source), onlyMissing: byId('prompt-assist-missing').checked };
+    const message = {
+      type: 'eagle-layout:assist', requestId: request.id, request: description,
+      scene_mode: byId('prompt-assist-scene').value, language: byId('prompt-assist-language').value,
+      fill_policy: request.onlyMissing ? 'missing' : 'rewrite', use_reference: useReference,
+      state: { ...source, original: null, backgrounds: [] },
+    };
+    active = request;
+    fields.disabled = true;
+    generate.disabled = true;
+    generate.textContent = '生成中…';
+    showStatus('正在等待模型生成…');
+    request.timer = setTimeout(() => {
+      finishRequest();
+      showStatus('等待模型响应超时，请重试。', true);
+    }, 5 * 60 * 1000);
+    try {
+      if (useReference) {
+        const reference = [source.original, ...source.backgrounds.toReversed()]
+          .find(row => row && !row.hidden && (row.assetId || digestId(row.serverAsset)));
+        if (reference) {
+          if (!digestId(reference.serverAsset)) reference.serverAsset = await uploadReference(reference);
+          if (reference === source.original) message.state.original = reference;
+          else message.state.backgrounds = [reference];
+        }
+      }
+      if (active !== request) return;
+      if (projectVersion(snapshotDraft()) !== request.version) throw new Error('布局已更改，请重新生成草案。');
+      window.parent.postMessage(message, location.origin);
+    } catch (error) {
+      if (active !== request) return;
+      finishRequest();
+      showStatus(error.message, true);
+    }
+  };
+  apply.onclick = () => {
+    if (!proposal) return;
+    if (projectVersion(snapshotDraft()) !== proposal.version) {
+      reset('布局已更改，请重新生成草案。');
+      return;
+    }
+    commit(proposal.next);
+    dialog.close();
+    notify('文案已应用到草稿。');
+  };
+  return { receive, reset };
+}
+
+const promptAssist = nodeEmbed ? setupPromptAssist() : null;
 const readUpstream = byId('read-upstream-references');
 let nextReferenceRequest = 0;
 let referenceRead;
@@ -1630,6 +1814,10 @@ if (embed) {
   window.addEventListener('message', async event => {
     if (event.origin !== location.origin || event.source !== window.parent) return;
     const message = event.data;
+    if (message?.type === 'eagle-layout:assisted') {
+      promptAssist?.receive(message);
+      return;
+    }
     if (nodeEmbed && message?.type === 'eagle-layout:references') {
       await importUpstreamReferences(message);
       return;
@@ -1643,6 +1831,7 @@ if (embed) {
     }
     if (message?.type !== 'eagle-layout:init') return;
     finishReferenceRead(referenceRead);
+    promptAssist?.reset('布局已切换，请重新生成草案。');
     try {
       state = message.state ? normalizeProject(message.state) : createState();
       clearTextDraft();

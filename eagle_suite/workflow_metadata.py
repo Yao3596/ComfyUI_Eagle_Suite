@@ -94,7 +94,8 @@ def embed_workflow_in_media(media_path, bundle, ffmpeg_path):
         if media_path.suffix.lower() in {".mp4", ".mov"}:
             command += ["-movflags", "use_metadata_tags+faststart"]
         command.append(str(embedded_path))
-        result = subprocess.run(command, capture_output=True, text=True, timeout=300, check=False)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
+                                timeout=300, check=False)
         if result.returncode != 0 or not embedded_path.is_file() or embedded_path.stat().st_size == 0:
             detail = (result.stderr or "FFmpeg 未生成有效文件").strip().splitlines()[-1]
             return {"success": False, "message": f"容器元数据写入失败: {detail}"}

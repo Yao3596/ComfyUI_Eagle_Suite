@@ -62,9 +62,23 @@ def run_case(browser, frontend, artifacts, modern):
         expect(panel.locator(".dbs-background-stage")).to_contain_text("本批耗时",timeout=10000)
         expect(panel.locator(".dbs-background-save")).to_contain_text("最近保存：")
 
+        state["job"].update(status="retrying",running=True,phase="retrying",batch=50,effective_batch=25,
+            retry_at=time.time()+20,batch_started_at=0,error_code="annotation_schema_invalid",
+            error_details={"field":"facets","row_index":2})
+        expect(panel.locator(".dbs-background-retry")).to_contain_text("后自动重试",timeout=10000)
+        expect(panel.locator(".dbs-background-batch-size")).to_contain_text("25 条（目标 50 条）")
+        expect(panel.locator(".dbs-background-error-field")).to_contain_text("第 3 条 · 分类")
+        expect(panel.get_by_role("button",name="暂停后台补全",exact=True)).to_be_enabled()
+        assert activity.count()==0,"backoff must not imply an active model request"
+        expect(panel.locator(".dbs-background-unlimited")).to_contain_text("运行总量不限")
+        expect(panel.get_by_role("spinbutton",name="单次请求上限")).not_to_be_visible()
+        retry_before=panel.locator(".dbs-background-retry").inner_text()
+        page.wait_for_timeout(1200)
+        assert panel.locator(".dbs-background-retry").inner_text()!=retry_before
+
         state["job"].update(status="paused",running=False,phase="paused",batch_started_at=0,last_batch_seconds=180,
             phase_started_at=time.time(),updated_at=time.time(),error_code="ReadTimeout",error_stage="generate",errors=2,
-            can_resume=True,needs_reattach=True,message="本批未完成；断点已保留。")
+            retry_at=0,error_details={},can_resume=True,needs_reattach=True,message="本批未完成；断点已保留。")
         expect(panel).to_contain_text("API 响应超时",timeout=10000)
         expect(panel.get_by_role("button",name="继续后台补全",exact=True)).to_be_enabled()
         assert activity.count()==0,"paused timeout cannot imply that a model is still running"

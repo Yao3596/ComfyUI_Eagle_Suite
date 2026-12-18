@@ -3,11 +3,15 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/js/danbooru_search_vue.js', import.meta.url), 'utf8');
-const start = source.indexOf('    async function readbackSelectedAnnotations(');
-const readback = source.slice(start >= 0 ? start : source.indexOf('    async function refreshAppliedTranslations('), source.indexOf('    async function saveTranslation('));
-const enrichStart = source.indexOf('    async function enrichSelectedTags(');
-const enrich = source.slice(enrichStart, source.indexOf('    function syncSelection()',enrichStart));
-const handler = source.slice(source.indexOf('    props.node._dbsReceiveAnnotation = result => {'), source.indexOf('    if (props.node._dbsReverseResult)'));
+function section(first, next) {
+  const start = source.indexOf(first);
+  const end = source.indexOf(next, start);
+  assert.ok(start >= 0 && end > start, 'Missing Danbooru fixture boundary: ' + first + ' … ' + next);
+  return source.slice(start, end);
+}
+const readback = section('async function readbackSelectedAnnotations(', 'async function saveTranslation(');
+const enrich = section('async function enrichSelectedTags(', 'function syncSelection(');
+const handler = section('props.node._dbsReceiveAnnotation = result => {', 'if (props.node._dbsReverseResult)');
 
 function fixture(known = {}, connected = true) {
   const widget = {name:'selection_data',value:'{}'};

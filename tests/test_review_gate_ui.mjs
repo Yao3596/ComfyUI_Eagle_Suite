@@ -57,6 +57,7 @@ async function createGate(mode = "instant-running", legacyAuto = true) {
     createElement() {
       return {
         style: {}, classList: { toggle() {} }, children: [], listeners: {},
+        setAttribute(name, value) { this[name] = value; },
         append(...items) { this.children.push(...items); },
         addEventListener(name, callback) { this.listeners[name] = callback; },
       };
@@ -193,4 +194,60 @@ async function createGate(mode = "instant-running", legacyAuto = true) {
   assert.equal(h.calls.length, 0, "a preview-only run must not start another round without a downstream output");
 }
 
-console.log("Review gate single execution and auto-queue interaction: PASS");
+{
+  const { gate } = await createGate("disabled", false);
+  const upstream = { outputs: [{ type: "STRING" }] };
+  const link = { origin_id: 8, origin_slot: 0, type: "IMAGE" };
+  gate.graph = { getNodeById: () => upstream };
+  gate.inputs = [{ name: "value", type: "IMAGE", label: "自定义输入", link: 15 }];
+  gate.getInputLink = () => gate.inputs[0].link == null ? null : link;
+  gate.outputs = [{ name: "结果", type: "IMAGE" }];
+  gate.onConfigure();
+  assert.equal(gate.inputs[0].type, "*", "serialized input must never pin the accepted type");
+  assert.equal(gate.inputs[0].label, "自定义输入");
+  assert.equal(gate.inputs[0].localized_name, "预览输入");
+  assert.equal(gate.outputs[0].localized_name, "确认结果");
+  assert.equal(gate.outputs[0].type, "STRING", "live output takes precedence over stale workflow data");
+  function anyOption() {
+    const options = [{ content: "已有选项" }];
+    gate.getExtraMenuOptions(null, options);
+    assert.equal(options.length, 2);
+    return options.find(item => item?.content?.includes("输出始终使用 ANY"));
+  }
+  gate.outputs[0].label = "自定义输出";
+  gate.properties = { other: true };
+  const widgetCount = gate.widgets.length;
+  gate.onExecuted({ eagle_review: [{ state: "pending", token: "keep" }] });
+  anyOption().callback();
+  assert.equal(gate._eagleReviewToken, "keep", "a display-mode change cannot discard the pending candidate");
+  assert.equal(gate.outputs[0].type, "*");
+  assert.equal(gate.properties.eagleReviewAlwaysAny, true);
+  upstream.outputs[0].type = "AUDIO";
+  gate.onConnectionsChange(1, 0, true, link);
+  assert.equal(gate.outputs[0].type, "*");
+  gate.outputs[0].type = "IMAGE";
+  gate.onConfigure();
+  assert.equal(gate.outputs[0].type, "*", "persisted ANY overrides stale output data");
+  anyOption().callback();
+  assert.equal(gate.outputs[0].type, "AUDIO", "disabling ANY restores the present source immediately");
+  assert.equal(gate.properties.eagleReviewAlwaysAny, false);
+  assert.equal(gate.properties.other, true);
+  assert.equal(gate.outputs[0].label, "自定义输出");
+  assert.equal(gate.widgets.length, widgetCount);
+  for (const type of ["IMAGE", "AUDIO", "LATENT", "MASK", "IMAGE,VIDEO", "CUSTOM_TYPE", "*"]) {
+    upstream.outputs[0].type = type;
+    gate.onConnectionsChange(1, 0, true, link);
+    assert.equal(gate.outputs[0].type, type);
+    assert.equal(gate.inputs[0].type, "*");
+  }
+  gate.onExecuted({ eagle_review: [{ state: "pending", token: "stale" }] });
+  assert.equal(gate._eagleReviewToken, "stale");
+  gate.inputs[0].link = null;
+  gate.onConnectionsChange(1, 0, false, link);
+  assert.equal(gate.outputs[0].type, "*");
+  assert.equal(gate._eagleReviewToken, "");
+  assert.equal(gate.inputs[0].name, "value");
+  assert.deepEqual(gate.outputs.map(output => output.name), ["结果"]);
+}
+
+console.log("Review gate ports, single execution and auto-queue interaction: PASS");

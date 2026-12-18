@@ -1,6 +1,7 @@
 import { app } from "../../../scripts/app.js";
 
 const STYLE_ID = "eagle-text-studio-style";
+const PREVIEW_CACHE = "eagleTextStudioPreviews";
 const SEPARATOR_DEFAULT_VERSION = 2;
 
 function installStyles() {
@@ -29,6 +30,22 @@ function firstValue(value, fallback = "") {
   return value ?? fallback;
 }
 
+function savedPreview(node) {
+  const preview = node.graph?.extra?.[PREVIEW_CACHE]?.[node.id];
+  return typeof preview?.text === "string" ? preview : null;
+}
+
+function renderPreview(node, result) {
+  const view = node._eagleTextStudio;
+  if (!view) return;
+  view.preview.textContent = result?.text || "暂无输出";
+  view.preview.classList.toggle("eagle-text-studio__empty", !result?.text);
+  view.stats.textContent = result?.stats ?? "等待执行";
+  view.status.textContent = result?.status ?? "连接下游或直接运行节点即可查看结果";
+  view.status.classList.toggle("is-warning", Boolean(result && result.status !== "处理完成"));
+  node.setDirtyCanvas?.(true, true);
+}
+
 function migrateSeparatorDefault(node) {
   node.properties = {...(node.properties || {})};
   if (Number(node.properties.eagleTextStudioSeparatorDefaultVersion || 0) >= SEPARATOR_DEFAULT_VERSION) return;
@@ -53,15 +70,12 @@ function createPreview(node) {
   title.textContent = "输出预览";
   const stats = document.createElement("span");
   stats.className = "eagle-text-studio__stats";
-  stats.textContent = "等待执行";
   head.append(title, stats);
 
   const status = document.createElement("div");
   status.className = "eagle-text-studio__status";
-  status.textContent = "连接下游或直接运行节点即可查看结果";
   const preview = document.createElement("pre");
-  preview.className = "eagle-text-studio__preview eagle-text-studio__empty";
-  preview.textContent = "暂无输出";
+  preview.className = "eagle-text-studio__preview";
   root.append(head, status, preview);
 
   node.addDOMWidget("text_studio_preview", "div", root, {
@@ -73,6 +87,7 @@ function createPreview(node) {
     getHeight: () => 150,
   });
   node._eagleTextStudio = { root, stats, status, preview };
+  renderPreview(node, null);
   const width = Math.max(440, Number(node.size?.[0]) || 440);
   const height = Math.max(520, Number(node.size?.[1]) || 520);
   node.setSize([width, height]);
@@ -95,22 +110,31 @@ app.registerExtension({
     nodeType.prototype.onConfigure = function () {
       const result = previousConfigure?.apply(this, arguments);
       migrateSeparatorDefault(this);
+      renderPreview(this, savedPreview(this));
       return result;
     };
 
     const previousExecuted = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (data) {
-      previousExecuted?.apply(this, arguments);
-      const view = this._eagleTextStudio;
-      if (!view || !data) return;
-      const output = String(firstValue(data.text, ""));
-      const status = String(firstValue(data.status, "处理完成"));
-      view.preview.textContent = output || "暂无输出";
-      view.preview.classList.toggle("eagle-text-studio__empty", !output);
-      view.stats.textContent = String(firstValue(data.stats, ""));
-      view.status.textContent = status;
-      view.status.classList.toggle("is-warning", status !== "处理完成");
-      this.setDirtyCanvas?.(true, true);
+      const result = previousExecuted?.apply(this, arguments);
+      if (!data) return result;
+      const text = firstValue(data.text, null);
+      if (typeof text !== "string") return result;
+      const preview = {
+        text,
+        stats: String(firstValue(data.stats)),
+        status: String(firstValue(data.status, "处理完成")),
+      };
+      const previous = savedPreview(this);
+      if (this.graph && (previous?.text !== text || previous.stats !== preview.stats || previous.status !== preview.status)) {
+        // Workflow metadata is persisted without changing the execution graph.
+        app.canvas?.emitBeforeChange?.();
+        const extra = this.graph.extra ??= {};
+        extra[PREVIEW_CACHE] = { ...extra[PREVIEW_CACHE], [this.id]: preview };
+        app.canvas?.emitAfterChange?.();
+      }
+      renderPreview(this, preview);
+      return result;
     };
 
     const previousRemoved = nodeType.prototype.onRemoved;
@@ -118,6 +142,13 @@ app.registerExtension({
       const view = this._eagleTextStudio;
       this._eagleTextStudio = null;
       view?.root?.remove?.();
+      const extra = this.graph?.extra;
+      if (extra?.[PREVIEW_CACHE]?.[this.id]) {
+        const previews = { ...extra[PREVIEW_CACHE] };
+        delete previews[this.id];
+        if (Object.keys(previews).length) extra[PREVIEW_CACHE] = previews;
+        else delete extra[PREVIEW_CACHE];
+      }
       return previousRemoved?.apply(this, arguments);
     };
   },

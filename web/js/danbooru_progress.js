@@ -78,8 +78,25 @@ export function annotationProgressView(job = {}, observation, now = Date.now()) 
     : observation?.connectionError ? '状态连接暂时不可用，尚未确认后台状态' : '等待后台状态确认';
   const diagnosticText = ({ReadTimeout:'API 响应超时；本批未保存，可调整后继续。',ConnectTimeout:'API 连接超时；请检查连接后继续。',
     Timeout:'API 请求超时；本批未保存，可调整后继续。',ConnectionError:'API 连接失败；请检查服务后继续。'})[job.error_code] || '';
+  const retrying = job.status === 'retrying';
+  const retryAt = timestamp(job.retry_at);
+  const retrySeconds = Math.max(0, Math.ceil((retryAt - currentServerTime) / 1000));
+  const retryText = !retrying ? '' : retryAt && retrySeconds > 0
+    ? `${duration(retrySeconds)}后自动重试，无需手动继续`
+    : '等待自动重试排队，无需手动继续';
+  const targetBatch = count(job.batch), effectiveBatch = count(job.effective_batch) || targetBatch;
+  const batchSizeText = targetBatch ? `当前每次最多 ${effectiveBatch} 条（目标 ${targetBatch} 条） · 运行总量不限` : '';
+  const fieldLabels = {name:'英文标签',cn_name:'中文注释',facets:'分类',confidence:'置信度',kind:'用途',rating:'评级',note:'注释说明'};
+  const details = job.error_details || {};
+  const field = [...new Set([details.field,...(Array.isArray(details.fields) ? details.fields : [])])]
+    .map(key => fieldLabels[key]).filter(Boolean).join('、');
+  const errorFieldText = field ? `${Number.isInteger(details.row_index) && details.row_index >= 0 ? `本批第 ${details.row_index + 1} 条 · ` : ''}${field}格式需要修正` : '';
+  const retryDiagnostic = retrying && job.error_code
+    ? (String(job.error_code).startsWith('annotation_') || job.error_code === 'model_output_truncated'
+      ? '本批模型结果未通过校验，未写入；将缩小批次自动重试。'
+      : '本批请求未完成，未写入；将按退避时间自动重试。') : diagnosticText;
   return {total,processed,saved,fraction,percentText,phaseText,batchText,elapsedText,previousBatchText,lastSavedText,refreshText,
-    diagnosticText,active:activeStatus && !stale,stale};
+    diagnosticText:retryDiagnostic,retryText,batchSizeText,errorFieldText,active:activeStatus && !retrying && !stale,stale};
 }
 
 /** A display clock, deliberately independent of network, graph or queue APIs. */

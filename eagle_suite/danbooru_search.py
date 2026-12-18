@@ -37,8 +37,10 @@ from aiohttp import web
 
 from .route_registry import route
 from .logger import logger
-from .danbooru_background import AnnotationError
+from .danbooru_background import AnnotationError, _RETRYABLE_ANNOTATIONS, _safe_error_details
 from .danbooru_tag_format import readable_tag, tag_identity, format_prompt
+from . import danbooru_gacha as _gacha_policy
+from .danbooru_suggestions import suggest_exclusion_tags
 from .danbooru_library import (
     Library, FACETS, CATEGORIES, PoliteClient, bootstrap as bootstrap_library,
     sync as sync_library, translation_prompt,
@@ -69,6 +71,7 @@ _library_job_lock = threading.Lock()
 _library_apply_lock = threading.Lock()
 _library_stop = threading.Event()
 _library_job = {"running": False, "message": "尚未运行"}
+_exclusion_suggestion_slots = asyncio.Semaphore(2)
 
 DANBOORU_BASE = "https://danbooru.donmai.us"
 PAGE_LIMIT = 40
@@ -80,6 +83,7 @@ _tag_embeddings = None        # np.ndarray  (N, dim)
 _tag_translations = None      # { tag: cn_name }
 _tag_catalog = None           # 标签数据文件中的轻量元数据（抽卡使用，不加载模型）
 _gacha_buckets = None         # {prompt_kind: [catalog row]}
+_gacha_v2_catalog = None       # bounded catalog, including character traits
 _gacha_catalog_source = None  # sqlite / csv / parquet (reported to the UI)
 _selection_cache = {}         # { node_id: {selections, selected_tags, ...} }
 _engine = None                # danbooru_engine.core.engine.DanbooruTagger
@@ -179,6 +183,10 @@ DEFAULT_SETTINGS = {
     "enable_model_calls": False,
     # 抽卡默认直接使用标签数据文件，不加载模型，也不要求选择图片。
     "gacha_provider": "database",
+    "gacha_controls_version": 1,  # legacy direct callers; new UI nodes explicitly save v2
+    "gacha_groups": dict(_gacha_policy.GROUP_DEFAULTS),
+    "gacha_character_mode": "fixed",
+    "gacha_character_groups": dict(_gacha_policy.CHARACTER_DEFAULTS),
     "gacha_category_counts": {
         "outfit": 2, "action": 2, "expression": 1, "scene": 2,
         "environment": 2, "composition": 1, "lighting": 1,
@@ -1115,15 +1123,26 @@ async def route_search(request):
         strategy = str(settings.get("search_mode") or "hybrid")
         limit = max(10, min(200, int(settings.get("search_result_limit", 80))))
         popularity = max(0.0, min(1.0, float(settings.get("search_popularity_weight", 0.15))))
-        direct = await asyncio.to_thread(_direct_catalog_search, query, category, show_nsfw, limit, popularity) if strategy in {"direct", "hybrid"} else []
+        direct = []
         semantic, semantic_keywords = [], []
-        if strategy in {"semantic", "hybrid"}:
-            try:
-                semantic, semantic_keywords = await _search_with_engine(query, search_mode, category, show_nsfw)
-            except Exception:
-                if strategy == "semantic":
-                    raise
-                logger.warning("[DanbooruSearch] 混合搜索的语义模型不可用，已仅返回直接匹配", exc_info=True)
+        if strategy == "hybrid":
+            direct, semantic_response = await asyncio.gather(
+                asyncio.to_thread(_direct_catalog_search, query, category, show_nsfw, limit, popularity),
+                _search_with_engine(query, search_mode, category, show_nsfw),
+                return_exceptions=True,
+            )
+            if isinstance(direct, BaseException):
+                raise direct
+            if isinstance(semantic_response, asyncio.CancelledError):
+                raise semantic_response
+            if isinstance(semantic_response, Exception):
+                logger.warning("[DanbooruSearch] 混合搜索的语义模型不可用，已仅返回直接匹配", exc_info=semantic_response)
+            else:
+                semantic, semantic_keywords = semantic_response
+        elif strategy == "direct":
+            direct = await asyncio.to_thread(_direct_catalog_search, query, category, show_nsfw, limit, popularity)
+        elif strategy == "semantic":
+            semantic, semantic_keywords = await _search_with_engine(query, search_mode, category, show_nsfw)
         if strategy == "direct":
             results, keywords = direct, _tokenize_query(query)
         elif strategy == "semantic":
@@ -1172,6 +1191,26 @@ async def route_search(request):
     except Exception as e:
         traceback.print_exc()
         return web.json_response({"success": False, "error": str(e)}, status=500)
+
+
+@route("GET", "/danbooru_search/exclusion_suggestions")
+async def route_exclusion_suggestions(request):
+    """Local-only autocomplete; never loads a semantic model or follows a URL."""
+    query = request.query.get("q", "")
+    try:
+        limit = int(request.query.get("limit", "12"))
+        if not isinstance(query, str) or len(query) > 100 or limit < 1:
+            raise ValueError()
+    except (TypeError, ValueError):
+        return web.json_response({"success": False, "error": "invalid_query"}, status=400)
+    try:
+        async with _exclusion_suggestion_slots:
+            result = await asyncio.to_thread(suggest_exclusion_tags, LIBRARY_PATH, query, min(30, limit))
+        return web.json_response({"success": True, **result})
+    except ValueError:
+        return web.json_response({"success": False, "error": "invalid_query"}, status=400)
+    except Exception:
+        return web.json_response({"success": False, "error": "local_suggestions_unavailable"}, status=503)
 
 
 @route("POST", "/danbooru_search/related")
@@ -1378,13 +1417,27 @@ def _fetch_posts(tags, page, limit, rating_filter, include_page_info=False,
         # 跳过没有图片的项
         if not (p.get("file_url") or p.get("large_file_url") or p.get("preview_file_url")):
             continue
+        asset = p.get("media_asset")
+        asset = asset if isinstance(asset, dict) else {}
+        variants = {
+            item.get("type"): item.get("url")
+            for item in (asset.get("variants") or [])
+            if isinstance(item, dict) and isinstance(item.get("type"), str) and item.get("url")
+        }
+        gallery_preview = variants.get("360x360") or variants.get("720x720") or variants.get("180x180")
+        if not gallery_preview and p.get("file_ext") in {"mp4", "webm", "zip", "swf"}:
+            gallery_preview = p.get("preview_file_url")
         posts.append({
             "id": p.get("id"),
+            "media_asset_id": p.get("media_asset_id") or asset.get("id"),
+            "md5": p.get("md5") or asset.get("md5"),
+            "pixel_hash": p.get("pixel_hash") or asset.get("pixel_hash"),
+            "gallery_preview_url": gallery_preview,
             "file_url": p.get("file_url"),
             "large_file_url": p.get("large_file_url"),
             "preview_file_url": p.get("preview_file_url"),
-            "image_width": p.get("image_width"),
-            "image_height": p.get("image_height"),
+            "image_width": p.get("image_width") or asset.get("image_width"),
+            "image_height": p.get("image_height") or asset.get("image_height"),
             "rating": p.get("rating"),
             "score": p.get("score"),
             "fav_count": p.get("fav_count"),
@@ -1455,7 +1508,8 @@ async def route_get_settings(request):
         settings = dict(load_settings())
         settings["api_key_set"] = bool(settings.get("danbooru_api_key"))
         settings["danbooru_api_key"] = ""
-        return web.json_response({"success": True, "settings": settings})
+        return web.json_response({"success": True, "settings": settings,
+                                  "capabilities": {"gacha_controls_version": 2, "exclusion_suggestions": True}})
     except Exception as e:
         return web.json_response({"success": False, "error": str(e)})
 
@@ -1542,9 +1596,9 @@ def _library_model(rows, settings):
             max_new_tokens=4096, temperature=0.1, top_p=0.95)
     elif provider in {"api_profile", "local_openai"}:
         import requests
+        from . import api_config_manager as cm
         key = ""
         if provider == "api_profile":
-            from . import api_config_manager as cm
             profile_name = settings.get("gacha_api_profile", "")
             if not profile_name:
                 raise ValueError("请明确选择 LLM Profile；词库翻译不自动使用活动配置")
@@ -1557,9 +1611,7 @@ def _library_model(rows, settings):
             base, model = settings.get("gacha_local_url", ""), settings.get("gacha_local_model", "")
         if not base or not model:
             raise ValueError("模型地址或名称为空")
-        endpoint = base.rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint += "/chat/completions"
+        endpoint = cm.api_endpoint(base, "/chat/completions")
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         response = requests.post(endpoint, headers=headers, timeout=(10, 120), json={
             "model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
@@ -1679,10 +1731,23 @@ def _parse_library_model_payload(content):
     raise AnnotationError("annotation_json_invalid", details={"output_chars": len(text)})
 
 
-def _library_model_from_ports(rows, api_config=None, local_model=None, clip=None):
+def _library_model_from_ports(rows, api_config=None, local_model=None, clip=None, retry_hint=None):
     """Translate/classify exactly one candidate batch through canvas ports."""
     kind, transport = _select_library_port_transport(api_config, local_model, clip)
     system, prompt = translation_prompt(rows)
+    if (isinstance(retry_hint, dict) and type(retry_hint.get("code")) is str
+            and retry_hint["code"] in _RETRYABLE_ANNOTATIONS):
+        # Only fixed schema guidance and allowed field IDs cross this boundary.
+        # Do not put prior model text, exceptions or connection data in a prompt.
+        fields = _safe_error_details(retry_hint).get("fields", [])
+        prompt += (
+            "\n格式校正重试：上次结果未通过结构校验，本批尚未保存。请严格按上文既定 JSON 结构重新生成当前 DATA 全部项。"
+            "name 必须原样保留，不得遗漏、增加或重命名；只能使用列出的 kind/facets/rating 值，"
+            "confidence 必须是 0..1 的 JSON 数字（不能是字符串或布尔值）。"
+            "无法确定的内容按既定不确定格式处理，不得编造分类。"
+            + ("重点核对字段：" + ", ".join(fields) + "。" if fields else "")
+            + "仅返回完整 JSON 数组，不要说明文字或 Markdown。"
+        )
     if kind == "clip":
         from .danbooru_clip import generate_with_clip
         content, label = generate_with_clip(transport["clip"], system, prompt, max_tokens=4096, temperature=.1)
@@ -1714,9 +1779,7 @@ def _library_model_from_ports(rows, api_config=None, local_model=None, clip=None
         import requests
         from . import api_config_manager as cm
         key = cm.decode_api_key(transport["key"]) or transport["key"]
-        endpoint = transport["base"].rstrip("/")
-        if not endpoint.endswith("/chat/completions"):
-            endpoint += "/chat/completions"
+        endpoint = cm.api_endpoint(transport["base"], "/chat/completions")
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = "Bearer " + key
@@ -1834,9 +1897,7 @@ def _generate_text_from_ports(system, prompt, api_config=None, local_model=None,
     import requests
     from . import api_config_manager as cm
     key = cm.decode_api_key(transport["key"]) or transport["key"]
-    endpoint = transport["base"].rstrip("/")
-    if not endpoint.endswith("/chat/completions"):
-        endpoint += "/chat/completions"
+    endpoint = cm.api_endpoint(transport["base"], "/chat/completions")
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -1914,7 +1975,7 @@ def _selected_library_rows(library, selected_tags, batch, requested_tags):
 
 def _run_library_port_fill(request, node_id, api_config=None, local_model=None, selected_tags=None, clip=None):
     """Run one enrichment batch, either legacy one-shot or opt-in per queue."""
-    global _tag_translations, _gacha_buckets, _gacha_catalog_source, _semantic_catalog_dirty
+    global _tag_translations, _gacha_buckets, _gacha_v2_catalog, _gacha_catalog_source, _semantic_catalog_dirty
     request = request if isinstance(request, dict) else {}
     continuous = bool(request.get("continuous", False))
     selected_only = bool(request.get("selected_only", False))
@@ -1992,6 +2053,7 @@ def _run_library_port_fill(request, node_id, api_config=None, local_model=None, 
                     _semantic_catalog_dirty = True
         _tag_translations = None
         _gacha_buckets = None
+        _gacha_v2_catalog = None
         _gacha_catalog_source = None
         return {**result, "message": message}
     except Exception as error:
@@ -2003,7 +2065,7 @@ def _run_library_port_fill(request, node_id, api_config=None, local_model=None, 
 
 
 def _run_library_job(action, pages, batch, settings):
-    global _tag_translations, _gacha_buckets, _gacha_catalog_source, _semantic_catalog_dirty
+    global _tag_translations, _gacha_buckets, _gacha_v2_catalog, _gacha_catalog_source, _semantic_catalog_dirty
     def progress(value):
         with _library_job_lock:
             _library_job["progress"] = value
@@ -2063,6 +2125,7 @@ def _run_library_job(action, pages, batch, settings):
             raise ValueError("Unknown library action")
         _tag_translations = None
         _gacha_buckets = None
+        _gacha_v2_catalog = None
         _gacha_catalog_source = None
         if action in {"seed", "bootstrap", "tags", "translate"}:
             _semantic_catalog_dirty = True
@@ -2076,24 +2139,26 @@ def _run_library_job(action, pages, batch, settings):
             _library_job.update(running=False, message=message)
 
 
-def _background_infer(rows, api_config=None, local_model=None, clip=None):
+def _background_infer(rows, api_config=None, local_model=None, clip=None, retry_hint=None):
     with _library_job_lock:
         if _library_job.get("running"):
             raise ValueError("另一个词库任务正在运行，请稍后继续后台补全。")
         _library_job.update(running=True, action="background", message="后台补全正在处理一批标签")
     try:
         return _library_model_from_ports(rows, api_config=api_config, local_model=local_model,
-                                         **({"clip": clip} if clip is not None else {}))
+                                         **({"clip": clip} if clip is not None else {}),
+                                         **({"retry_hint": retry_hint} if retry_hint is not None else {}))
     finally:
         with _library_job_lock:
             _library_job.update(running=False, message="后台批次已结束")
 
 
 def _background_annotations_saved():
-    global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_catalog_source
+    global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_v2_catalog, _gacha_catalog_source
     _semantic_catalog_dirty = True
     _tag_translations = None
     _gacha_buckets = None
+    _gacha_v2_catalog = None
     _gacha_catalog_source = None
 
 
@@ -2210,7 +2275,7 @@ async def route_ollama_models(request):
 
 @route("POST", "/danbooru_search/library")
 async def route_library_action(request):
-    global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_catalog_source
+    global _semantic_catalog_dirty, _tag_translations, _gacha_buckets, _gacha_v2_catalog, _gacha_catalog_source
     try:
         data = await request.json()
         if not isinstance(data, dict):
@@ -2229,6 +2294,7 @@ async def route_library_action(request):
             _semantic_catalog_dirty = True
             _tag_translations = None
             _gacha_buckets = None
+            _gacha_v2_catalog = None
             _gacha_catalog_source = None
             return web.json_response({"success": True, "result": result, "annotation": result})
         elif action == "stop":
@@ -2241,6 +2307,7 @@ async def route_library_action(request):
                 _semantic_catalog_dirty = True
                 _tag_translations = None
                 _gacha_buckets = None
+                _gacha_v2_catalog = None
                 _gacha_catalog_source = None
         elif action == "edit_translation":
             await asyncio.to_thread(
@@ -2248,6 +2315,7 @@ async def route_library_action(request):
             _semantic_catalog_dirty = True
             _tag_translations = None
             _gacha_buckets = None
+            _gacha_v2_catalog = None
             _gacha_catalog_source = None
         else:
             if action not in {"bootstrap", "seed", "tags", "groups", "wiki", "translate", "export"}:
@@ -2282,11 +2350,12 @@ async def route_tag_data_status(request):
 async def route_reload_tag_data(request):
     """Refresh CSV/SQLite sources and rebuild the bounded semantic snapshot."""
     try:
-        global _tag_translations, _tag_catalog, _gacha_buckets, _gacha_catalog_source
+        global _tag_translations, _tag_catalog, _gacha_buckets, _gacha_v2_catalog, _gacha_catalog_source
         global _semantic_catalog_dirty
         _tag_translations = None
         _tag_catalog = None
         _gacha_buckets = None
+        _gacha_v2_catalog = None
         _gacha_catalog_source = None
         _semantic_catalog_dirty = True
         _unload_semantic_models()
@@ -2549,21 +2618,32 @@ def _infer_gacha_facets(item):
     return facets
 
 
+GACHA_NODE_SETTING_KEYS = (
+    "gacha_controls_version", "gacha_groups", "gacha_character_mode",
+    "gacha_character_groups", "gacha_history_id",
+    "gacha_content_level", "gacha_holding_mode", "gacha_avoid_holding",
+    "gacha_excluded_tags", "gacha_context", "gacha_facet_modes",
+    "gacha_category_modes", "gacha_density", "gacha_allocation_mode",
+    "gacha_facet_group_preferences", "gacha_provider", "gacha_category_counts",
+    "gacha_facet_counts", "gacha_model_planning", "gacha_avoid_duplicates",
+    "gacha_seed", "gacha_online_query", "gacha_min_post_count",
+)
+
+
 def _gacha_runtime_settings(overrides=None):
     settings = dict(load_settings())
     if isinstance(overrides, dict):
-        for key in (
-            "gacha_content_level", "gacha_holding_mode", "gacha_avoid_holding",
-            "gacha_excluded_tags", "gacha_context", "gacha_facet_modes",
-            "gacha_category_modes", "gacha_density", "gacha_allocation_mode",
-            "gacha_facet_group_preferences",
-        ):
+        for key in GACHA_NODE_SETTING_KEYS:
             if key in overrides:
                 settings[key] = overrides[key]
     holding_mode = str(settings.get("gacha_holding_mode") or "").lower()
     if holding_mode not in {"none", "daily", "weapon", "any"}:
         holding_mode = "none" if bool(settings.get("gacha_avoid_holding", True)) else "any"
     settings["gacha_holding_mode"] = holding_mode
+    if str(settings.get("gacha_controls_version", "")) == "2":
+        settings = _gacha_policy.normalize(settings)
+        if isinstance(overrides, dict):
+            settings["node_id"] = str(overrides.get("node_id") or "")
     return settings
 
 
@@ -2588,7 +2668,11 @@ def _gacha_item_allowed(item, settings):
     value = str(item.get("tag") or item.get("name") or "").strip().lower().replace(" ", "_")
     facets = _infer_gacha_facets(item)
     facet_modes = settings.get("gacha_facet_modes") or {}
-    if any(str(facet_modes.get(facet) or "") == "off" for facet in facets):
+    if str(settings.get("gacha_controls_version", "")) == "2":
+        if not _gacha_policy.permitted(item, _gacha_policy.normalize(settings), _infer_gacha_facets,
+                                       _infer_prompt_kind(value)):
+            return False
+    elif any(str(facet_modes.get(facet) or "") == "off" for facet in facets):
         return False
     is_holding = bool(
         facets & {"action.holding", "action.gripping"}
@@ -2773,7 +2857,10 @@ def _build_gacha_buckets():
     if _gacha_buckets is not None:
         return _gacha_buckets
     buckets = {kind: [] for kind in PROMPT_KIND_LABELS}
-    for item in _load_gacha_catalog():
+    # Share one bounded source pool across nodes. A global popularity cutoff
+    # here would permanently hide candidates from nodes with a lower cutoff;
+    # the final weighted pick applies each node's own threshold instead.
+    for item in _load_gacha_catalog({"gacha_min_post_count": 0}):
         tag = item.get("tag") or item.get("name") or ""
         if item.get("category") != "general" or not re.fullmatch(r"[a-z0-9_()'\-]+", tag):
             continue
@@ -2791,7 +2878,7 @@ def _build_gacha_buckets():
 def _weighted_pick(rows, count, rng, excluded, settings=None):
     settings = _gacha_runtime_settings(settings)
     try:
-        min_count = max(0, int(load_settings().get("gacha_min_post_count", 5000)))
+        min_count = max(0, int(settings.get("gacha_min_post_count", 5000)))
     except (TypeError, ValueError):
         min_count = 5000
     candidates = [
@@ -2827,11 +2914,142 @@ def _is_gacha_source(item):
     return isinstance(item, dict) and str(item.get("source") or "").startswith("gacha")
 
 
+def _v2_catalog():
+    global _gacha_v2_catalog
+    if _gacha_v2_catalog is None:
+        _gacha_v2_catalog = list(_load_gacha_catalog({"gacha_min_post_count": 0}))[:100000]
+    return _gacha_v2_catalog
+
+
+def _database_gacha_v2(context, seed, initial, controls, settings):
+    controls = controls if isinstance(controls, dict) else {}
+    reference_context = ""
+    if settings.get("include_selected_image_tags", True):
+        image_values = []
+        for selection in controls.get("selections") or []:
+            if not isinstance(selection, dict):
+                continue
+            if isinstance(selection.get("tags"), list):
+                image_values.extend(selection["tags"][:4096 - len(image_values)])
+            groups = selection.get("tag_groups") or {}
+            for values in groups.values() if isinstance(groups, dict) else []:
+                if isinstance(values, list):
+                    image_values.extend(values[:4096 - len(image_values)])
+            if len(image_values) >= 4096:
+                break
+        reference_context = ", ".join(value for value in image_values if isinstance(value, str))
+    rows = _v2_catalog()
+    if controls.get("_gacha_provider_card"):
+        rows = [row for row in rows if _gacha_policy.trait_slots(row, _infer_gacha_facets)]
+    _, infer, enrich = _v2_metadata([context, reference_context] + list(controls.get("selected_tags") or []) + list(initial or []))
+    local_resample = controls.get("_gacha_local_resample")
+    resample = (lambda attempt: [enrich(item) for item in local_resample(attempt)]) if callable(local_resample) else None
+    result = _gacha_policy.draw(settings, seed, rows, context,
+        [enrich(item) for item in controls.get("selected_tags") or []],
+        [enrich(item) for item in initial or []], _gacha_item_allowed,
+        infer, _infer_prompt_kind, reference_context, resample)
+    result["data_source"] = _gacha_catalog_source or "sqlite"
+    return result
+
+
+def _v2_metadata(values=()):
+    metadata = {tag_identity(row.get("tag") or row.get("name")): row for row in _v2_catalog()}
+    # Draw candidates stay bounded. Only tags already present in this request
+    # receive exact indexed lookups for rare approved trait classifications.
+    missing, seen = [], set()
+    for value in values:
+        value = value.get("tag") if isinstance(value, dict) else value
+        for leaf in _gacha_policy.prompt_leaves(value):
+            name = _gacha_policy.tag_identity(leaf)
+            if name and name not in seen and tag_identity(name) not in metadata:
+                seen.add(name)
+                missing.append(name)
+                if len(missing) >= 4096:
+                    break
+        if len(missing) >= 4096:
+            break
+    if missing and os.path.isfile(LIBRARY_PATH):
+        try:
+            metadata.update({tag_identity(name): row for name, row in Library(LIBRARY_PATH).lookup(missing).items()})
+        except Exception:
+            logger.warning("[DanbooruSearch] 当前标签分类补查不可用，保留已有特征。")
+    def enrich(item):
+        if not isinstance(item, dict):
+            return item
+        row = metadata.get(tag_identity(item.get("tag"))) or {}
+        # Keep user editing/pinning fields; fill verified safety/taxonomy data.
+        return {**row, **item,
+                "facets": sorted(set(row.get("facets") or []) | set(item.get("facets") or [])),
+                "rating": row.get("rating") or item.get("rating", "unknown"),
+                "nsfw": row.get("nsfw", item.get("nsfw"))}
+    def infer(item):
+        return _infer_gacha_facets(enrich(item))
+    return metadata, infer, enrich
+
+
+def _draw_gacha_v2(provider, context, seed, controls, selections=None, connected=None):
+    """One final gate and node history for manual and execute/provider paths."""
+    controls = {**controls, "selections": selections if selections is not None else controls.get("selections") or []}
+    settings = _gacha_runtime_settings(controls)
+    if provider == "database" and connected is None:
+        return _database_gacha(context, seed, constraints=controls)
+    try:
+        if connected is not None:
+            card = connected()
+        elif provider == "rules":
+            card = _rule_gacha(context, seed, controls)
+        elif provider == "gallery":
+            card = _gallery_gacha(selections or [], context, seed, controls)
+        elif provider == "danbooru_random":
+            card = _danbooru_random_gacha(context, seed, controls)
+        elif not settings.get("enable_model_calls", False) or controls.get("_gacha_allow_model") is False:
+            raise ValueError("语言模型/API 调用总开关已关闭")
+        else:
+            card = _llm_gacha(context, provider,
+                controls.get("profile_name") or settings.get("gacha_api_profile", ""),
+                controls.get("local_url") or settings.get("gacha_local_url", ""),
+                controls.get("local_model") or settings.get("gacha_local_model", ""),
+                controls.get("comfy_model") or settings.get("gacha_comfy_model", ""),
+                controls.get("comfy_device") or settings.get("gacha_comfy_device", "auto"),
+                controls.get("comfy_dtype") or settings.get("gacha_comfy_dtype", "bf16"),
+                45, controls, None)
+    except Exception:
+        if connected is not None and controls.get("_gacha_strict_connected"):
+            raise
+        # Do not persist provider exception text (it can include API URLs/keys).
+        result = _database_gacha(context, seed, constraints=controls)
+        result["warning"] = "所选来源不可用，已回退本地标签库。" + str(result.get("warning") or "")
+        return result
+    # Provider cards are checked even when a provider or extension returned
+    # tags without consulting the local controls. Character-only DB candidates
+    # add real appearance variation independently of old seven-slot pools.
+    local_resample = None
+    if connected is None and provider in {"rules", "gallery"}:
+        def local_resample(attempt):
+            try:
+                base = int(seed)
+            except (TypeError, ValueError):
+                base = -1
+            next_seed = base + attempt if base >= 0 else -1
+            if provider == "rules":
+                alternative = _rule_gacha(context, next_seed, controls)
+            else:
+                alternative = _gallery_gacha(selections or [], context, next_seed, controls)
+            card.update(alternative)
+            return alternative.get("tags") or []
+    result = _database_gacha(context, seed, card.get("tags") or [], constraints={
+        **controls, "_gacha_provider_card": True, "_gacha_local_resample": local_resample})
+    result.update({key: card[key] for key in ("name", "provider", "post_id", "validated") if key in card})
+    return result
+
+
 def _database_gacha(character_tags="", seed=-1, initial_items=None, missing_only=False, constraints=None):
     """从本地 SQLite 词库抽卡；CSV 仅在词库不可用时作为后备。"""
     global _gacha_counter
-    _gacha_counter += 1
     settings = _gacha_runtime_settings(constraints)
+    if str(settings.get("gacha_controls_version", "")) == "2":
+        return _database_gacha_v2(character_tags, seed, initial_items, constraints, settings)
+    _gacha_counter += 1
     allocation_mode = str(settings.get("gacha_allocation_mode") or "smart")
     fine_counts = settings.get("gacha_facet_counts") or {}
     if allocation_mode == "exact" and any(int(value or 0) > 0 for key, value in fine_counts.items() if key in FACETS):
@@ -2956,6 +3174,18 @@ def _danbooru_random_gacha(character_tags="", seed=-1, constraints=None):
     post_tags = str(post.get("tag_string_general") or "").split()
     metadata = Library(LIBRARY_PATH).lookup(post_tags) if os.path.isfile(LIBRARY_PATH) else {}
     post_rating = str(post.get("rating") or "general")
+    if str(settings.get("gacha_controls_version", "")) == "2":
+        # Return source candidates; the shared v2 boundary performs the one
+        # draw/history write, including independent character slot changes.
+        items = []
+        for tag in post_tags[:4096]:
+            candidate = dict(metadata.get(tag) or {"tag": tag, "rating": post_rating})
+            candidate.update(tag=tag, source="gacha_danbooru", enabled=True,
+                             translation=translations.get(tag, ""))
+            if tag not in excluded and _gacha_item_allowed(candidate, settings):
+                items.append(candidate)
+        return {"name": f"Danbooru 随机帖子 #{post.get('id', '?')}", "provider": "danbooru_random",
+                "post_id": post.get("id"), "tags": items}
     for tag in post_tags:
         if tag in excluded or any(
             re.search(pattern, tag)
@@ -3024,11 +3254,15 @@ def _rule_gacha(character_tags="", seed=-1, constraints=None):
         base = int(seed)
     except (TypeError, ValueError):
         base = -1
-    index = (_gacha_counter - 1 if base < 0 else base + _gacha_counter - 1) % len(pool)
-    card = pool[index]
-    variant_index = (_gacha_counter - 1) % 4 if len(pool) == 1 else None
-    name = card["name"] if variant_index is None else f"{card['name']} · 方案 {variant_index + 1}"
     settings = _gacha_runtime_settings(constraints)
+    v2 = str(settings.get("gacha_controls_version", "")) == "2"
+    if v2:
+        index = random.Random(None if base < 0 else base).randrange(len(pool))
+    else:
+        index = (_gacha_counter - 1 if base < 0 else base + _gacha_counter - 1) % len(pool)
+    card = pool[index]
+    variant_index = ((random.Random(None if base < 0 else base).randrange(4) if v2 else _gacha_counter - 1) % 4) if len(pool) == 1 else None
+    name = card["name"] if variant_index is None else f"{card['name']} · 方案 {variant_index + 1}"
     items = [item for item in _gacha_items_from_card(card, variant_index) if _gacha_item_allowed(item, settings)]
     return {"name": name, "tags": items, "provider": "rules"}
 
@@ -3339,18 +3573,18 @@ def _llm_gacha(
         if config_manager.normalize_model_type(profile.get("model_type"), profile.get("model", "")) != config_manager.MODEL_TYPE_LLM:
             raise ValueError("选中的 API Profile 不是 LLM 类型")
         key = config_manager.decode_api_key(profile.get("api_key", ""))
-        base_url = str(profile.get("base_url") or "").rstrip("/")
+        base_url = str(profile.get("base_url") or "")
         model = str(profile.get("model") or "").strip()
     else:
         key = ""
-        base_url = str(local_url or "").rstrip("/")
+        base_url = str(local_url or "")
         model = str(local_model or "").strip()
-    if not base_url or not model:
+    if not base_url.rstrip("/") or not model:
         raise ValueError("缺少 LLM Base URL 或 Model")
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    endpoint = base_url if base_url.rstrip("/").endswith("/chat/completions") else f"{base_url}/chat/completions"
+    endpoint = config_manager.api_endpoint(base_url, "/chat/completions")
     user_content = prompt
     image_inputs = [image for image in (images or []) if isinstance(image, torch.Tensor)]
     if image_inputs and re.search(
@@ -3393,10 +3627,14 @@ async def route_gacha_profiles(request):
 async def route_gacha(request):
     try:
         data = await request.json()
-        settings = load_settings()
+        settings = _gacha_runtime_settings(data)
         provider = str(data.get("provider") or settings.get("gacha_provider") or "database")
         character_tags = str(data.get("character_tags") or "")
-        seed = data.get("seed", -1)
+        seed = data.get("seed", settings.get("gacha_seed", -1))
+        if str(settings.get("gacha_controls_version", "")) == "2":
+            result = await asyncio.to_thread(_draw_gacha_v2, provider, character_tags, seed, data,
+                                             data.get("selections") or [])
+            return web.json_response({"success": True, **result})
         if provider == "database":
             result = await asyncio.to_thread(_database_gacha, character_tags, seed, None, False, data)
         elif provider == "danbooru_random":
@@ -3462,6 +3700,7 @@ async def route_get_cache(request):
     return web.json_response({
         "success": True,
         "found": True,
+        **{key: entry[key] for key in GACHA_NODE_SETTING_KEYS if key in entry},
         "selections": entry.get("selections", []),
         "selected_tags": entry.get("selected_tags", []),
         "gallery_collapsed": bool(entry.get("gallery_collapsed", False)),
@@ -3483,6 +3722,7 @@ async def route_post_cache(request):
         data = await request.json()
         node_id = str(data.get("node_id", ""))
         _selection_cache[node_id] = {
+            **{key: data[key] for key in GACHA_NODE_SETTING_KEYS if key in data},
             "selections": data.get("selections", []),
             "selected_tags": data.get("selected_tags", []),
             "gallery_collapsed": bool(data.get("gallery_collapsed", False)),
@@ -3749,6 +3989,7 @@ class DanbooruVueSearchNode:
         selections = []
         selected_tags = None
         parsed = {}
+        gacha_report = None
         try:
             if selection_data:
                 parsed = json.loads(selection_data)
@@ -3757,6 +3998,9 @@ class DanbooruVueSearchNode:
                     selected_tags = parsed.get("selected_tags") or []
         except Exception:
             pass
+
+        if str(parsed.get("gacha_controls_version", "")) == "2":
+            parsed["node_id"] = str(node_id or parsed.get("node_id") or "")
 
         background_request = parsed.get("library_background_request")
         if "library_background_request" in parsed:
@@ -3833,6 +4077,12 @@ class DanbooruVueSearchNode:
                     if isinstance(item, dict) and item.get("enabled", True) and not _is_gacha_source(item)
                 ),
             ]))
+            if str(settings.get("gacha_controls_version", "")) == "2":
+                # Free-form creative intent is not a list of locked traits.
+                context = ", ".join(filter(None, [str(character_tags or "").strip(),
+                    ", ".join(item["tag"] for item in (reverse_report or {}).get("tags", [])),
+                    ", ".join(str(item.get("tag") or "") for item in (selected_tags or [])
+                        if isinstance(item, dict) and item.get("enabled", True) and not _is_gacha_source(item))]))
             try:
                 connected_planner = (
                     str(settings.get("gacha_allocation_mode") or "smart") == "smart"
@@ -3841,7 +4091,21 @@ class DanbooruVueSearchNode:
                     and bool(settings.get("enable_model_calls", False))
                     and (local_model is not None or clip is not None or api_config is not None)
                 )
-                if connected_planner:
+                if str(settings.get("gacha_controls_version", "")) == "2":
+                    connected = None
+                    if connected_planner:
+                        clip_planner_attempted = clip is not None and local_model is None
+                        connected = lambda: _connected_model_gacha(
+                            context, api_config=api_config, local_model=local_model,
+                            **({"clip": clip} if clip is not None else {}),
+                            settings_override=parsed,
+                            images=[reference_image] if reference_image is not None else None)
+                    card = _draw_gacha_v2(provider, context,
+                        parsed.get("gacha_seed", settings.get("gacha_seed", -1)),
+                        {**parsed, "selected_tags": selected_tags or [],
+                         "_gacha_allow_model": bool(enable_language_model),
+                         "_gacha_strict_connected": clip_planner_attempted}, selections, connected)
+                elif connected_planner:
                     clip_planner_attempted = clip is not None and local_model is None
                     try:
                         card = _connected_model_gacha(
@@ -3864,10 +4128,10 @@ class DanbooruVueSearchNode:
                         logger.warning(f"[DanbooruSearch] 在线抽卡失败，回退本地标签库: {error}")
                         card = _database_gacha(context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), constraints=parsed)
                 elif provider == "rules":
-                    card = _rule_gacha(context, parsed.get("gacha_seed", -1), parsed)
+                    card = _rule_gacha(context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), parsed)
                 elif provider == "gallery":
                     try:
-                        card = _gallery_gacha(selections, context, parsed.get("gacha_seed", -1), parsed)
+                        card = _gallery_gacha(selections, context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), parsed)
                     except Exception as error:
                         logger.warning(f"[DanbooruSearch] 画廊标签抽卡失败，回退本地标签库: {error}")
                         card = _database_gacha(context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), constraints=parsed)
@@ -3887,14 +4151,37 @@ class DanbooruVueSearchNode:
                     except Exception as error:
                         logger.warning(f"[DanbooruSearch] 自动 AI 抽卡失败，回退本地标签库: {error}")
                         card = _database_gacha(context, parsed.get("gacha_seed", settings.get("gacha_seed", -1)), constraints=parsed)
-                selected_tags = [item for item in (selected_tags or []) if not _is_gacha_source(item)]
-                selected_tags.extend(card.get("tags", []))
+                if str(settings.get("gacha_controls_version", "")) == "2":
+                    _, current_infer, current_enrich = _v2_metadata(selected_tags or [])
+                    selected_tags = _gacha_policy.merge_draw(
+                        [current_enrich(item) for item in selected_tags or []], card, current_infer)
+                    gacha_report = card
+                else:
+                    selected_tags = [item for item in (selected_tags or []) if not _is_gacha_source(item)]
+                    selected_tags.extend(card.get("tags", []))
             except Exception as error:
                 if clip_planner_attempted:
                     raise
                 logger.warning(f"[DanbooruSearch] 自动抽卡失败，保留当前标签: {error}")
 
         output_settings = load_settings()
+        gacha_keep_output = None
+        if str(parsed.get("gacha_controls_version", "")) == "2":
+            reference_values = [character_tags] + list(selected_tags or [])
+            reference_values.extend((reverse_report or {}).get("tags", []))
+            for selection in selections:
+                if not isinstance(selection, dict):
+                    continue
+                if isinstance(selection.get("tags"), list):
+                    reference_values.extend(selection["tags"])
+                for values in (selection.get("tag_groups") or {}).values():
+                    if isinstance(values, list):
+                        reference_values.extend(values)
+            _, gacha_infer, gacha_enrich = _v2_metadata(reference_values)
+            selected_tags, gacha_keep_output = _gacha_policy.output_policy(
+                [gacha_enrich(item) for item in selected_tags or []],
+                _gacha_runtime_settings(parsed), character_tags,
+                allowed=_gacha_item_allowed, infer=gacha_infer, kind=_infer_prompt_kind)
         tensors = []
         # 顶部标签编辑器、前置角色标签和已选图片完整标签共同组成输出。
         # 是否合并图片标签由设置控制，默认开启；这也修复了新版前端总是
@@ -3907,6 +4194,10 @@ class DanbooruVueSearchNode:
                 value = str(value or "").strip()
                 if not value:
                     continue
+                if gacha_keep_output is not None:
+                    value = gacha_keep_output(value)
+                    if not value:
+                        continue
                 all_tags.append(value)
                 tag_origins.setdefault(self._tag_identity(value), set()).add(source)
         external_tags = self._split_external_tags(character_tags)
@@ -4021,6 +4312,8 @@ class DanbooruVueSearchNode:
                             for tag in unique_tags],
         }
         ui = {"danbooru_output": [json.dumps(snapshot, ensure_ascii=False)]}
+        if gacha_report is not None:
+            ui["gacha_result"] = [json.dumps(gacha_report, ensure_ascii=False)]
         if reverse_report is not None:
             ui["reverse_result"] = [json.dumps(reverse_report, ensure_ascii=False)]
         if selected_fill_result is not None:

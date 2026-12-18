@@ -113,7 +113,8 @@ def run_case(browser, frontend, modern):
         start = panel.get_by_role("button", name="开始后台连续补全", exact=True)
         expect(start).to_be_visible()
         assert page.evaluate("window.backgroundQueueCalls.length") == 0, "A saved legacy toggle must never start a background job"
-        expect(panel.get_by_role("spinbutton", name="翻译单批")).to_have_value("25")
+        panel.get_by_text("高级请求设置", exact=True).click()
+        expect(panel.get_by_role("spinbutton", name="单次请求上限")).to_have_value("25")
         assert panel.get_by_role("checkbox").count()==0
         assert panel.locator('[data-annotation-name]').count()==0
         assert not state["annotation_reads"] and state["apply_calls"]==0

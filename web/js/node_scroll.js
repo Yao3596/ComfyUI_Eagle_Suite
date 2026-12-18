@@ -11,12 +11,11 @@ function captureWidgetScroll(event) {
   let root = target;
   while (root && !roots.has(root)) root = root.parentElement;
   if (!root?.closest?.('.lg-node[data-node-id]')) return;
-
   let element = target;
   while (element && root.contains(element)) {
     const vertical = event.deltaY && element.scrollHeight > element.clientHeight + 1;
     const horizontal = event.deltaX && element.scrollWidth > element.clientWidth + 1;
-    if (vertical || horizontal) {
+    if ((vertical || horizontal) && !element.matches('[data-eagle-wheel="canvas"]')) {
       const style = getComputedStyle(element);
       if ((vertical && /^(auto|scroll|overlay)$/.test(style.overflowY)) ||
           (horizontal && /^(auto|scroll|overlay)$/.test(style.overflowX))) {

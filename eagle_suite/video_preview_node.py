@@ -4,21 +4,17 @@ Eagle Suite - EagleVideoGifPreviewNode
 视频 / GIF / WEBP 预览节点
 
 接 VIDEO 对象（原生 comfy_api VideoInput，比如"创建视频"节点的输出）或 IMAGE 序列，
-保存到 ComfyUI temp 目录，在节点自身上内联播放/查看，不落地到 output 目录、不产生
-下游文件输出——纯预览用途，和 ComfyUI 原生 PreviewImage 的定位一致，只是换成视频/动图。
+保存到 ComfyUI temp 目录供节点内联播放，并通过对应类型的输出端口透传原始素材。
 
-UI 数据走当前 ComfyUI 的原生媒体约定：视频使用 ``video``，GIF/WebP 使用
-``images`` 并附加 ``animated`` 标记。前端据此接收
+UI 数据使用 ``images`` 并附加 ``animated`` 标记。前端据此接收
 {filename, subfolder, type, format} 并拼接 /view 请求地址。
 """
 
 import os
-import time
 import re
 import glob
 
 import numpy as np
-import torch
 from PIL import Image
 import folder_paths
 
@@ -31,10 +27,12 @@ class EagleVideoGifPreviewNode:
         return {
             "required": {},
             "optional": {
-                "video": ("VIDEO",),
-                "images": ("IMAGE",),
-                "fps": ("FLOAT", {"default": 8.0, "min": 0.1, "max": 120.0, "step": 0.1}),
-                "format": (["gif", "webp", "mp4"], {"default": "gif"}),
+                "video": ("VIDEO,IMAGE", {"tooltip": "接入原生视频或图像帧序列。"}),
+                "images": ("IMAGE", {"tooltip": "旧工作流兼容输入；新工作流使用合并的视频 / 图像端口。"}),
+                "fps": ("FLOAT", {"default": 8.0, "min": 0.1, "max": 120.0, "step": 0.1,
+                    "tooltip": "图像帧序列的预览帧率；原生 VIDEO 使用自身帧率和音轨。"}),
+                "format": (["gif", "webp", "mp4"], {"default": "gif",
+                    "tooltip": "图像帧序列的预览格式；原生 VIDEO 通过视频播放器预览。"}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
@@ -101,57 +99,35 @@ class EagleVideoGifPreviewNode:
             except OSError:
                 pass
 
-        # ── 端口穿透：video/images 都可接 VIDEO 对象或 IMAGE 张量 ──
+        # The legacy images argument remains available for saved API prompts.
         video_is_obj = self._is_video_object(video)
         images_is_obj = self._is_video_object(images)
+        source = video if video is not None else images
+        source_is_video = self._is_video_object(source)
+        video_out = video if video_is_obj else (images if images_is_obj else None)
+        images_out = (images if images is not None and not images_is_obj else None) if source_is_video else source
+        outputs = (video_out, images_out)
+        frames = []
 
-        # 1. 当 video 端口接到原生 VIDEO 对象时，优先直接保存为 MP4（保留音频/编码）
-        if video_is_obj:
+        # Direct native video preview preserves the original audio and encoding.
+        if source_is_video:
             filename = f"{prefix}.mp4"
             full_path = os.path.join(output_dir, filename)
             try:
-                video.save_to(full_path)
+                source.save_to(full_path)
                 ui = {"images": [{
                     "filename": filename, "subfolder": "", "type": "temp", "format": "video/mp4",
                 }], "animated": (True,)}
-                return {"ui": ui, "result": (video, images)}
+                return {"ui": ui, "result": outputs}
             except Exception as e:
                 logger.error(f"[EagleVideoGifPreview] VIDEO.save_to 失败: {e}")
-                # 失败则回退到提取帧再处理
-                frames = self._video_to_pil_frames(video)
-                if frames:
-                    return self._save_frames_with_passthrough(
-                        frames, prefix, output_dir, fps, format, video, images
-                    )
-                return {"ui": {"images": [], "animated": (False,)}, "result": (video, images)}
+                frames = self._video_to_pil_frames(source)
+        else:
+            frames = self._tensor_to_pil_frames(source)
 
-        # 2. 当 images 端口接到原生 VIDEO 对象时，提取帧再按 format 输出
-        if images_is_obj:
-            frames = self._video_to_pil_frames(images)
-            if frames:
-                return self._save_frames_with_passthrough(
-                    frames, prefix, output_dir, fps, format, video, images
-                )
-            return {"ui": {"images": [], "animated": (False,)}, "result": (video, images)}
-
-        # 3. 处理 IMAGE 张量（video 或 images 端口均可）
-        frames = []
-        if video is not None:
-            frames = self._tensor_to_pil_frames(video)
-        if not frames and images is not None:
-            frames = self._tensor_to_pil_frames(images)
-
-        if frames:
-            return self._save_frames_with_passthrough(
-                frames, prefix, output_dir, fps, format, video, images
-            )
-
-        return {"ui": {"images": [], "animated": (False,)}, "result": (video, images)}
-
-    def _save_frames_with_passthrough(self, frames, prefix, output_dir, fps, format, video_in, images_in):
-        """保存 PIL 帧序列并同时把原始输入从右侧端口穿透输出。"""
-        ui = self._save_frames(frames, prefix, output_dir, fps, format)
-        return {"ui": ui, "result": (video_in, images_in)}
+        ui = (self._save_frames(frames, prefix, output_dir, fps, format)
+              if frames else {"images": [], "animated": (False,)})
+        return {"ui": ui, "result": outputs}
 
     def _save_frames(self, frames, prefix, output_dir, fps, format):
         """把 PIL 帧序列保存为 gif/webp/mp4 并返回 ComfyUI UI 数据。"""
@@ -201,7 +177,7 @@ class EagleVideoGifPreviewNode:
             "format": mime,
         }
         # 统一使用 images 键返回，前端通过 format 识别视频/动图
-        return {"ui": {"images": [media], "animated": (len(frames) > 1 or mime.startswith("video/"),)}}
+        return {"images": [media], "animated": (len(frames) > 1 or mime.startswith("video/"),)}
 
 
 NODE_CLASS_MAPPINGS = {

@@ -33,9 +33,19 @@ def test_release_catalog_contains_no_user_imported_model_records_or_weights():
 def test_every_builtin_action_has_its_bundled_preview():
     source = (STUDIO / 'pose-actions.js').read_text('utf-8-sig')
     presets = source.split('export const ACTION_PRESETS = {', 1)[1].split('\n};', 1)[0]
-    names = [quoted or plain for quoted, plain in re.findall(r"^  (?:'([^']+)'|([a-z][a-z0-9-]*)):\s*\{", presets, re.M)]
-    assert names
+    names = [quoted or plain for quoted, plain in re.findall(r"^  (?:'([^']+)'|([a-z][a-z0-9-]*)):\s*(?:\{|cue\(|portrait\()", presets, re.M)]
+    assert len(names) == 28
     assert not [name for name in names if not (STUDIO / 'assets/action-previews' / f'{name}.webp').is_file()]
+
+
+def test_fbx_importmap_resolves_to_the_bundled_loader_and_shared_three_module():
+    html = (STUDIO / 'index.html').read_text('utf-8')
+    imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', html, re.S)[1])['imports']
+    loader = imports['./local-fbx.js'].split('?')[0]
+    assert loader == '/extensions/ComfyUI_Eagle_Suite/lib/eagle-pose-fbx.mjs'
+    assert (ROOT / 'web/lib/eagle-pose-fbx.mjs').is_file()
+    assert imports['eagle-pose-three'] == './vendor/three.module.js'
+    assert (STUDIO / imports['eagle-pose-three']).is_file()
 
 
 def test_optional_inference_backends_do_not_import_runtime_packages_at_startup():

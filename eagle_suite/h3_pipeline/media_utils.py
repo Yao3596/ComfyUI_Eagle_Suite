@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 
@@ -31,62 +32,22 @@ except Exception:  # 单元测试或旧版 ComfyUI 的兼容回退
 
 from ..utils import ensure_dir, get_cached_ffmpeg, is_safe_path
 from ..logger import logger
+from ..video_sources import (resolve_video_source,
+    materialized_video_path as shared_materialized_video_path, native_video as shared_native_video)
 
 
 def _resolve_video_path(video):
-    """把任意视频类型解析为文件路径字符串。"""
-    if video is None:
-        return None
-    if isinstance(video, (list, tuple)):
-        if not video:
-            return None
-        for item in video:
-            if isinstance(item, str) and os.path.isfile(item):
-                return item
-        video = video[0]
-    if isinstance(video, str):
-        path = video.strip()
-        return path if path and os.path.isfile(path) else None
-    try:
-        if hasattr(video, "get_stream_source"):
-            source = video.get_stream_source()
-            if isinstance(source, (str, Path)) and os.path.isfile(source):
-                return str(source)
-    except Exception:
-        pass
-    if isinstance(video, dict):
-        for key in ['video', 'path', 'file', 'filename', 'video_path', 'source']:
-            val = video.get(key)
-            if isinstance(val, str) and os.path.isfile(val):
-                return val
-    try:
-        for attr in ['video_path', 'path', 'file', 'filename', 'source']:
-            if hasattr(video, attr):
-                path = getattr(video, attr)
-                if isinstance(path, str) and os.path.isfile(path):
-                    return path
-    except Exception:
-        pass
-    try:
-        path = str(video).strip()
-        if os.path.isfile(path):
-            return path
-    except Exception:
-        pass
-    return None
+    return resolve_video_source(video)
+
+
+@contextmanager
+def materialized_video_path(video):
+    with shared_materialized_video_path(video) as path:
+        yield path
 
 
 def native_video(path):
-    """把持久化文件包装为 ComfyUI 原生 VIDEO；无效路径返回 None。"""
-    if not path or not os.path.isfile(path):
-        return None
-    if VideoFromFile is None:
-        return str(path)
-    try:
-        return VideoFromFile(os.path.abspath(path))
-    except Exception as error:
-        logger.warning(f"[H3Pipeline] 创建原生 VIDEO 失败 ({path}): {error}")
-        return None
+    return shared_native_video(path)
 
 
 def _check_ffmpeg():
@@ -310,18 +271,41 @@ def frames_to_video(frames, out_path, fps, codec="libx264", crf=18, pixel_format
     return str(out_path)
 
 
-def trim_video(in_path, out_path, start, end, unit="sec", fps=24):
+def trim_video(in_path, out_path, start, end, unit="sec", fps=24, mute_output=False):
     """按时间或帧裁剪视频。"""
     ffmpeg = _check_ffmpeg()
     ss = f"{int(start) / float(fps):.6f}" if unit == "frame" else str(start)
     to = f"{int(end) / float(fps):.6f}" if unit == "frame" else str(end)
-    cmd = [ffmpeg, "-y", "-i", str(in_path), "-ss", ss, "-to", to, "-c", "copy", str(out_path)]
+    cmd = [ffmpeg, "-y", "-i", str(in_path), "-ss", ss, "-to", to]
+    if mute_output:
+        cmd += ["-map", "0:v:0", "-an"]
+    cmd += ["-c", "copy", str(out_path)]
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode != 0:
         raise RuntimeError(
             f"[H3Chain] 裁剪失败: {result.stderr.decode('utf-8', errors='ignore')[:300]}"
         )
     return str(out_path)
+
+
+def _remux_video_without_audio(in_path, out_path):
+    ffmpeg = _check_ffmpeg()
+    result = subprocess.run([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(in_path),
+        "-map", "0:v:0", "-c:v", "copy", "-an", str(out_path),
+    ], capture_output=True, timeout=600)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"[H3Chain] 去除视频音轨失败: {result.stderr.decode('utf-8', errors='ignore')[:300]}"
+        )
+    return str(out_path)
+
+
+def copy_video_without_audio(in_path, out_path):
+    """Copy video packets only when stripping an existing track."""
+    if video_has_audio(in_path):
+        return _remux_video_without_audio(in_path, out_path)
+    return shutil.copy2(in_path, out_path)
 
 
 def _concat_probe_path(ffmpeg):
@@ -427,7 +411,7 @@ def _concat_stream_signature(path, ffmpeg, ffprobe):
     return v_signature, rate, a_signature
 
 
-def concat_videos(clip_paths, out_path, fps=None):
+def concat_videos(clip_paths, out_path, fps=None, mute_output=False):
     """Preflight media streams, then use ffmpeg concat demuxer for lossless copy."""
     if not clip_paths or any(not p or not os.path.isfile(p) for p in clip_paths):
         raise ValueError("[H3Chain] 拼接输入包含缺失视频")
@@ -440,6 +424,18 @@ def concat_videos(clip_paths, out_path, fps=None):
     out_path = Path(out_path)
     if os.path.normcase(str(out_path.resolve())) in map(os.path.normcase, abs_paths):
         raise ValueError("[H3Chain] 拼接输出不能覆盖输入视频")
+    if mute_output:
+        audible_paths = [path for path in dict.fromkeys(abs_paths) if video_has_audio(path)]
+        if audible_paths:
+            # Audio can change stream order and container duration. Normalize
+            # audible takes before concat to keep the video timeline intact.
+            ensure_dir(str(out_path.parent))
+            with tempfile.TemporaryDirectory(prefix=".h3-muted-", dir=out_path.parent) as directory:
+                silent_copies = {}
+                for index, path in enumerate(audible_paths):
+                    copy_path = Path(directory) / f"clip_{index}{Path(path).suffix or '.mp4'}"
+                    silent_copies[path] = _remux_video_without_audio(path, copy_path)
+                return concat_videos([silent_copies.get(path, path) for path in abs_paths], out_path, fps=fps)
     first_signature = None
     for index, path in enumerate(abs_paths, start=1):
         signature = _concat_stream_signature(path, ffmpeg, ffprobe)
@@ -669,6 +665,7 @@ __all__ = [
     "frames_to_video",
     "trim_video",
     "concat_videos",
+    "copy_video_without_audio",
     "load_image_tensor",
     "load_video_tensor",
     "seam_analysis",

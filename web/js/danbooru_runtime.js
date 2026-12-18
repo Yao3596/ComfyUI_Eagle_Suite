@@ -32,13 +32,64 @@ export function createSharedJsonReader(fetcher=async url=>(await fetch(url)).jso
   return read;
 }
 
-export function gridWindow({count=0,width=0,height=400,scrollTop=0,minWidth=160,rowHeight=180,gap=12,overscan=2}={}) {
-  count=Math.max(0,Math.floor(Number(count)||0));
-  const columns=Math.max(1,Math.floor(((Number(width)||0)+gap)/(minWidth+gap)));
-  if(!count)return {columns,start:0,end:0,top:0,bottom:0};
-  const rows=Math.ceil(count/columns),stride=rowHeight+gap;
-  const first=Math.min(rows-1,Math.max(0,Math.floor(scrollTop/stride)));
-  const startRow=Math.max(0,first-overscan);
-  const endRow=Math.min(rows,Math.max(first+1,Math.ceil((scrollTop+Math.max(0,height))/stride))+overscan);
-  return {columns,start:startRow*columns,end:Math.min(count,endRow*columns),top:startRow*stride,bottom:(rows-endRow)*stride};
+export function uniqueGalleryPosts(posts, seen) {
+  return posts.filter(post => {
+    if (!post || typeof post !== "object") return false;
+    const keys = [];
+    if (post.id != null && post.id !== "") keys.push("post:" + post.id);
+    if (post.media_asset_id) keys.push("asset:" + post.media_asset_id);
+    for (const field of ["md5", "pixel_hash"]) {
+      if (/^[0-9a-f]{32}$/i.test(post[field] || "")) keys.push(field + ":" + post[field].toLowerCase());
+    }
+    if (typeof post.file_url === "string" && post.file_url) keys.push("file:" + post.file_url.split("#", 1)[0]);
+    const duplicate = keys.some(key => seen.has(key));
+    for (const key of keys) seen.add(key);
+    return !duplicate;
+  });
+}
+
+export function galleryImageSources(post) {
+  return [...new Set([
+    post.gallery_preview_url, post.large_file_url, post.file_url, post.preview_file_url,
+  ].filter(Boolean))];
+}
+
+export function layoutGalleryPosts(posts, width, minWidth = 160, gap = 12) {
+  const available = Math.max(1, width || minWidth);
+  const count = Math.max(1, Math.floor((available + gap) / (minWidth + gap)));
+  const cardWidth = (available - gap * (count - 1)) / count;
+  const columns = Array.from({ length: count }, () => []);
+  const bottoms = Array(count).fill(0);
+
+  posts.forEach((post, index) => {
+    const column = bottoms.indexOf(Math.min(...bottoms));
+    const ratio = Number(post.image_height) / Number(post.image_width);
+    const heightRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
+    // Keep very long comics browsable. The image still fits entirely inside the card.
+    const height = Math.round(cardWidth * Math.max(0.45, Math.min(heightRatio, 3)));
+    const top = bottoms[column];
+    columns[column].push({ post, index, top, height, left: column * (cardWidth + gap) });
+    bottoms[column] += height + gap;
+  });
+  return { columns, cardWidth, height: Math.max(0, Math.max(...bottoms) - gap) };
+}
+
+export function visibleGalleryPosts(layout, scrollTop, viewportHeight, overscan = 360) {
+  const from = Math.max(0, scrollTop - overscan);
+  const to = scrollTop + viewportHeight + overscan;
+  const visible = [];
+  for (const column of layout.columns) {
+    let start = 0;
+    let end = column.length;
+    while (start < end) {
+      const middle = (start + end) >>> 1;
+      const card = column[middle];
+      if (card.top + card.height <= from) start = middle + 1;
+      else end = middle;
+    }
+    for (let index = start; index < column.length && column[index].top < to; index++) {
+      visible.push(column[index]);
+    }
+  }
+  return visible.sort((a, b) => a.index - b.index);
 }

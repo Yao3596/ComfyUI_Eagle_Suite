@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 from PIL import Image, ImageFilter
 
@@ -137,6 +138,31 @@ class EditorGeometryTests(unittest.TestCase):
 
 
 class MaskAdjustmentTests(unittest.TestCase):
+    def test_large_original_with_local_growth_and_feather_keeps_canvas_and_edge(self):
+        source = Image.new("L", (8608, 8992))
+        source.paste(255, (0, 210, 50, 310))
+        options = settings(grow=True, expand=16, feather=20)
+        result = geometry.apply_mask_adjustments(source, options)
+        expected = Image.new("L", (200, 500))
+        expected.paste(255, (0, 194, 66, 326))
+        expected = expected.filter(ImageFilter.GaussianBlur(20))
+        self.assertEqual(source.size, result.size)
+        self.assertEqual(expected.getbbox(), result.getbbox())
+        self.assertEqual(expected.tobytes(), result.crop((0, 0, 200, 500)).tobytes())
+        self.assertEqual((0, 210, 50, 310), source.getbbox())
+
+    def test_mask_strips_match_whole_image_filters_for_soft_edges(self):
+        pixels = bytes((31 * x + 53 * y) % 196 for y in range(51) for x in range(73))
+        source = Image.frombytes("L", (73, 51), pixels)
+        source.paste(255, (3, 10, 18, 41))
+        for grow, feather in ((True, 0), (False, 2.25), (True, 2.25)):
+            with self.subTest(grow=grow, feather=feather):
+                expected = source.filter(ImageFilter.MaxFilter(7)) if grow else source
+                expected = expected.filter(ImageFilter.GaussianBlur(feather))
+                with patch.object(geometry, "_MASK_STRIP_PIXELS", 168):
+                    actual = geometry.apply_mask_adjustments(source, settings(grow=grow, expand=3, feather=feather))
+                self.assertEqual(expected.tobytes(), actual.tobytes())
+
     def test_growth_uses_source_pixel_radius_and_preserves_soft_alpha(self):
         source = Image.new("L", (7, 5))
         points = [(1, 1, 68), (4, 1, 201), (6, 4, 110)]

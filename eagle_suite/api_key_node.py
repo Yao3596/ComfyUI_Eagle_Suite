@@ -76,7 +76,7 @@ def _request_remote_models(base_url, api_key, validate_target, request_get=reque
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     started = time.perf_counter()
     response = request_get(
-        f"{base_url}/models", headers=headers, timeout=(10, 30),
+        _legacy_cfg.api_endpoint(base_url, "/models"), headers=headers, timeout=(10, 30),
         allow_redirects=False,
     )
     elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -186,12 +186,13 @@ class EagleAPILoader:
         profiles_data = _profile_mgr.load_profiles()
         profiles = profiles_data.get("profiles", {})
 
-        # 确定要使用的 Profile 名称
-        name = (model_name or "").strip()
+        requested_name = (model_name or "").strip()
+        name = requested_name or profiles_data.get("active_profile", "")
         if not name or name not in profiles:
-            name = profiles_data.get("active_profile", "")
-        if not name or name not in profiles:
-            err = "❌ api_config.json 中未配置任何模型，请先添加 API 配置"
+            err = (
+                f"❌ 找不到 API 配置 '{requested_name}'，请重新选择已保存的配置"
+                if requested_name else "❌ api_config.json 中未配置任何模型，请先添加 API 配置"
+            )
             logger.warning(f"[EagleAPILoader] {err}")
             return ("", err, "", ("", err, ""), _profile_mgr.MODEL_TYPE_LLM)
 
@@ -215,7 +216,7 @@ class EagleAPILoader:
 
         logger.info(
             f"[EagleAPILoader] 加载 Profile '{name}': "
-            f"base_url={base_url}, model={model}, model_type={model_type}"
+            f"model={model}, model_type={model_type}"
         )
         if not api_key:
             logger.info(f"[EagleAPILoader] Profile '{name}' 未设置 API Key，将按无认证服务连接")

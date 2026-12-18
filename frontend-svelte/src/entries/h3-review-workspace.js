@@ -9,6 +9,7 @@ import { normalizeReview, normalizeWorkspace } from "../lib/contracts.js";
  * @property {(path: string, previewUrl?: string) => string} [resolveVideoUrl]
  * @property {(state: string) => void} [onWorkspaceChange]
  * @property {(decision: string, payload: Record<string, any>) => Promise<Record<string, any> | void>} [onDecision]
+ * @property {(request: import("../../../web/js/h3_review_continuation.js").ContinuationFrameRequest, signal: AbortSignal) => Promise<void>} [onContinuation]
  */
 
 /** @param {Element} target @param {ReviewMountOptions} [options] */
@@ -22,6 +23,7 @@ export function mountH3ReviewWorkspace(target, options = {}) {
       resolveVideoUrl: options.resolveVideoUrl,
       onWorkspaceChange: options.onWorkspaceChange,
       onDecision: options.onDecision,
+      onContinuation: options.onContinuation,
     },
   });
   return {

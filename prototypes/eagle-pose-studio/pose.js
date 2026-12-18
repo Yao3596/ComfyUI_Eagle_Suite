@@ -1,6 +1,7 @@
-import { createPoseScene, defaultBody, JOINTS, FINGER_JOINTS, TORSO_MOVE_JOINTS, CHEST_HANDLES, DEFAULT_WHITE_BACKGROUND } from './rig.js';
+import { createPoseScene, poseKey, focalFromFov, fovFromFocal, defaultBody, GROUND_PIVOT, JOINTS, FINGER_JOINTS, fingerCurlRange, TORSO_MOVE_JOINTS, CHEST_HANDLES, DEFAULT_WHITE_BACKGROUND } from './rig.js';
 import { makePoseZip, parsePose, POSE_IMAGE_SIZE_RANGE, shotFileStem } from './pose-format.js';
-import { ACTION_PRESETS, chestMotionAt } from './pose-actions.js';
+import { ACTION_PRESETS, canUseAction, chestMotionAt } from './pose-actions.js';
+import { estimateReferenceLight } from './pose-landmarks.js';
 import { sampleVideoPose } from './pose-video.js';
 import { POWER_BODY_PRESETS, POWER_MODEL_ID } from './modular-body.js';
 
@@ -16,7 +17,7 @@ const embed = new URLSearchParams(location.search).get('embed') === '1' && windo
 const imageModes = ['white', 'depth', 'pose'];
 const inputFor = (axis, numeric = false) => document.querySelector(`input[data-axis${numeric ? '-value' : ''}="${axis}"]`);
 const views = { front: '正视图', side: '侧视图', back: '背视图', orbit: '自由视角' };
-const formats = { white: '白模图', depth: '深度图', pose: '姿态图', json: 'Eagle 姿势 JSON', openpose: 'OpenPose JSON', openpose25: 'BODY_25 JSON' };
+const formats = { white: '白模图', depth: '深度图', pose: '姿态图', json: 'Eagle 姿势 JSON', lighting: '光照 JSON', moss: 'MOSS 布局 JSON', universal: '通用布局 JSON', openpose: 'OpenPose JSON', openpose25: 'BODY_25 JSON' };
 const navigationFields = ['orbit', 'pan', 'zoom'];
 const chestVolumes = {
   A: [0, .48, .45, .44], B: [.21, .51, .48, .47], C: [.50, .50, .50, .50], D: [.77, .54, .58, .51],
@@ -26,8 +27,11 @@ const chestContourOffsets = { natural: [0, 0, 0], round: [.04, .18, 0], upper: [
 const chestProfileFields = ['chestLift', 'chestRoundness', 'chestInward'];
 const curvedBody = { weight: .31, muscle: .24, waist: .14, hips: .99 };
 const modularBodyLabels = {
-  Body_Type: '体型模板', Tall_Short: '身高', Shoulder_Type: '肩宽', Body_Size: '躯干大小',
-  Arm_Size: '手臂大小', Leg_Size: '腿部大小', Head_Size: '头部大小', Hip_Wide: '胯宽', Breast_Size: '胸部体量',
+  Body_Type: '体型模板', Tall_Short: '身高', LegLength: '双腿长度',
+  Breast_Size: '胸部体量', ChestLift: '提拉', ChestRound: '圆度', ChestGather: '聚拢',
+  ChestMuscle: '胸肌体量', AbsDefinition: '腹肌轮廓', Shoulder_Type: '肩宽', Athletic: '肌肉量',
+  WaistWidth: '腰宽', Hip_Wide: '胯宽', GluteVolume: '臀部体量', Leg_Size: '大腿宽度',
+  Arm_Size: '手臂粗细', Head_Size: '头部大小', Body_Size: '身体宽度',
 };
 const modularTypeLabels = { Regular: '标准', Thin: '偏瘦', Muscular: '健壮', Fat: '丰满' };
 const powerBodyPresetLabels = { default: '默认', slim: '纤细', hourglass: '沙漏', full: '丰满' };
@@ -43,6 +47,11 @@ const outputRatioLock = byId('output-ratio-lock');
 const whiteOutputBackground = byId('white-output-background');
 const resetWhiteOutputBackground = byId('white-output-background-reset');
 const cameraFrame = byId('camera-output-frame');
+const lensControls = new Map(all('.lens-range').map(row => {
+  const slider = row.querySelector('[data-setting]');
+  const number = row.querySelector('[data-lens-value]');
+  return [slider.dataset.setting, { slider, number }];
+}));
 const viewport = byId('viewport');
 const referenceCard = byId('viewport-reference-card');
 const viewportReference = byId('viewport-reference');
@@ -59,7 +68,8 @@ const localPoseKey = 'eagle-pose-studio:document:v1';
 const personalKey = 'eagle-pose-studio:personal:v1';
 
 let scene;
-let selected = joints.has('pelvis') ? 'pelvis' : JOINTS[0]?.id;
+let selected = GROUND_PIVOT.id;
+let selectionModel;
 let fingerSide = 'left';
 let selectedLight = 'key';
 let currentTool = 'rotate';
@@ -82,6 +92,8 @@ let nextModelRequest = 0;
 let modelStatus = {};
 let modelsReady;
 let modelSelection;
+let missingFbx;
+let repairedFbxError;
 let poseSelectionRevision = 0;
 let toastTimer;
 let embedReady = false;
@@ -91,6 +103,9 @@ let batchExporting = false;
 let cancelBatch = false;
 let motion;
 let motionFrame = 0;
+let keyPlayback = 0;
+let timelineOpen = false;
+let clip;
 let videoFile;
 let videoRequest;
 
@@ -132,11 +147,14 @@ function tree() {
     branch.append(summary, list);
     return branch;
   }
-  root.replaceChildren(...JOINTS.filter(joint => !joints.has(joint.parent)).map(row));
+  const skeleton = JOINTS.filter(joint => !joints.has(joint.parent)).map(row);
+  for (const branch of skeleton) branch.dataset.requiresRig = '';
+  root.replaceChildren(row(GROUND_PIVOT), ...skeleton);
   byId('rig-count').textContent = `${joints.size} 个关节`;
 }
 
 function updateAngles() {
+  updateCurls();
   const values = scene && selected ? scene.getJoint(selected) : null;
   for (const [index, axis] of axes.entries()) {
     const text = Math.round(Number(values?.[index]) || 0);
@@ -156,6 +174,12 @@ function updateAngles() {
 }
 
 function updateSelection() {
+  const state = scene.getState();
+  if (selectionModel !== state.model) {
+    selectionModel = state.model;
+    selected = GROUND_PIVOT.id;
+    scene.selectJoint(selected);
+  }
   if (Object.hasOwn(CHEST_HANDLES, selected) && !scene.canMove(selected)) {
     selected = null;
     scene.selectJoint(null);
@@ -166,7 +190,11 @@ function updateSelection() {
     scene.selectJoint(selected);
   }
   const chest = CHEST_HANDLES[selected];
-  const joint = joints.get(selected) || fingerJoints.get(selected) || chest;
+  const ground = selected === GROUND_PIVOT.id;
+  const joint = ground ? GROUND_PIVOT : joints.get(selected) || fingerJoints.get(selected) || chest;
+  byId('joint-heading').textContent = ground ? '当前控制点' : '当前关节';
+  byId('rotation-heading').textContent = ground ? '整体旋转' : '局部旋转';
+  byId('angle-hint').hidden = ground;
   byId('joint-title').textContent = joint?.label ?? '未选择关节';
   const crumbs = [];
   for (let parent = joints.get(joint?.parent); parent && crumbs.length < joints.size; parent = joints.get(parent.parent)) {
@@ -177,12 +205,13 @@ function updateSelection() {
   updateFingerPicker();
   actionButton('reset-joint').disabled = !joint || Boolean(chest);
   const side = /^(left|right)(?:Ankle|Toe)$/.exec(selected || '')?.[1];
-  const pinned = side && scene?.getState().footLocks[side];
+  const pinned = side && state.footLocks[side];
   const movingTorso = currentTool === 'move' && TORSO_MOVE_JOINTS.includes(selected);
   actionButton('reset-offset').hidden = !movingTorso && !chest;
-  byId('move-hint').textContent = chest ? '拖动端点可在画面内移动，按 E 可沿彩色轴调整深度或高度。'
+  byId('move-hint').textContent = ground ? '按 R 绕脚底中心旋转，按 E 移动整个模型。'
+    : chest ? '拖动端点可在画面内移动，按 E 可沿彩色轴调整深度或高度。'
     : currentTool !== 'move' ? '按 E 沿世界坐标轴移动骨盆、躯干或四肢控制点。'
-    : selected === 'pelvis' ? '拖动彩色轴可移动整个人物。'
+    : selected === 'pelvis' ? '移动骨盆时，已锁定的脚会保持在原位。'
       : fingerJoints.has(selected) ? '按 R 可在视口中旋转这节手指。'
       : /^(left|right)ToeBend$/.test(selected || '') ? '按 R 切到旋转，绕趾根屈伸整排脚趾。'
       : movingTorso ? '拖动彩色轴移动此关节和下级骨骼。按住 Shift 以 1 厘米为步长。'
@@ -195,10 +224,11 @@ function updateSelection() {
 function select(id, fromScene = false) {
   const finger = fingerJoints.get(id);
   const chest = Object.hasOwn(CHEST_HANDLES, id) && scene?.canMove(id);
-  if (id && !chest && !joints.has(id) && !(finger && scene?.getHandJoints(finger.side).includes(id))) return;
+  if (id && id !== GROUND_PIVOT.id && !chest && !joints.has(id) && !(finger && scene?.getHandJoints(finger.side).includes(id))) return;
   endEdit();
   selected = id;
   scene?.selectJoint(id);
+  if (id === GROUND_PIVOT.id && !['move', 'rotate'].includes(currentTool)) setTool('rotate');
   if (chest && currentTool !== 'move') setTool('move');
   if ((finger || /^(left|right)ToeBend$/.test(id)) && currentTool !== 'rotate') setTool('rotate');
   const hand = finger?.side || /^(left|right)Wrist$/.exec(id || '')?.[1];
@@ -212,6 +242,63 @@ function select(id, fromScene = false) {
   }
   updateSelection();
   if (hand && !finger) byId('finger-editor').querySelector('summary').scrollIntoView({ block: 'nearest' });
+}
+
+// Coupled bend amounts in degrees, from knuckle to fingertip. Thumb opposition
+// has a separate curve so it can cross the fingers without matching their arc.
+const closing = { thumb: [32, 30, 38], index: [72, 87, 54], middle: [76, 90, 58],
+  ring: [79, 90, 60], pinky: [82, 88, 58] };
+function fingerValues(digit = null) {
+  return FINGER_JOINTS.filter(j => j.side === fingerSide && (!digit || digit === j.digit) &&
+    scene.getHandJoints(fingerSide).includes(j.id));
+}
+function updateCurls() {
+  if (!scene || !byId('finger-editor').open) return;
+  const joints = fingerValues();
+  byId('hand-curls').hidden = joints.length === 0;
+  const ratio = items => Math.round(100 * items.reduce((sum, j) =>
+    sum + scene.getFingerCurl(j.id) / closing[j.digit][j.segment-1], 0) / Math.max(1, items.length));
+  const hand = byId('hand-curl');
+  hand.value = ratio(joints);
+  hand.nextElementSibling.value = hand.value + '%';
+  const closure = scene.getThumbClosure(fingerSide);
+  byId('thumb-closure-row').hidden = closure == null;
+  if (closure != null) {
+    const input = byId('thumb-closure');
+    const value = Math.round(closure);
+    input.value = value;
+    input.nextElementSibling.value = (value > 0 ? '+' : '') + value + '%';
+  }
+  for (const input of all('[data-finger-curl]')) {
+    if (input.closest('[data-finger-side]').hidden) continue;
+    const items = joints.filter(j => j.digit === input.dataset.fingerCurl);
+    input.disabled = !items.length;
+    input.value = ratio(items);
+    input.title = items.length ? items[0].digitLabel + '联动 ' + input.value + '%' : '无可用指节';
+  }
+  const current = joints.find(j => j.id === selected);
+  byId('joint-curl-row').hidden = !current;
+  if (current) {
+    const input = byId('joint-curl');
+    input.previousElementSibling.textContent = current.digitLabel + ' ' + current.segment + ' 节';
+    const [min, max] = byId('joint-limits').checked ? fingerCurlRange(current.id)
+      : [-15, current.digit === 'thumb' ? 75 : [95,110,85][current.segment-1]];
+    input.min = min;
+    input.max = max;
+    input.value = Math.round(scene.getFingerCurl(current.id));
+    input.nextElementSibling.value = Math.round(scene.getFingerCurl(current.id)) + '°';
+  }
+}
+function linkHandSlider(input, apply) {
+  input.addEventListener('input', () => {
+    startEdit();
+    apply(input.valueAsNumber);
+    updateAngles();
+  });
+  for (const event of ['change','blur','pointercancel']) input.addEventListener(event, endEdit);
+}
+function closingAngles(percent, digit) {
+  return Object.fromEntries(fingerValues(digit).map(j => [j.id, percent * closing[j.digit][j.segment-1] / 100]));
 }
 
 function updateFingerPicker() {
@@ -241,7 +328,13 @@ function bindFingerEditor() {
         row.className = 'finger-joint-row';
         const label = document.createElement('span');
         label.textContent = joint.digitLabel;
-        row.append(label);
+        const curl = document.createElement('input');
+        curl.type = 'range';
+        curl.min = 0; curl.max = 100; curl.step = 1;
+        curl.dataset.fingerCurl = joint.digit;
+        curl.setAttribute('aria-label', (side === 'left' ? '左手' : '右手') + joint.digitLabel + '联动弯曲');
+        linkHandSlider(curl, value => scene.setFingerCurls(closingAngles(value, joint.digit)));
+        row.append(label, curl);
         hand.append(row);
       }
       const button = document.createElement('button');
@@ -256,6 +349,23 @@ function bindFingerEditor() {
     grid.append(hand);
   }
   for (const button of all('[data-hand-side]')) button.addEventListener('click', () => select(`${button.dataset.handSide}Wrist`));
+  byId('finger-editor').addEventListener('toggle', updateCurls);
+  byId('hand-more-toggle').addEventListener('click', event => {
+    const more = byId('hand-more');
+    more.hidden = !more.hidden;
+    event.currentTarget.setAttribute('aria-expanded', String(!more.hidden));
+  });
+  linkHandSlider(byId('hand-curl'), value => scene.setFingerCurls(closingAngles(value)));
+  linkHandSlider(byId('joint-curl'), value => scene.setFingerCurls({ [selected]: value }));
+  linkHandSlider(byId('thumb-closure'), value => scene.setThumbClosure(fingerSide, value));
+  for (const button of all('[data-hand-pose]')) button.addEventListener('click', () => edit(() => {
+    const mode = button.dataset.handPose;
+    if (mode === 'reset') {
+      const { fingerRotations } = scene.getState();
+      for (const j of fingerValues()) delete fingerRotations[j.id];
+      scene.setState({ fingerRotations });
+    } else scene.setHandPose(fingerSide, mode, closing);
+  }));
   byId('frame-hand').addEventListener('click', () => {
     leaveLightTool();
     if (fingerJoints.get(selected)?.side !== fingerSide && selected !== `${fingerSide}Wrist`) select(`${fingerSide}Wrist`);
@@ -266,9 +376,13 @@ function bindFingerEditor() {
 function updateModelAvailability(info = scene.getModelInfo()) {
   const select = byId('model-preset');
   const library = byId('local-model-options');
-  if (!library.children.length && info.localModels.length) {
-    library.append(...info.localModels.map(({ id, name }) => new Option(name, id)));
-    library.hidden = false;
+  const imported = byId('fbx-model-options');
+  const available = new Set([...select.options].map(option => option.value));
+  for (const { id, name } of info.localModels) {
+    if (available.has(id)) continue;
+    const group = id.startsWith('fbx-') ? imported : library;
+    group.append(new Option(name, id));
+    group.hidden = false;
   }
   for (const option of select.options) option.disabled = !info.models.includes(option.value);
   const linked = select.querySelector('[value="linked-mesh"]');
@@ -303,16 +417,16 @@ function updateModel() {
   const source = byId('model-source');
   const info = scene.getModelInfo();
   updateModelAvailability(info);
+  byId('preview-quality-field').hidden = !info.hasPreviewLod;
+  byId('preview-quality').value = state.previewQuality;
   if (!modelSelection) select.value = state.model;
   for (const element of all('[data-requires-rig]')) element.hidden = info.rigless;
-  for (const element of all('[data-tool="rotate"], [data-tool="move"], [data-guide="skeleton"]')) element.disabled = info.rigless;
-  if (info.rigless && ['rotate', 'move'].includes(currentTool)) setTool('orbit');
-  actionButton('reset').disabled = info.rigless;
+  document.querySelector('[data-guide="skeleton"]').disabled = info.rigless;
   byId('rig-heading').textContent = info.rigless ? '模型' : '骨骼';
   byId('rig-count').hidden = info.rigless;
   byId('viewport-title').textContent = info.rigless ? '模型视图' : '姿势视图';
   byId('viewport-instructions').textContent = info.rigless
-    ? '拖动环绕查看模型，滚轮缩放。' : '选择关节，按 E 移动或 R 旋转。';
+    ? '选择脚底中心，按 E 移动或 R 旋转。' : '选择脚底中心或关节，按 E 移动或 R 旋转。';
   updateModelInput();
   source.replaceChildren();
   if (modelSelection) {
@@ -329,14 +443,71 @@ function updateModel() {
   } else if (info.name) source.append(info.name);
   if (info.license) source.append(` · ${info.license}`);
   if (info.rigless) source.append(' · 无骨架');
+  if (info.fbxParts) source.append(` · ${info.fbxParts} 个蒙皮部件`);
 }
 
 function updateModelInput() {
+  actionButton('import-fbx').disabled = Boolean(modelRequest || modelSelection || applying || (embed && !embedReady));
   const button = actionButton('read-model');
   button.hidden = !embed;
   button.disabled = !embedReady || !hasConnectedModel || Boolean(modelRequest || modelSelection || applying);
   button.textContent = modelRequest ? '正在读取网格…' : '读取连线网格';
   button.title = hasConnectedModel ? '运行相连的上游网格节点' : '先连接上游 MESH 输出到角色网格端口';
+}
+
+function fbxStatus(text, error = false) {
+  const status = byId('fbx-status');
+  status.hidden = !text;
+  status.textContent = text;
+  status.dataset.error = String(error);
+}
+
+async function ensureSavedModel(state) {
+  const revision = poseSelectionRevision;
+  fbxStatus('');
+  missingFbx = null;
+  try { return await scene.ensureModel(state.model, state.meshAsset); }
+  catch (error) {
+    if (revision === poseSelectionRevision && state.model?.startsWith('fbx-')) {
+      missingFbx = { state, error };
+      fbxStatus(error.message, true);
+    }
+    throw error;
+  }
+}
+
+async function importFbx(file) {
+  if (!file || actionButton('import-fbx').disabled) return;
+  beginPoseSelection();
+  fbxStatus('正在本地读取骨架与蒙皮…');
+  const operation = import('./local-fbx.js').catch(() => {
+    throw new Error('无法加载 FBX 导入模块，请重启 ComfyUI 后刷新。');
+  }).then(({ importLocalFbx }) => importLocalFbx(file, id => scene.ensureModel(id))).then(({ id, saved }) => {
+    if (modelSelection !== operation) return;
+    edit(() => {
+      if (missingFbx?.state.model === id) {
+        scene.setState(missingFbx.state);
+        repairedFbxError = missingFbx.error;
+        missingFbx = null;
+      } else if (scene.getState().model !== id) {
+        scene.setState({ model: id });
+        scene.frame();
+      }
+    });
+    fbxStatus(saved ? '已保存在此浏览器，原文件不会上传。' : '浏览器存储不可用，仅在当前页面生效。', !saved);
+  });
+  modelSelection = operation;
+  updateModel();
+  updateApplyButton();
+  try { await operation; }
+  catch (error) { if (modelSelection === operation) fbxStatus(error.message, true); }
+  finally {
+    if (modelSelection === operation) {
+      modelSelection = null;
+      updateModel();
+      updateApplyButton();
+    }
+  }
 }
 
 function readConnectedModel() {
@@ -364,7 +535,7 @@ async function receiveConnectedModel({ id, digest, error }) {
       return;
     }
     if (digest !== scene.getState().meshAsset) edit(() => {
-      scene.setState({ model: 'linked-mesh', meshAsset: digest, position: [0, 0, 0], footLocks: {} });
+      scene.setState({ model: 'linked-mesh', meshAsset: digest, position: [0, 0, 0], actorRotation: [0, 0, 0], footLocks: {} });
       scene.frame();
     });
     status.textContent = '网格已载入。调整机位后，可应用到节点。';
@@ -380,8 +551,10 @@ async function receiveConnectedModel({ id, digest, error }) {
 }
 
 function beginPoseSelection() {
+  pauseKeys();
   if (modelSelection) {
     modelSelection = null;
+    fbxStatus('');
     updateModel();
     updateApplyButton();
   }
@@ -390,6 +563,8 @@ function beginPoseSelection() {
 
 async function selectModel(id) {
   beginPoseSelection();
+  missingFbx = null;
+  fbxStatus('');
   if (scene.getModelInfo().loadedModels.includes(id)) {
     edit(() => scene.setState({ model: id }));
     return;
@@ -401,7 +576,12 @@ async function selectModel(id) {
   updateModel();
   updateApplyButton();
   try { await operation; }
-  catch (error) { if (modelSelection === operation) notify(error); }
+  catch (error) {
+    if (modelSelection === operation) {
+      if (id.startsWith('fbx-')) fbxStatus(error.message, true);
+      else notify(error);
+    }
+  }
   finally {
     if (modelSelection === operation) {
       modelSelection = null;
@@ -411,18 +591,22 @@ async function selectModel(id) {
   }
 }
 
+const percentageSettings = ['pelvisFollow', 'gizmoScale', 'skeletonScale'];
+
 function formatRange(input) {
   const display = input.parentElement.querySelector('output');
   if (!display) return;
   const raw = Number(input.value);
   const key = input.dataset.setting;
-  display.value = key === 'fov' || key === 'azimuth' || key === 'elevation' ? `${Math.round(raw)}°`
-    : key === 'pelvisFollow' ? `${Math.round(raw * 100)}%`
-      : raw.toFixed(2);
+  display.value = percentageSettings.includes(key) ? `${Math.round(raw * 100)}%` : raw.toFixed(2);
 }
 
 function updateBodyControls(state = scene.getState()) {
   const male = state.body.sex === 'male';
+  const articulation = document.querySelector('.chest-articulation');
+  const place = ['modular-female', 'modular-petite'].includes(state.model) ? byId('modular-body-shape')
+    : document.querySelector('.chest-controls .setting-stack');
+  if (place && articulation.parentElement !== place) place.append(articulation);
   document.querySelector('.chest-controls').hidden = male;
   byId('male-body-controls').hidden = !male;
   for (const input of all('[data-body], [data-body-value]')) {
@@ -433,7 +617,8 @@ function updateBodyControls(state = scene.getState()) {
   updateChestPresets(state.body);
 }
 
-function modularSliderPercent(value, { min, max }) {
+function modularSliderPercent(value, { min, max, golden, height, signed }) {
+  if (golden || height || signed) return (signed && value > 0 ? '+' : '') + Number((100 * value).toFixed(1)) + '%';
   return `${Math.round(100 * (value - min) / (max - min))}%`;
 }
 
@@ -472,10 +657,48 @@ function createModularBodyControl(key, label, control) {
     startEdit();
     queueBodySlider(key, input.valueAsNumber, pendingModularBodySliders);
     display.value = modularSliderPercent(input.valueAsNumber, control);
+    if (['Tall_Short','LegLength','Head_Size','Breast_Size'].includes(key)) {
+      updateFigureReadout(byId('modular-body-fields'), { ...scene.getState().modularBody, ...Object.fromEntries(pendingModularBodySliders) },
+        scene.getModelInfo().modularBodyControls);
+    }
   });
   for (const event of ['change', 'blur', 'pointercancel']) input.addEventListener(event, endEdit);
   row.append(caption, input, display, reset);
   return row;
+}
+
+function figurePresets(key, values) {
+  const group = document.createElement('div');
+  group.className = 'figure-presets';
+  for (const [label, value, id] of values) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'button compact';
+    button.textContent = label;
+    if (id) button.id = id;
+    button.dataset.figurePreset = key;
+    button.value = value;
+    button.title = label + ' · ' + Number((100 * value).toFixed(1)) + '%';
+    button.addEventListener('click', () => edit(() => scene.setState({ modularBody: { [key]: Number(button.value) } })));
+    group.append(button);
+  }
+  return group;
+}
+
+function updateFigureReadout(fields, settings, controls) {
+  const legs = controls.LegLength;
+  if (!legs) return;
+  const delta = (settings.LegLength - 1) * legs.span;
+  const base = controls.Tall_Short.height + controls.Tall_Short.headDy * settings.Head_Size;
+  const h = base + delta;
+  const golden = fields.querySelector('#figure-golden');
+  golden.value = 1 + (.618 * base - legs.navel) / (.382 * legs.span);
+  golden.title = '黄金比例 · ' + (100 * Number(golden.value)).toFixed(1) + '%';
+  fields.querySelector('#figure-proportions').textContent = '站高约 ' +
+    (100 * h * settings.Tall_Short).toFixed(1) + ' cm · 脐高比 ' + (100 * (legs.navel + delta) / h).toFixed(1) + '%';
+  for (const b of fields.querySelectorAll('[data-figure-preset]')) {
+    b.setAttribute('aria-pressed', String(Math.abs(settings[b.dataset.figurePreset] - Number(b.value)) < .00001));
+  }
 }
 
 function updateModularBodyControls(state) {
@@ -486,10 +709,22 @@ function updateModularBodyControls(state) {
   if (panel.hidden) return;
   const fields = byId('modular-body-fields');
   if (fields.dataset.model !== state.model) {
-    fields.replaceChildren(...available
-      .map(([key, label]) => createModularBodyControl(key, label, controls[key])));
+    fields.replaceChildren();
+    for (const [key, label] of available) {
+      fields.append(createModularBodyControl(key, label, controls[key]));
+      if (key === 'LegLength') {
+        const info = document.createElement('output');
+        info.id = 'figure-proportions';
+        info.title = '按标准站姿估算。身高等比缩放全身，双腿长度单独调整髋到踝的距离。黄金比例以脐点离地高度约占身高 61.8% 为准。';
+        fields.append(figurePresets(key, [['标准比例', 1, 'figure-standard'],
+          ['黄金比例', controls.LegLength.golden, 'figure-golden']]), info);
+      } else if (key === 'Breast_Size' && controls.LegLength) {
+        fields.append(figurePresets(key, [['平胸',0],['自然',.3],['饱满',.55],['XL',.8],['超大',1]]));
+      }
+    }
     fields.dataset.model = state.model;
   }
+  updateFigureReadout(fields, state.modularBody, controls);
   for (const input of fields.querySelectorAll('[data-modular-body]')) {
     const key = input.dataset.modularBody;
     const control = controls[key];
@@ -574,6 +809,7 @@ function createPowerBodyPresets() {
 function updateModelAppearance(state) {
   const { garments = {}, shapes = {} } = scene.getModelInfo().appearance || {};
   const values = state.modelAppearance?.[state.model];
+  byId('model-garments').querySelector('summary').textContent = garments.previewColors ? '外观与配件' : '服装部件';
   const sections = [['model-garments', 'model-garment-fields', garments, createModelGarment],
     ['model-shapes', 'model-shape-fields', shapes, createModelShape]];
   for (const [panelId, fieldId, controls, create] of sections) {
@@ -761,11 +997,16 @@ function updateStageSettings() {
   outputRatioLock.title = state.image_aspect_lock ? '解锁输出宽高比例' : '锁定输出宽高比例';
   whiteOutputBackground.value = state.whiteBackground;
   resetWhiteOutputBackground.disabled = state.whiteBackground === DEFAULT_WHITE_BACKGROUND;
+  updateLensControls(state.camera);
   for (const input of all('[data-setting]')) {
     const key = input.dataset.setting;
-    input.value = key === 'fov' ? state.camera.fov : key === 'pelvisFollow' ? state.pelvisFollow
+    if (lensControls.has(key)) continue;
+    input.value = percentageSettings.includes(key) ? state[key]
       : navigationFields.includes(key) ? state.navigation[key] : state.lighting[key];
     formatRange(input);
+  }
+  for (const button of all('[data-skeleton-style]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.skeletonStyle === state.skeletonStyle));
   }
   for (const input of all('[data-landmark]')) input.checked = state.landmarks[input.dataset.landmark];
   for (const button of all('[data-guide]')) {
@@ -782,6 +1023,7 @@ function updateStageSettings() {
   actionButton('remove-shot').disabled = !active;
   actionButton('open-batch').disabled = !state.shots.length;
   updatePins(state);
+  refreshTimeline();
 }
 
 function updateCameraFrame(rect) {
@@ -817,6 +1059,12 @@ function toggleOutputRatioLock() {
   edit(() => scene.setState({ image_aspect_lock: ratio ? null : width / height }));
 }
 
+function showGroundContact({ contacts, nearby }) {
+  const note = byId('ground-contact');
+  const text = '贴地 · ' + contacts.join('、') + (nearby.length ? '　距地 2 cm 内 · ' + nearby.join('、') : '');
+  if (note.textContent !== text) note.textContent = text;
+}
+
 function updatePins(state = scene.getState()) {
   const locked = [];
   for (const [side, label] of [['left', '左脚'], ['right', '右脚']]) {
@@ -826,8 +1074,14 @@ function updatePins(state = scene.getState()) {
     button.setAttribute('aria-pressed', String(active));
     if (active) locked.push(label);
   }
+  const contact = byId('hand-contact');
+  contact.checked = state.handContact;
+  contact.parentElement.hidden = !['modular-female', 'modular-petite', 'modular-male'].includes(state.model);
+  byId('ground-snap').checked = state.groundSnap;
+  byId('ground-contact').hidden = !state.groundSnap || Boolean(state.modelRigless);
   byId('joint-limits').checked = state.jointLimits;
-  byId('pin-hint').textContent = locked.length ? `${locked.join('与')}已锁定当前位置。拖动骨盆会保留落脚点。`
+  byId('pin-hint').textContent = locked.length && state.groundSnap
+    ? '吸附时锁脚点随角色一起升降。' : locked.length ? `${locked.join('与')}已锁定当前位置。拖动骨盆会保留落脚点。`
     : '先落地，再锁定要留在原位的脚。';
 }
 
@@ -857,6 +1111,7 @@ function updateView(value) {
 }
 
 function startEdit() {
+  pauseKeys();
   if (motion) stopMotion(false);
   if (scene && !beforeEdit) beforeEdit = copy(scene.getState());
 }
@@ -896,6 +1151,7 @@ function edit(run) {
 }
 
 function restore(from, to) {
+  pauseKeys();
   if (motion) stopMotion(false);
   endEdit();
   const value = from.at(-1);
@@ -923,12 +1179,12 @@ function setView(value) {
   leaveLightTool();
   currentView = value;
   scene.setView(value);
+  updateLensControls(scene.getState().camera);
   updateView(value);
   saveLocalPose();
 }
 
 function setTool(value) {
-  if (scene.getModelInfo().rigless && ['rotate', 'move'].includes(value)) value = 'orbit';
   if (value === 'light' && currentTool !== 'light') toolBeforeLight = currentTool;
   currentTool = value;
   scene.setTool(value);
@@ -949,11 +1205,12 @@ function leaveLightTool() {
 }
 
 function updateWindowButton() {
-  const active = Boolean(document.fullscreenElement) || document.documentElement.classList.contains('is-focus-view');
+  const active = document.documentElement.classList.contains('is-focus-view');
   const button = actionButton('fullscreen');
   button.setAttribute('aria-pressed', String(active));
-  button.setAttribute('aria-label', active ? '退出全窗口' : '全窗口');
-  button.title = active ? '退出全窗口（Esc）' : '全窗口';
+  button.setAttribute('aria-label', active ? '退出大窗' : '大窗预览');
+  button.title = active ? '退出大窗（Esc）' : '大窗预览';
+  actionButton('close-window').hidden = !active;
 }
 
 function setFocusView(active) {
@@ -962,31 +1219,133 @@ function setFocusView(active) {
   updateWindowButton();
 }
 
-async function toggleFullWindow() {
-  const root = document.documentElement;
-  if (document.fullscreenElement) {
-    await document.exitFullscreen();
-    return;
+function toggleFullWindow() {
+  setFocusView(!document.documentElement.classList.contains('is-focus-view'));
+}
+
+function bindPanelDividers() {
+  const workspace = document.querySelector('.pose-workspace');
+  const key = 'eagle-pose-studio:panels:v1';
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(key)); } catch { /* Use responsive defaults. */ }
+  const panels = all('.panel-divider').map(divider => {
+    const side = divider.dataset.panel;
+    const grip = divider.querySelector('.panel-grip');
+    const toggle = divider.querySelector('.panel-toggle');
+    const width = saved?.[side]?.width;
+    return {
+      side, divider, grip, toggle, panel: byId(toggle.getAttribute('aria-controls')),
+      direction: side === 'left' ? 1 : -1, min: side === 'left' ? 170 : 248,
+      width: Number.isFinite(width) ? width : null, closed: saved?.[side]?.closed === true,
+    };
+  });
+  function save() {
+    const preferences = Object.fromEntries(panels.map(({ side, width, closed }) => [side, { width, closed }]));
+    try { localStorage.setItem(key, JSON.stringify(preferences)); } catch { /* Session-only resizing. */ }
   }
-  if (root.classList.contains('is-focus-view')) {
-    setFocusView(false);
-    return;
-  }
-  if (typeof root.requestFullscreen === 'function') {
-    try {
-      await root.requestFullscreen();
-      return;
-    } catch {
-      // The embedded dialog can fill the browser window if native fullscreen is unavailable.
+  function layout(changed) {
+    // CSS sets a default width of zero when the panel is stacked below the viewport.
+    // Keep the user's full-width preference intact when the iframe shrinks.
+    const style = getComputedStyle(workspace);
+    const budget = Math.max(0, workspace.clientWidth - 380);
+    let remaining = budget;
+    for (const p of panels) {
+      const base = parseFloat(style.getPropertyValue('--default-' + p.side));
+      p.stacked = !base;
+      p.actual = p.closed || p.stacked ? 0 : Math.max(p.min, Math.min(520, p.width ?? base));
+      remaining -= p.actual;
+    }
+    if (remaining < 0) {
+      for (const p of changed === panels[0] ? panels.slice().reverse() : panels) {
+        const cut = Math.min(-remaining, Math.max(0, p.actual - p.min));
+        p.actual -= cut;
+        remaining += cut;
+      }
+    }
+    for (const p of panels) {
+      workspace.style.setProperty('--panel-' + p.side, p.actual + 'px');
+      p.divider.classList.toggle('is-stacked', p.stacked);
+      p.panel.hidden = p.closed;
+      p.grip.hidden = p.stacked || p.closed;
+      p.toggle.setAttribute('aria-expanded', String(!p.closed));
+      p.toggle.title = (p.closed ? '展开' : '收起') + p.toggle.textContent;
+      p.toggle.setAttribute('aria-label', p.toggle.title);
+      if (p.grip.hidden) continue;
+      p.max = Math.min(520, p.actual + remaining);
+      p.grip.setAttribute('aria-valuemin', p.min);
+      p.grip.setAttribute('aria-valuemax', p.max);
+      p.grip.setAttribute('aria-valuenow', p.actual);
+      p.grip.setAttribute('aria-valuetext', p.actual + ' 像素');
     }
   }
-  setFocusView(true);
+  for (const p of panels) {
+    const { grip, toggle } = p;
+    let drag;
+    function resize(width) {
+      p.width = width == null ? null : Math.max(p.min, Math.min(p.max, Math.round(width)));
+      layout(p);
+    }
+    function finish(commit) {
+      if (!drag) return;
+      const { pointerId, previous } = drag;
+      drag = null;
+      grip.classList.remove('is-dragging');
+      if (grip.hasPointerCapture(pointerId)) grip.releasePointerCapture(pointerId);
+      if (commit) save();
+      else { p.width = previous; layout(); }
+    }
+    toggle.addEventListener('click', () => {
+      p.closed = !p.closed;
+      layout(p);
+      save();
+    });
+    grip.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !event.isPrimary || drag) return;
+      event.preventDefault();
+      grip.focus({ preventScroll: true });
+      grip.setPointerCapture(event.pointerId);
+      grip.classList.add('is-dragging');
+      drag = { pointerId: event.pointerId, start: event.clientX, actual: p.actual, previous: p.width };
+    });
+    grip.addEventListener('pointermove', event => {
+      if (drag?.pointerId === event.pointerId) resize(drag.actual + (event.clientX - drag.start) * p.direction);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      grip.addEventListener(type, event => {
+        if (drag?.pointerId === event.pointerId) finish(type === 'pointerup');
+      });
+    }
+    grip.addEventListener('dblclick', () => { resize(null); save(); });
+    p.divider.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !drag) return;
+      event.stopPropagation();
+      if (event.target !== grip) return;
+      if (drag) {
+        if (event.key === 'Escape') finish(false);
+        return;
+      }
+      const step = (event.shiftKey ? 32 : 8) * p.direction;
+      if (event.key === 'Enter') {
+        toggle.click();
+        toggle.focus({ preventScroll: true });
+      } else if (event.key === 'ArrowLeft') resize(p.actual - step);
+      else if (event.key === 'ArrowRight') resize(p.actual + step);
+      else if (event.key === 'Home') resize(p.min);
+      else if (event.key === 'End') resize(p.max);
+      else if (event.key === '0') resize(null);
+      else return;
+      event.preventDefault();
+      save();
+    });
+  }
+  layout();
+  new ResizeObserver(() => layout()).observe(workspace);
 }
 
 async function applyParsed(parsed, revision = parsed.kind === 'eagle' ? beginPoseSelection() : poseSelectionRevision) {
   if (revision !== poseSelectionRevision) return;
   if (parsed.kind === 'eagle' && parsed.state.model) {
-    await scene.ensureModel(parsed.state.model, parsed.state.meshAsset);
+    await ensureSavedModel(parsed.state);
     if (revision !== poseSelectionRevision) return;
   }
   return edit(() => {
@@ -994,11 +1353,18 @@ async function applyParsed(parsed, revision = parsed.kind === 'eagle' ? beginPos
       scene.setState({ poseSource: null, fingerRotations: {}, whiteBackground: DEFAULT_WHITE_BACKGROUND, ...parsed.state });
       return '已导入 Eagle 姿势。';
     }
+    if (parsed.kind === 'lighting') {
+      scene.setState({ lighting: parsed.lighting });
+      return '已导入光照，姿势保持不变。';
+    }
     if (parsed.kind === 'targets') {
       if (scene.getModelInfo().rigless) throw new Error('请切换到带骨架的模型后再估计姿势。');
       const count = scene.applyTargets(parsed.points, { fitAnatomy: true, space: parsed.space, detail: parsed.detail, reanchorFeet: true });
       if (!count) throw new Error('结果中没有可匹配的骨骼。');
-      scene.setState({ poseSource: parsed.source ?? null });
+      const light = parsed.source?.lightEstimate;
+      scene.setState({ poseSource: parsed.source ?? null, ...(light && {
+        lighting: { slots: { key: { enabled: true, azimuth: light.azimuth, elevation: light.elevation } } },
+      }) });
       return `${parsed.label || '姿势'} · 已匹配 ${count} 个关节`;
     }
     throw new Error('无法识别姿势文件。');
@@ -1012,6 +1378,7 @@ function updateDetect() {
   actionButton('detect-connected').disabled = !embedReady || !hasConnectedReference || !modelAvailable || busy;
   actionButton('pick-image').disabled = busy;
   referenceModel.disabled = busy;
+  byId('estimate-light').disabled = busy;
   updateVideoControls();
   updateApplyButton();
 }
@@ -1126,6 +1493,10 @@ function bindImageDrop(target, { reserve, isCurrent, accept, reportError }) {
     event.preventDefault();
     event.stopPropagation();
     target.classList.remove('is-image-drop');
+    if (target === viewport) {
+      const fbx = [...event.dataTransfer.files].find(file => /\.fbx$/i.test(file.name));
+      if (fbx) { void importFbx(fbx); return; }
+    }
     const revision = reserve();
     if (!revision) return;
     void droppedImage(event.dataTransfer).then(file => {
@@ -1190,8 +1561,15 @@ async function detect() {
     if (!response.ok || !result.pose) throw new Error(result.detail || result.error || '姿势估计失败。');
     if (detectRequest !== request) return;
     const parsed = parsePose(result.pose);
-    const outcome = await applyParsed({ ...parsed, source: { model, keypoints: result.pose } });
+    const estimate = byId('estimate-light').checked;
+    const lightEstimate = estimate && await estimateReferenceLight(file, scene.getState().camera);
+    if (detectRequest !== request || request.signal.aborted) return;
+    const source = { model, keypoints: result.pose, ...(lightEstimate && { lightEstimate }) };
+    const outcome = await applyParsed({ ...parsed, source });
     referenceStatus.textContent = result.provider ? `${result.provider} · ${outcome}` : outcome;
+    if (estimate) referenceStatus.textContent += lightEstimate
+      ? ' · 主光估算方位 ' + Math.round(lightEstimate.azimuth) + '°，高度 ' + Math.round(lightEstimate.elevation) + '°（灯距沿用）'
+      : ' · 明暗方向不明确，已保留原灯光';
   } catch (error) {
     if (detectRequest === request && error.name !== 'AbortError') referenceStatus.textContent = error.message;
   } finally {
@@ -1249,7 +1627,8 @@ async function showPersonalPreview(item) {
 }
 
 function updatePersonalControls(name = byId('personal-picker').value) {
-  const list = readPersonal();
+  const model = scene.getState().model;
+  const list = readPersonal().filter(({ pose }) => !pose.portraitId || canUseAction(pose.portraitId, model));
   const picker = byId('personal-picker');
   picker.replaceChildren(new Option(list.length ? '选择已保存动作' : '尚无个人动作', ''), ...list.map(item => new Option(item.name, item.name)));
   const selected = list.find(item => item.name === name);
@@ -1261,11 +1640,11 @@ function updatePersonalControls(name = byId('personal-picker').value) {
 function savePersonal() {
   const name = byId('personal-name').value.trim().slice(0, 48);
   if (!name) throw new Error('给当前姿势输入一个名称。');
-  const { model, profile, body, bodyProfiles, modularBody, modularBodyProfiles, angles, jointOffsets,
-    fingerRotations, position, footLocks, jointLimits, chestControls } = scene.getState();
+  const { model, profile, body, bodyProfiles, modularBody, modularBodyProfiles, angles, jointOffsets, portraitId,
+    fingerRotations, position, actorRotation, lighting, footLocks, groundSnap, jointLimits, jointLimitVersion, chestControls } = scene.getState();
   if (motion && chestControls.follow) chestControls.offsets = scene.getChestMotionOffsets();
   const pose = { schema: 'eagle-pose', version: 1, model, profile, body, bodyProfiles, modularBody, modularBodyProfiles,
-    angles, jointOffsets, fingerRotations, position, footLocks, jointLimits, chestControls };
+    angles, jointOffsets, fingerRotations, position, actorRotation, lighting, footLocks, groundSnap, jointLimits, jointLimitVersion, chestControls, ...(portraitId && { portraitId }) };
   const items = readPersonal().filter(item => item.name !== name);
   if (items.length >= 64) throw new Error('个人动作最多保存 64 项。');
   const preview = makePersonalPreview(motion ? pose : undefined);
@@ -1307,10 +1686,20 @@ function exportPersonal() {
 
 function renderLibrary() {
   const search = byId('action-search').value.trim().toLowerCase();
-  const category = byId('action-category').value;
-  const names = { pose: '身体动作', gesture: '手势', idle: '待机' };
+  const model = scene.getState().model;
+  const filter = byId('action-category');
+  const showPortraits = Object.keys(ACTION_PRESETS).some(id => ACTION_PRESETS[id].adultOnly && canUseAction(id,model));
+  const portraitOption = filter.querySelector('[value="portrait"]');
+  if (showPortraits && !portraitOption) filter.add(new Option('成人写真', 'portrait'));
+  if (!showPortraits && portraitOption) {
+    if (filter.value === 'portrait') filter.value = 'all';
+    portraitOption.remove();
+  }
+  const category = filter.value;
+  byId('portrait-camera-row').hidden = !showPortraits || !['portrait','all'].includes(category);
+  const names = { pose: '身体动作', gesture: '手势', idle: '待机', portrait: '成人写真' };
   const matches = Object.entries(ACTION_PRESETS).filter(([id, action]) =>
-    (category === 'all' || category === action.group) && `${id} ${action.label}`.toLowerCase().includes(search));
+    canUseAction(id, model) && (category === 'all' || category === action.group || category === 'featured' && action.featured) && `${id} ${action.label}`.toLowerCase().includes(search));
   const list = byId('action-list');
   list.replaceChildren(...matches.map(([id, action]) => {
     const button = document.createElement('button');
@@ -1333,6 +1722,7 @@ function renderLibrary() {
     caption.className = 'action-card-caption';
     const label = document.createElement('strong');
     label.textContent = action.label;
+    if (action.featured) button.classList.add('is-featured');
     const detail = document.createElement('span');
     detail.textContent = action.duration ? `${names[action.group]} · ${action.duration} 秒` : names[action.group];
     caption.append(label, detail);
@@ -1360,18 +1750,21 @@ function openLibrary() {
 }
 
 function motionState() {
-  const { angles, jointOffsets, position, fingerRotations, poseSource } = scene.getState();
+  const { angles, jointOffsets, position, actorRotation, fingerRotations, poseSource } = scene.getState();
   const upper = scene.getJointPosition('shoulderCenter');
   const lower = scene.getJointPosition('chest');
-  const chestMotion = [1, 2].map(axis => .75 * upper[axis] + .25 * lower[axis]);
-  return { angles, jointOffsets, position, fingerRotations, poseSource, chestMotion };
+  const chestMotion = scene.chestTracks() ?? [1, 2].map(axis => .75 * upper[axis] + .25 * lower[axis]);
+  return { angles, jointOffsets, position, actorRotation, fingerRotations, poseSource, chestMotion };
 }
 
 function chooseBuiltin(id) {
   if (videoRequest || detectRequest) throw new Error('等待当前姿势识别结束。');
   const action = ACTION_PRESETS[id];
   if (!action.duration) {
-    edit(() => scene.applyAction(id));
+    edit(() => {
+      scene.applyAction(id);
+      if (action.adultOnly && byId('portrait-camera').checked) scene.portraitView();
+    });
     libraryDialog.close();
     return;
   }
@@ -1421,6 +1814,7 @@ async function loadVideoMotion() {
       },
       onProgress({ completed, total, failed }) { status.textContent = `已处理 ${completed}/${total} 帧${failed ? ` · 漏检 ${failed} 帧` : ''}`; },
     });
+    request.signal.throwIfAborted();
     endEdit();
     const original = scene.getState();
     const frames = [];
@@ -1448,8 +1842,151 @@ async function loadVideoMotion() {
   }
 }
 
+function displayKeyFrame(frame) {
+  clip.frame = frame;
+  const exact = clip.keys.findIndex(key => key.frame === frame);
+  const last = clip.duration * clip.fps;
+  byId('key-frame').value = byId('key-scrub').value = frame;
+  byId('key-time').textContent = '/ ' + last + ' · ' + (frame / clip.fps).toFixed(2) + ' s';
+  byId('key-prev').disabled = !clip.keys.length || frame <= clip.keys[0].frame;
+  byId('key-next').disabled = !clip.keys.length || frame >= clip.keys.at(-1).frame;
+  byId('key-delete').disabled = exact < 0;
+  byId('key-save').textContent = exact < 0 ? '插入 K 帧' : '更新 K 帧';
+  const marks = byId('key-marks');
+  marks.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  if (exact >= 0) marks.children[exact]?.setAttribute('aria-current', 'true');
+}
+
+function refreshTimeline() {
+  const toggle = byId('key-toggle');
+  const visible = timelineOpen && !motion;
+  byId('key-timeline').hidden = !visible;
+  toggle.disabled = Boolean(motion);
+  toggle.setAttribute('aria-expanded', String(visible));
+  clip = scene.getClip();
+  const count = clip.keys.length;
+  toggle.textContent = count ? '◆ K 帧 · ' + count : '◇ K 帧';
+  if (!visible) return;
+  byId('key-frame').max = byId('key-scrub').max = clip.duration * clip.fps;
+  byId('key-fps').value = clip.fps;
+  byId('key-duration').value = clip.duration;
+  byId('key-play').disabled = count < 2;
+  byId('key-marks').replaceChildren(...clip.keys.map(({ frame }) => {
+    const marker = document.createElement('button');
+    marker.type = 'button';
+    marker.title = '第 ' + frame + ' 帧';
+    marker.setAttribute('aria-label', marker.title);
+    marker.style.left = 100 * frame / (clip.duration * clip.fps) + '%';
+    marker.addEventListener('click', () => jumpToKey(frame));
+    return marker;
+  }));
+  displayKeyFrame(clip.frame);
+}
+
+function writeKey(remove = false) {
+  if (motion || applying || modelSelection) return;
+  timelineOpen = true;
+  edit(() => {
+    const next = scene.getClip();
+    next.keys = next.keys.filter(k => k.frame !== next.frame);
+    if (!remove) next.keys.push(poseKey(scene.getState(), next.frame));
+    scene.replaceClip(next);
+  });
+}
+
+function seekKey(frame) {
+  frame = Math.round(Math.min(clip.duration * clip.fps, Math.max(0, frame)));
+  scene.previewInteraction();
+  scene.seekClip(frame);
+  displayKeyFrame(frame);
+  updateAngles();
+}
+
+function jumpToKey(frame) {
+  if (Number.isFinite(frame)) edit(() => seekKey(frame));
+}
+
+function pauseKeys() {
+  if (!keyPlayback) return;
+  cancelAnimationFrame(keyPlayback);
+  keyPlayback = 0;
+  const button = byId('key-play');
+  button.setAttribute('aria-pressed', 'false');
+  button.textContent = '播放';
+  endEdit();
+  updateStageSettings();
+  updateSelection();
+}
+
+function playKeys() {
+  if (keyPlayback) return pauseKeys();
+  if (motion || clip.keys.length < 2) return;
+  endEdit();
+  startEdit();
+  leaveLightTool();
+  const total = clip.duration * clip.fps;
+  const start = clip.frame === total ? 0 : clip.frame;
+  const epoch = performance.now();
+  const button = byId('key-play');
+  button.setAttribute('aria-pressed', 'true');
+  button.textContent = '暂停';
+  seekKey(start);
+  function tick(now) {
+    if (!keyPlayback) return;
+    const next = Math.min(total, start + Math.floor(Math.max(0, now - epoch) * clip.fps / 1000));
+    if (next !== clip.frame) seekKey(next);
+    if (next >= total) pauseKeys();
+    else keyPlayback = requestAnimationFrame(tick);
+  }
+  keyPlayback = requestAnimationFrame(tick);
+}
+
+function configureTimeline() {
+  // Play only while the editor is idle. Manual input keeps the displayed frame.
+  document.addEventListener('pointerdown', event => {
+    if (event.target !== byId('key-play')) pauseKeys();
+  }, true);
+  document.addEventListener('wheel', pauseKeys, { capture: true, passive: true });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) pauseKeys(); });
+  byId('key-toggle').addEventListener('click', () => {
+    pauseKeys();
+    timelineOpen = !timelineOpen;
+    refreshTimeline();
+  });
+  byId('key-play').addEventListener('click', playKeys);
+  byId('key-save').addEventListener('click', () => writeKey());
+  byId('key-delete').addEventListener('click', () => writeKey(true));
+  byId('key-prev').addEventListener('click', () => jumpToKey(clip.keys.findLast(k => k.frame < clip.frame)?.frame));
+  byId('key-next').addEventListener('click', () => jumpToKey(clip.keys.find(k => k.frame > clip.frame)?.frame));
+  const scrub = byId('key-scrub');
+  scrub.addEventListener('input', () => { startEdit(); seekKey(scrub.valueAsNumber); });
+  scrub.addEventListener('change', () => { endEdit(); updateStageSettings(); updateSelection(); });
+  byId('key-frame').addEventListener('change', event => jumpToKey(event.target.valueAsNumber));
+  for (const field of ['fps', 'duration']) {
+    byId('key-' + field).addEventListener('change', event => {
+      const value = Math.round(event.target.valueAsNumber);
+      if (!Number.isFinite(value) || value < 1 || value > 60) return refreshTimeline();
+      const next = scene.getClip();
+      const ratio = field === 'fps' ? value / next.fps : 1;
+      next[field] = value;
+      const end = next.duration * next.fps;
+      next.frame = Math.min(end, Math.round(next.frame * ratio));
+      for (const key of next.keys) key.frame = Math.round(key.frame * ratio);
+      if (next.keys.some((k, i) => k.frame > end || k.frame === next.keys[i-1]?.frame)) {
+        notify('修改会截断或合并关键帧，请先调整关键帧。');
+        return refreshTimeline();
+      }
+      edit(() => scene.replaceClip(next));
+    });
+  }
+  for (const input of all('#key-timeline input[type=number]')) {
+    input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur(); });
+  }
+}
+
 function showMotion(label, duration, frames) {
   motion = { label, duration, frames, original: scene.getState(), time: 0 };
+  refreshTimeline();
   byId('motion-controls').hidden = false;
   byId('motion-time').max = duration;
   seekMotion(0);
@@ -1467,11 +2004,10 @@ function seekMotion(value) {
   const amount = a === b ? 1 : (time - a.time) / (b.time - a.time);
   const lerp = (from, to) => from + (to - from) * amount;
   const nearest = amount < .5 ? a : b;
-  const angles = Object.fromEntries(Object.entries(b.angles).map(([joint, row]) => [joint, row.map((to, axis) => {
-    const from = a.angles[joint][axis];
-    return from + (((to - from + 540) % 360) - 180) * amount;
-  })]));
-  scene.setState({ angles, position: b.position.map((to, axis) => lerp(a.position[axis], to)), footLocks: {},
+  const rotation = (from, to) => to.map((angle, i) => from[i] + (((angle - from[i] + 540) % 360) - 180) * amount);
+  const angles = Object.fromEntries(Object.entries(b.angles).map(([joint, row]) => [joint, rotation(a.angles[joint], row)]));
+  const actorRotation = rotation(a.actorRotation, b.actorRotation);
+  scene.setState({ angles, actorRotation, portraitId: null, position: b.position.map((to, axis) => lerp(a.position[axis], to)), footLocks: {},
     ...(motion.nearest === nearest ? {} : { jointOffsets: nearest.jointOffsets, fingerRotations: nearest.fingerRotations, poseSource: nearest.poseSource }) });
   scene.setChestMotion(motion.original.chestControls.follow ? chestMotionAt(frames, time) : null);
   motion.nearest = nearest;
@@ -1529,7 +2065,7 @@ async function showOutput(mode = output) {
   if (modelSelection) await modelSelection;
   output = mode;
   const revision = ++outputRevision;
-  const isJson = mode === 'json' || mode === 'openpose' || mode === 'openpose25';
+  const isJson = !imageModes.includes(mode);
   const download = actionButton('download-output');
   const copyButton = actionButton('copy-output');
   all('[data-output]').forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.output === mode)));
@@ -1542,10 +2078,17 @@ async function showOutput(mode = output) {
   try {
     if (isJson) {
       const state = scene.exportState();
-      outputData.value = JSON.stringify(mode === 'openpose' ? state.openpose : mode === 'openpose25' ? state.openpose_body25 : state, null, 2);
+      const documentData = mode === 'openpose' ? state.openpose : mode === 'openpose25' ? state.openpose_body25
+        : mode === 'lighting' ? state.light_rig : mode === 'moss' ? state.moss_layout
+        : mode === 'universal' ? state.universal_layout : state;
+      outputData.value = JSON.stringify(documentData, null, 2).replace(
+        /\[\n[\s0-9+.,e-]+\n\s*\]/g, values => values.replace(/\s+/g, '').replaceAll(',', ', '));
       outputData.hidden = false;
       copyButton.disabled = false;
-      outputStatus.textContent = formats[mode];
+      outputStatus.textContent = mode === 'moss' || mode === 'universal'
+        ? formats[mode] + (state.actor_bbox ? ' · ' + state.image_size.join(' × ') +
+          (mode === 'moss' ? ' · 中心坐标，使用相同画布尺寸' : ' · 包含镜头、灯光与姿势') : ' · 当前取景框内没有可见角色')
+        : formats[mode];
     } else {
       const image = createOutputCanvas();
       await scene.renderOutput(mode, image);
@@ -1583,8 +2126,9 @@ function downloadBlob(blob, filename) {
 }
 
 async function downloadOutput() {
-  if (output === 'json' || output === 'openpose' || output === 'openpose25') {
-    const file = output === 'openpose' ? 'eagle-openpose.json' : output === 'openpose25' ? 'eagle-body25.json' : 'eagle-pose.json';
+  if (!imageModes.includes(output)) {
+    const file = output === 'moss' ? 'moss-layout.json' : output === 'universal' ? 'eagle-layout.json'
+      : output === 'lighting' ? 'eagle-lighting.json' : output === 'openpose' ? 'eagle-openpose.json' : output === 'openpose25' ? 'eagle-body25.json' : 'eagle-pose.json';
     downloadBlob(new Blob([`${outputData.value}\n`], { type: 'application/json' }), file);
     return;
   }
@@ -1655,19 +2199,25 @@ async function executeBatch() {
       scene.loadShot(shot.id);
       const folder = shotFileStem(shot.name, config.shots.indexOf(shot));
       const assets = {};
+      let depthCanvas;
       for (const kind of kinds) {
         if (cancelBatch) break;
         if (kind === 'json') {
-          const { shots: _bookmarks, activeShot: _active, ...pose } = scene.exportState();
+          const { shots: _bookmarks, activeShot: _active, ...pose } = scene.exportState(depthCanvas);
           assets.eagle = 'eagle.json';
+          assets.lighting = 'lighting.json';
+          assets.moss = 'moss-layout.json';
+          assets.universal = 'eagle-layout.json';
           assets.openpose = 'openpose-coco18.json';
           assets.body25 = 'openpose-body25.json';
-          for (const [name, value] of [[assets.eagle, pose], [assets.openpose, pose.openpose], [assets.body25, pose.openpose_body25]]) {
+          for (const [name, value] of [[assets.eagle, pose], [assets.lighting, pose.light_rig],
+            [assets.moss, pose.moss_layout], [assets.universal, pose.universal_layout], [assets.openpose, pose.openpose], [assets.body25, pose.openpose_body25]]) {
             entries.push({ name: `${folder}/${name}`, data: JSON.stringify(value, null, 2) });
           }
         } else {
           const canvas = createOutputCanvas();
           scene.renderOutput(kind, canvas);
+          if (kind === 'depth') depthCanvas = canvas;
           assets[kind] = `${kind}.png`;
           entries.push({ name: `${folder}/${assets[kind]}`, data: await pngBlob(canvas) });
         }
@@ -1722,18 +2272,19 @@ function setApplying(value) {
 }
 
 async function applyToNode() {
+  pauseKeys();
   if (!embedReady || applying || modelRequest || detectRequest || videoRequest || motion || pendingReferenceId) return;
   setApplying(true);
   const revision = applyRevision;
   try {
     endEdit();
-    const pose = scene.exportState();
     // Render before asynchronous PNG encoding so every image shares one pose and camera.
     const frames = imageModes.map(mode => {
       const canvas = createOutputCanvas();
       scene.renderOutput(mode, canvas);
       return [mode, canvas];
     });
+    const pose = scene.exportState(frames.find(([mode]) => mode === 'depth')[1]);
     const images = Object.fromEntries(await Promise.all(frames.map(async ([mode, canvas]) => [mode, await pngBlob(canvas)])));
     if (revision !== applyRevision) return;
     window.parent.postMessage({ type: 'eagle-pose:apply', pose, images }, location.origin);
@@ -1763,7 +2314,7 @@ function configureEmbed() {
     try {
       const parsed = pose ? parsePose(pose) : null;
       if (parsed && parsed.kind !== 'eagle') throw new Error('工作流中的姿势格式无效。');
-      if (parsed?.state.model) await scene.ensureModel(parsed.state.model, parsed.state.meshAsset);
+      if (parsed?.state.model) await ensureSavedModel(parsed.state);
       if (revision !== restoreRevision || selection !== poseSelectionRevision) return;
       detectRequest?.abort();
       detectRequest = null;
@@ -1779,7 +2330,12 @@ function configureEmbed() {
       clearBodySliders();
       beforeEdit = null;
       undo.length = redo.length = 0;
-      scene.setState({ ...initialState, ...parsed?.state });
+      const restored = { ...initialState, ...parsed?.state };
+      if (parsed) {
+        restored.jointLimitVersion = parsed.state.jointLimitVersion;
+        restored.modularBody = parsed.state.modularBody;
+      }
+      scene.setState(restored);
       updateStageSettings();
       updateSelection();
       updateHistory();
@@ -1805,8 +2361,8 @@ function configureEmbed() {
         pending = restoring;
         error = await pending;
       } while (pending !== restoring);
-      if (error) throw error;
       if (modelSelection) await modelSelection;
+      if (error && error !== repairedFbxError) throw error;
       if (applying) return;
       if (actionButton('apply-node').disabled) {
         reject('请结束当前识别或动作预览，再运行工作流。');
@@ -1844,6 +2400,47 @@ function configureEmbed() {
     }
   });
   window.parent.postMessage({ type: 'eagle-pose:ready' }, location.origin);
+}
+
+function updateLensControls(camera) {
+  const values = { ...camera, focalLength: focalFromFov(camera.fov), fisheye: camera.fisheye * 100 };
+  for (const [key, { slider, number }] of lensControls) {
+    slider.value = values[key];
+    number.value = slider.value;
+  }
+  byId('depth-of-field').checked = camera.depthOfField;
+  byId('lens-focus-settings').hidden = !camera.depthOfField;
+  actionButton('focus-target').hidden = !camera.depthOfField;
+}
+
+function changeLens(key, value) {
+  leaveLightTool();
+  const camera = key === 'focalLength' ? { fov: fovFromFocal(value) }
+    : key === 'fisheye' ? { fisheye: value / 100 } : { [key]: value };
+  scene.setState({ camera });
+}
+
+function bindLensControls() {
+  for (const button of all('[data-lens-preset]')) {
+    button.addEventListener('click', () => edit(() => {
+      leaveLightTool();
+      scene.setLensPreset(button.dataset.lensPreset);
+    }));
+  }
+  for (const [key, { slider, number }] of lensControls) {
+    for (const property of ['min', 'max', 'step']) number[property] = slider[property];
+    number.addEventListener('change', () => {
+      if (!Number.isFinite(number.valueAsNumber)) {
+        number.value = slider.value;
+        return;
+      }
+      // Use the slider's limits and precision for both input methods.
+      slider.value = number.value;
+      edit(() => changeLens(key, slider.valueAsNumber));
+    });
+    number.addEventListener('keydown', event => { if (event.key === 'Enter') number.blur(); });
+  }
+  byId('depth-of-field').addEventListener('change', event => edit(() => changeLens('depthOfField', event.target.checked)));
 }
 
 function updateLightPanel() {
@@ -1892,6 +2489,7 @@ function bindLights() {
 }
 
 function bindInputs() {
+  configureTimeline();
   whiteOutputBackground.addEventListener('change', () => edit(() => scene.setState({ whiteBackground: whiteOutputBackground.value })));
   resetWhiteOutputBackground.addEventListener('click', () => edit(() => scene.setState({ whiteBackground: DEFAULT_WHITE_BACKGROUND })));
   bindBodyPresets();
@@ -1905,6 +2503,7 @@ function bindInputs() {
     });
   }
   bindLights();
+  bindLensControls();
   bindFingerEditor();
   bindBodyPercents();
   for (const axis of axes) {
@@ -1919,7 +2518,13 @@ function bindInputs() {
     number.addEventListener('keydown', event => { if (event.key === 'Enter') number.blur(); });
   }
   byId('rig-preset').addEventListener('change', event => edit(() => scene.setState({ profile: event.target.value })));
+  byId('preview-quality').addEventListener('change', event => edit(() => scene.setState({ previewQuality: event.target.value })));
   byId('model-preset').addEventListener('change', event => void selectModel(event.target.value).catch(notify));
+  byId('fbx-file').addEventListener('change', event => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    void importFbx(file);
+  });
   byId('retry-human-model').addEventListener('click', retryHumanModel);
   byId('shot-picker').addEventListener('change', async event => {
     const picker = event.currentTarget;
@@ -1939,6 +2544,8 @@ function bindInputs() {
       }
     }
   });
+  byId('hand-contact').addEventListener('change', event => edit(() => scene.setState({ handContact: event.target.checked })));
+  byId('ground-snap').addEventListener('change', event => edit(() => scene.setState({ groundSnap: event.target.checked })));
   byId('joint-limits').addEventListener('change', event => edit(() => scene.setState({ jointLimits: event.target.checked })));
   batchDialog.addEventListener('change', updateBatchButton);
   batchDialog.addEventListener('cancel', event => {
@@ -1962,8 +2569,11 @@ function bindInputs() {
     const apply = () => {
       const value = ['range', 'number'].includes(input.type) ? input.valueAsNumber : input.value;
       if (bodyKey) scene.setState({ body: { [bodyKey]: value } });
-      else if (key === 'fov') scene.setState({ camera: { fov: value } });
-      else if (key === 'pelvisFollow') scene.setState({ pelvisFollow: value });
+      else if (lensControls.has(key)) {
+        changeLens(key, value);
+        updateLensControls(scene.getState().camera);
+        return;
+      } else if (percentageSettings.includes(key)) scene.setState({ [key]: value });
       else if (navigationFields.includes(key)) scene.setState({ navigation: { [key]: value } });
       else scene.setState({ lighting: { [key]: value } });
       if (key) formatRange(input);
@@ -2065,13 +2675,20 @@ function bindInputs() {
 function bindButtons() {
   const actions = {
     undo: () => restore(undo, redo), redo: () => restore(redo, undo),
-    reset: () => edit(() => scene.preset('neutral')),
-    frame: () => { leaveLightTool(); scene.frame(); saveLocalPose(); },
+    reset: () => {
+      videoRequest?.abort();
+      return edit(() => scene.resetPose());
+    },
+    frame: () => { leaveLightTool(); scene.frame(); updateLensControls(scene.getState().camera); saveLocalPose(); },
     'locate-light': () => {
       if (currentTool !== 'light') setTool('light');
       scene.frameLight(selectedLight);
     },
-    fullscreen: toggleFullWindow,
+    fullscreen: toggleFullWindow, 'close-window': () => setFocusView(false),
+    'focus-target': () => edit(() => {
+      leaveLightTool();
+      scene.focusCameraTarget();
+    }),
     'save-shot': () => edit(() => scene.saveShot(byId('shot-name').value)),
     'update-shot': () => edit(() => scene.saveShot(byId('shot-name').value, byId('shot-picker').value)),
     'remove-shot': () => edit(() => scene.removeShot(byId('shot-picker').value)),
@@ -2083,6 +2700,7 @@ function bindButtons() {
     'reset-offset': () => edit(() => scene.resetJointOffset(selected)),
     mirror: () => edit(() => scene.mirror()),
     'import-pose': () => byId('pose-file').click(),
+    'import-fbx': () => byId('fbx-file').click(),
     'pick-image': () => byId('reference-file').click(), detect, 'detect-connected': detectConnected, 'read-model': readConnectedModel,
     'open-library': openLibrary, 'close-library': () => libraryDialog.close(),
     'save-personal': savePersonal, 'load-personal': loadPersonal, 'delete-personal': deletePersonal, 'export-personal': exportPersonal,
@@ -2102,6 +2720,9 @@ function bindButtons() {
   for (const button of all('[data-pose]')) button.addEventListener('click', () => edit(() => scene.preset(button.dataset.pose)));
   for (const button of all('[data-view]')) button.addEventListener('click', () => setView(button.dataset.view));
   for (const button of all('[data-tool]')) button.addEventListener('click', () => setTool(button.dataset.tool));
+  for (const button of all('[data-skeleton-style]')) button.addEventListener('click', () => {
+    edit(() => scene.setState({ skeletonStyle: button.dataset.skeletonStyle, viewGuides: { skeleton: true } }));
+  });
   for (const button of all('[data-guide]')) button.addEventListener('click', () => {
     const id = button.dataset.guide;
     const editingLight = id === 'light' && currentTool === 'light';
@@ -2112,14 +2733,20 @@ function bindButtons() {
   });
   for (const button of all('[data-output]')) button.addEventListener('click', () => void showOutput(button.dataset.output));
   outputDialog.addEventListener('close', () => { if (!outputDialog.open) outputRevision += 1; });
-  document.addEventListener('fullscreenchange', updateWindowButton);
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && !outputDialog.open && !batchDialog.open && !libraryDialog.open && document.documentElement.classList.contains('is-focus-view')) {
       event.preventDefault();
       setFocusView(false);
       return;
     }
-    if (applying || outputDialog.open || batchDialog.open || libraryDialog.open || event.target.matches?.('input,select,textarea,[contenteditable]')) return;
+    if (applying || outputDialog.open || batchDialog.open || libraryDialog.open) return;
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'k' &&
+        !event.target.matches?.('input:not([type=range]),select,textarea,[contenteditable]')) {
+      event.preventDefault();
+      if (!event.repeat) writeKey();
+      return;
+    }
+    if (event.target.matches?.('input,select,textarea,[contenteditable]')) return;
     const key = event.key.toLowerCase();
     if (!event.ctrlKey && !event.metaKey && !event.altKey && event.target === byId('pose-canvas') && ['e', 'r'].includes(key)) {
       event.preventDefault();
@@ -2135,9 +2762,10 @@ function bindButtons() {
 }
 
 try {
+  bindPanelDividers();
   byId('view-status').textContent = '正在载入模型…';
   scene = await createPoseScene(byId('pose-canvas'), {
-    onOutputFrame: updateCameraFrame,
+    onOutputFrame: updateCameraFrame, groundContact: showGroundContact,
     select: id => select(id, true), selectLight: id => { selectedLight = id; setTool('light'); },
     startEdit, updateEdit: () => {
       updateAngles();
@@ -2152,7 +2780,7 @@ try {
       if (saved) {
         const parsed = parsePose(saved);
         if (parsed.kind === 'eagle') {
-          if (parsed.state.model) await scene.ensureModel(parsed.state.model, parsed.state.meshAsset);
+          if (parsed.state.model) await ensureSavedModel(parsed.state);
           scene.setState(parsed.state);
         }
       }

@@ -1,6 +1,5 @@
 /**
  * Wallhaven Gallery - Wallhaven 壁纸浏览器节点（Vue 3 重构版）
- * 单文件、自包含，仅依赖 ../lib/vue.esm-browser.js（官方 Vue 3 生产构建）
  *
  * 后端接口（wallhaven_gallery.py）：
  *   GET  /wallhaven_gallery/settings                GET/POST 读写 api_key
@@ -12,10 +11,12 @@
  * 直接从 widget kwarg 读取，不走服务端全局缓存，与 Eagle/Pinterest 不同）。
  */
 import { app } from "../../../scripts/app.js";
-import { createApp, reactive, ref, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
+import { createApp, computed, reactive, ref, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
+import { layoutGalleryPosts } from "./danbooru_runtime.js";
 
 const PAGE_SIZE = 24;
+const GALLERY_GAP = 8;
 
 const CSS = `
 .whg-root{position:relative;display:flex;flex-direction:column;width:100%;height:100%;background:#1a1a1e;font-size:12px;color:#ddd;box-sizing:border-box;font-family:sans-serif;overflow:hidden}
@@ -24,8 +25,8 @@ const CSS = `
 .whg-resizer-row:hover{background:rgba(74,125,224,.35)}
 .whg-preview::-webkit-scrollbar{height:4px}
 .whg-preview::-webkit-scrollbar-thumb{background:#444;border-radius:2px}
-.whg-preview-thumb{flex-shrink:0;width:80px;height:60px;border-radius:4px;overflow:hidden;border:1px solid #444;position:relative;background:#25252a}
-.whg-preview-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.whg-preview-thumb{flex:0 0 auto;height:100%;min-width:32px;max-width:320px;box-sizing:border-box;border-radius:4px;overflow:hidden;border:1px solid #444;position:relative;background:#25252a}
+.whg-preview-thumb img{width:100%;height:100%;object-fit:contain;display:block}
 .whg-preview-empty{color:#666;font-size:11px;display:flex;align-items:center;justify-content:center;width:100%}
 .whg-header{padding:6px 10px;background:#25252a;border-bottom:1px solid #333;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .whg-search{flex:1;min-width:100px;padding:4px 8px;background:#1e1e22;border:1px solid #444;border-radius:4px;color:#eee;font-size:12px;outline:none}
@@ -43,14 +44,15 @@ select.whg-btn{-webkit-appearance:none;-moz-appearance:none;appearance:none;back
 .whg-dropdown-item:hover{background:#3a3a45}
 .whg-dropdown-item label{display:flex;align-items:center;gap:5px;cursor:pointer}
 .whg-dropdown-item input{margin:0}
-.whg-grid{flex:1;overflow-y:auto;padding:8px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));grid-auto-rows:100px;gap:8px;align-content:start}
+.whg-grid{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:${GALLERY_GAP}px}
+.whg-masonry{position:relative;width:100%}
 .whg-grid::-webkit-scrollbar{width:6px}
 .whg-grid::-webkit-scrollbar-track{background:transparent}
 .whg-grid::-webkit-scrollbar-thumb{background:#444;border-radius:3px}
-.whg-thumb{position:relative;background:#222;border-radius:4px;overflow:hidden;cursor:pointer;border:2px solid transparent;transition:border-color .15s,transform .1s;height:100px}
+.whg-thumb{position:absolute;box-sizing:border-box;background:#222;border-radius:4px;overflow:hidden;cursor:pointer;border:2px solid transparent;transition:border-color .15s,transform .1s}
 .whg-thumb:hover{border-color:#5a8fe0;transform:translateY(-1px)}
 .whg-thumb.selected{border-color:#4a7de0;box-shadow:0 0 0 1px #4a7de0}
-.whg-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.whg-thumb img{width:100%;height:100%;object-fit:contain;display:block}
 .whg-thumb-info{position:absolute;bottom:0;left:0;right:0;padding:3px 6px;background:linear-gradient(transparent,rgba(0,0,0,.85));font-size:10px;color:#aaa;display:flex;justify-content:space-between}
 .whg-thumb-purity{position:absolute;top:3px;right:3px;padding:1px 4px;border-radius:2px;font-size:9px;font-weight:600}
 .p-sfw{background:#1a5e1a;color:#7f7}
@@ -81,6 +83,19 @@ select.whg-btn{-webkit-appearance:none;-moz-appearance:none;appearance:none;back
 .whg-preview-del:hover{background:rgba(200,0,0,.8)}
 .whg-advanced{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-top:4px;width:100%}
 `;
+
+function wallpaperSize(item) {
+    const width = Number(item.dimension_x);
+    const height = Number(item.dimension_y);
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) return [width, height];
+    const resolution = String(item.resolution || "").match(/^(\d+)\s*[x×]\s*(\d+)$/i);
+    return [Number(resolution?.[1]) || 1, Number(resolution?.[2]) || 1];
+}
+
+function wallpaperAspectRatio(item) {
+    const [width, height] = wallpaperSize(item);
+    return `${width} / ${height}`;
+}
 
 const CATEGORY_OPTIONS = [{ label: "General", value: "general" }, { label: "Anime", value: "anime" }, { label: "People", value: "people" }];
 const PURITY_OPTIONS = [{ label: "SFW", value: "sfw" }, { label: "Sketchy", value: "sketchy" }, { label: "NSFW", value: "nsfw" }];
@@ -151,10 +166,23 @@ const WallhavenGalleryApp = {
         const apiKey = ref(localStorage.getItem("wallhaven_api_key") || "");
         const savedKeyHint = ref("");
         const rootEl = ref(null);
+        const gridEl = ref(null);
+        const gridWidth = ref(0);
+        const galleryLayout = computed(() => layoutGalleryPosts(results.value.map(item => {
+            const [image_width, image_height] = wallpaperSize(item);
+            return { item, image_width, image_height };
+        }), gridWidth.value, 150, GALLERY_GAP));
+        const galleryCards = computed(() => galleryLayout.value.columns.flat().sort((a, b) => a.index - b.index));
         const previewHeight = ref(72);
         const previewRatio = ref(0.12);
         let activeDragCleanup = null;
         let layoutResizeObserver = null;
+
+        function measureGallery() {
+            if (gridEl.value?.clientWidth) {
+                gridWidth.value = Math.max(1, gridEl.value.clientWidth - GALLERY_GAP * 2);
+            }
+        }
 
         function clampLayoutValue(value, min, max) {
             return Math.max(min, Math.min(max, Number(value) || min));
@@ -265,6 +293,17 @@ const WallhavenGalleryApp = {
             return url ? "/wallhaven_gallery/image_proxy?url=" + encodeURIComponent(url) : "";
         }
 
+        function selectedPreviewUrl(item) {
+            return proxied(/^https:\/\/th\.wallhaven\.cc\/orig\//i.test(item.thumb_url || "")
+                ? item.thumb_url : item.image_url);
+        }
+
+        function fallbackToOriginal(event, url) {
+            const image = event.currentTarget;
+            const fallback = proxied(url);
+            if (fallback && image.getAttribute("src") !== fallback) image.src = fallback;
+        }
+
         function toggleDropdown(name) {
             openDropdown.value = openDropdown.value === name ? "" : name;
         }
@@ -298,6 +337,7 @@ const WallhavenGalleryApp = {
                 if (data.data) {
                     results.value = data.data;
                     total.value = data.meta ? (data.meta.total || 0) : 0;
+                    if (gridEl.value) gridEl.value.scrollTop = 0;
                 } else {
                     errorMsg.value = "搜索失败: " + (data.error || "未知错误");
                 }
@@ -328,7 +368,7 @@ const WallhavenGalleryApp = {
                 selectedItems.value.push({
                     id,
                     image_url: item.path,
-                    thumb_url: (item.thumbs && (item.thumbs.small || item.thumbs.original)) || "",
+                    thumb_url: item.thumbs?.original || "",
                     tags: (item.tags || []).map(t => t.name).join(", "),
                     wallpaper_id: item.id,
                     resolution: item.resolution,
@@ -412,11 +452,14 @@ const WallhavenGalleryApp = {
         onMounted(() => {
             restoreSelection();
             restoreSplitLayout();
+            measureGallery();
             if (typeof ResizeObserver === "function" && rootEl.value) {
                 layoutResizeObserver = new ResizeObserver(() => {
                     if (!activeDragCleanup) applySplitLayout();
+                    measureGallery();
                 });
                 layoutResizeObserver.observe(rootEl.value);
+                if (gridEl.value) layoutResizeObserver.observe(gridEl.value);
             }
             search();
         });
@@ -438,7 +481,8 @@ const WallhavenGalleryApp = {
             proxied, toggleDropdown, toggleSet, doSearch, onFilterChange, onSortChange,
             prevPage, nextPage, toggleSelect, removeSelection, clearSelection,
             openSettings, saveSettings, totalPages,
-            rootEl, previewHeight, beginPreviewResize, nudgePreviewHeight,
+            rootEl, gridEl, galleryLayout, galleryCards, previewHeight, beginPreviewResize, nudgePreviewHeight,
+            wallpaperAspectRatio, selectedPreviewUrl, fallbackToOriginal,
         };
     },
     template: `
@@ -449,8 +493,8 @@ const WallhavenGalleryApp = {
                 <div class="whg-preview-empty">选中图片将显示在这里</div>
             </template>
             <template v-else>
-                <div class="whg-preview-thumb" v-for="sel in selectedItems" :key="sel.id">
-                    <img :src="proxied(sel.thumb_url || sel.image_url)" :alt="sel.wallpaper_id" @error="$event.target.style.display='none'">
+                <div class="whg-preview-thumb" v-for="sel in selectedItems" :key="sel.id" :style="{aspectRatio: wallpaperAspectRatio(sel)}">
+                    <img :src="selectedPreviewUrl(sel)" :alt="sel.wallpaper_id" @error="fallbackToOriginal($event, sel.image_url)">
                     <div class="whg-preview-del" @click.stop="removeSelection(sel.id)">×</div>
                 </div>
                 <button class="whg-btn" style="flex-shrink:0;height:60px;align-self:center;margin-left:4px" @click.stop="clearSelection">清除</button>
@@ -521,22 +565,23 @@ const WallhavenGalleryApp = {
             </div>
         </div>
 
-        <!-- 网格 -->
-        <div class="whg-grid">
+        <div ref="gridEl" class="whg-grid">
             <div class="whg-loading" v-if="loading">🔄 加载中...</div>
             <div class="whg-error" v-else-if="errorMsg">{{ errorMsg }}</div>
             <div class="whg-empty" v-else-if="!results.length">暂无结果</div>
-            <template v-else>
-                <div class="whg-thumb" v-for="item in results" :key="item.id"
+            <div v-else class="whg-masonry" :style="{height: galleryLayout.height + 'px'}">
+                <div class="whg-thumb" v-for="{post: {item}, top, left, height} in galleryCards" :key="item.id"
+                     :data-wallpaper-id="item.id" :style="{top: top + 'px', left: left + 'px', height: height + 'px', width: galleryLayout.cardWidth + 'px'}"
                      :class="{selected: selected.has(item.id)}" @click="toggleSelect(item)">
-                    <img :src="proxied((item.thumbs && (item.thumbs.small || item.thumbs.original)) || '')" loading="lazy" @error="$event.target.style.display='none'">
+                    <img :src="proxied(item.thumbs?.original || item.path)" :alt="item.id"
+                         loading="lazy" @error="fallbackToOriginal($event, item.path)">
                     <div class="whg-thumb-info">
                         <span>{{ item.resolution || '' }}</span>
                         <span>♥ {{ item.favorites || 0 }}</span>
                     </div>
                     <span class="whg-thumb-purity" :class="'p-' + (item.purity || 'sfw')">{{ (item.purity || 'sfw').toUpperCase() }}</span>
                 </div>
-            </template>
+            </div>
         </div>
 
         <div class="whg-footer">

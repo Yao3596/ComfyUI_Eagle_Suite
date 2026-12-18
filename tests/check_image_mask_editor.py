@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from check_gallery_browser_layout import EAGLE_PREFIX, ROOT, install_fixture
 from check_review_image_preview import DEFINITIONS as REVIEW_DEFINITIONS
@@ -57,9 +57,12 @@ def node_info(input_images=()):
     }}
 
 
-def image_bytes():
+def image_bytes(*, marked=False):
+    image = Image.new("RGB", (320, 240), "#415d78")
+    if marked:
+        image.paste((248, 180, 31), (8, 11, 35, 43))
     with io.BytesIO() as buffer:
-        Image.new("RGB", (320, 240), "#415d78").save(buffer, "PNG")
+        image.save(buffer, "PNG")
         return buffer.getvalue()
 
 
@@ -98,6 +101,26 @@ def assert_green_overlay(picture, x, y):
         assert green > red + 40 and green > blue + 25, (red, green, blue)
 
 
+def check_copy_original(page, editor, source, *, keyboard=False):
+    with Image.open(io.BytesIO(source)) as image:
+        original = image.convert("RGBA")
+    expect(editor.get_by_role("button", name="辅助图像", exact=True)).to_have_count(0)
+    copy = editor.get_by_role("button", name="复制原图", exact=True)
+    previous_writes = page.evaluate("window.copiedImages.length")
+    if keyboard:
+        copy.focus()
+        expect(copy).to_be_focused()
+        page.keyboard.press("Enter")
+    else:
+        copy.click()
+    page.wait_for_function("count => window.copiedImages.length === count + 1", arg=previous_writes)
+    copied = page.evaluate("window.copiedImages.at(-1)")
+    assert copied["type"] == "image/png"
+    with Image.open(io.BytesIO(bytes(copied["bytes"]))) as png:
+        assert png.size == original.size
+        assert png.convert("RGBA").tobytes() == original.tobytes(), "Clipboard must contain the original pixels"
+
+
 def dispatch_image(page, method, name, selector="body"):
     page.eval_on_selector(selector, """(target, [method, name, data]) => {
         const payload = new DataTransfer();
@@ -127,6 +150,130 @@ def editor_result(page, payload):
     }""", payload)
 
 
+def check_hover_brush_shortcut(page, editor, *, inline=False):
+    stage = editor.locator(".eime-stage")
+    brush_size = editor.get_by_label("笔刷大小")
+    initial_size = int(brush_size.input_value())
+    page.evaluate("document.activeElement?.blur()")
+    stage.hover()
+    assert stage.evaluate("stage => document.activeElement !== stage"), "Hover stole focus"
+    page.keyboard.press("]")
+    assert int(brush_size.input_value()) == initial_size + 8, "Hover did not activate the brush size shortcut"
+    page.keyboard.press("[")
+    assert int(brush_size.input_value()) == initial_size
+
+    stage.evaluate("""stage => {
+        const input = document.createElement('textarea');
+        input.dataset.brushShortcutProbe = 'true';
+        stage.after(input);
+        input.focus();
+    }""")
+    probe = editor.locator("[data-brush-shortcut-probe]")
+    stage.hover()
+    page.keyboard.press("]")
+    assert probe.input_value() == "]", "Hover interfered with text input"
+    assert int(brush_size.input_value()) == initial_size
+    probe.evaluate("input => input.remove()")
+
+    if inline:
+        page.mouse.move(1, 1)
+        page.keyboard.press("]")
+        assert int(brush_size.input_value()) == initial_size, "Brush shortcut escaped the canvas"
+
+
+def check_layer_shortcut(page, editor, *, inline=False):
+    stage = editor.locator(".eime-stage")
+    mask_layer = editor.get_by_role("button", name="遮罩层", exact=True)
+    paint_layer = editor.get_by_role("button", name="绘画层", exact=True)
+    page.evaluate("""() => {
+        const app = window.comfyAPI.app.app;
+        const maskEditor = app.graph._nodes.find(node => node.type === 'EagleImageMaskEditor');
+        window.shortcutProbeNode = app.graph._nodes.find(node => node !== maskEditor);
+        app.canvas.selectNodes([maskEditor, window.shortcutProbeNode]);
+        window.otherEditorShortcutRuns = 0;
+    }""")
+    mask_layer.click()
+    stage.focus()
+    stage.hover()
+    badge = stage.locator(".eime-cursor-layer")
+    expect(badge).to_be_visible()
+    expect(badge).to_have_text("遮罩")
+    assert page.evaluate("""() => {
+        const selected = [...window.comfyAPI.app.app.canvas.selectedItems];
+        return selected.length === 1 && selected[0].type === 'EagleImageMaskEditor';
+    }""")
+    page.evaluate("""() => {
+        window.layerShortcutBubbles = 0;
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'x') window.layerShortcutBubbles += 1;
+        }, {once: true});
+    }""")
+    page.keyboard.press("x")
+    assert paint_layer.get_attribute("aria-pressed") == "true"
+    expect(badge).to_have_text("绘画")
+    expect(badge).to_be_visible()
+    assert page.evaluate("window.layerShortcutBubbles") == 0
+    assert page.evaluate("window.otherEditorShortcutRuns") == 0
+
+    page.keyboard.press("e")
+    expect(editor.get_by_role("button", name="橡皮", exact=True)).to_have_attribute("aria-pressed", "true")
+    expect(badge).to_be_visible()
+    page.keyboard.down("Space")
+    expect(badge).to_be_hidden()
+    page.keyboard.up("Space")
+    expect(badge).to_be_visible()
+    page.keyboard.press("i")
+    expect(badge).to_be_hidden()
+    page.keyboard.press("b")
+    expect(badge).to_be_visible()
+    bounds = stage.bounding_box()
+    picture = editor.locator(".eime-picture").bounding_box()
+    for dx, dy in [(4, 4), (picture["width"] - 4, picture["height"] - 4)]:
+        x, y = picture["x"] + dx, picture["y"] + dy
+        page.mouse.move(x, y)
+        expect(badge).to_be_visible()
+        box = badge.bounding_box()
+        assert bounds["x"] < box["x"] < box["x"] + box["width"] < bounds["x"] + bounds["width"]
+        assert bounds["y"] < box["y"] < box["y"] + box["height"] < bounds["y"] + bounds["height"]
+        assert box["x"] > x + 5 or box["x"] + box["width"] < x - 5
+    page.mouse.move(1, 1)
+    expect(badge).to_be_hidden()
+
+    for modifier in ("Control", "Meta", "Shift", "Alt"):
+        page.keyboard.press(f"{modifier}+x")
+        assert paint_layer.get_attribute("aria-pressed") == "true"
+    for event_options in ({"repeat": True}, {"isComposing": True}):
+        stage.dispatch_event("keydown", {"key": "x", "bubbles": True, "cancelable": True, **event_options})
+        assert paint_layer.get_attribute("aria-pressed") == "true"
+    stage.evaluate("""stage => {
+        const input = document.createElement('textarea');
+        input.dataset.shortcutProbe = 'true';
+        stage.after(input);
+        input.focus();
+    }""")
+    input = editor.locator("[data-shortcut-probe]")
+    input.press("x")
+    assert input.input_value() == "x"
+    input.press("Control+a")
+    input.press("Control+x")
+    assert input.input_value() == ""
+    assert paint_layer.get_attribute("aria-pressed") == "true"
+    input.evaluate("input => input.remove()")
+
+    if inline:
+        page.evaluate("window.comfyAPI.app.app.canvas.selectNode(window.shortcutProbeNode)")
+        page.keyboard.press("x")
+        assert paint_layer.get_attribute("aria-pressed") == "true"
+        assert page.evaluate("window.otherEditorShortcutRuns") == 1
+    stage.focus()
+    page.keyboard.press("x")
+    assert mask_layer.get_attribute("aria-pressed") == "true"
+    for layer in (mask_layer, paint_layer):
+        assert "X" in layer.get_attribute("title")
+    mask_layer.click()
+    assert stage.evaluate("(stage) => document.activeElement === stage")
+
+
 def run(browser, frontend, web, modern):
     files = {
         ("", "comparison-result.png"): image_bytes(), ("", "legacy.png"): image_bytes(),
@@ -142,6 +289,28 @@ def run(browser, frontend, web, modern):
     uploads = []
     with browser.new_context(viewport={"width": 1520, "height": 980}) as context:
         page = context.new_page()
+        page.add_init_script("""(() => {
+            window.copiedImages = [];
+            Object.defineProperty(navigator.clipboard, 'write', {value: async (items) => {
+                for (const item of items) {
+                    const image = await item.getType('image/png');
+                    window.copiedImages.push({
+                        type: image.type,
+                        bytes: Array.from(new Uint8Array(await image.arrayBuffer())),
+                    });
+                }
+            }});
+        })()""")
+        # Another extension can register window capture before the editor's init.
+        page.add_init_script("""window.addEventListener('keydown', (event) => {
+            const canvas = window.comfyAPI?.app?.app?.canvas;
+            const selected = Object.values(canvas?.selected_nodes || {});
+            if (!window.shortcutProbeNode || !selected.includes(window.shortcutProbeNode) ||
+                event.altKey || event.ctrlKey || event.metaKey || event.key.toLowerCase() !== 'x') return;
+            window.otherEditorShortcutRuns += 1;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }, true);""")
         install_fixture(page, ORIGIN, modern, False, "legacy", frontend)
 
         def fixture(route):
@@ -154,6 +323,8 @@ def run(browser, frontend, web, modern):
                 return route.fulfill(json={**node_info(images), "EagleReviewGate": REVIEW_DEFINITIONS["EagleReviewGate"]})
             if endpoint == "/models/upscale_models":
                 return route.fulfill(json=["fixture-2x.safetensors"])
+            if endpoint == "/eagle_review/transfer_image":
+                raise AssertionError("Preview transfer must not request a file while the editor has unsaved changes")
             if endpoint == "/upload/image":
                 name, subfolder, data = multipart(route.request)
                 files[(subfolder, name)] = data
@@ -282,10 +453,13 @@ def run(browser, frontend, web, modern):
         dispatch_image(page, "paste", "from-clipboard.png")
         editor.locator(".eime-base[src*='from-clipboard.png']").wait_for(state="visible")
         assert page.evaluate("window.comfyAPI.app.app.graph._nodes.length") == 2
+        source_image = image_bytes(marked=True)
         editor.locator('input[type="file"]').set_input_files({
-            "name": "fixture.png", "mimeType": "image/png", "buffer": image_bytes(),
+            "name": "fixture.png", "mimeType": "image/png", "buffer": source_image,
         })
         editor.locator(".eime-base[src*='fixture.png']").wait_for(state="visible")
+        check_hover_brush_shortcut(page, editor, inline=True)
+        check_layer_shortcut(page, editor, inline=True)
         mask = editor.locator(".eime-mask-canvas")
         paint = editor.locator(".eime-paint-canvas")
         picture = editor.locator(".eime-stage").bounding_box()
@@ -294,6 +468,7 @@ def run(browser, frontend, web, modern):
         page.mouse.move(x - 35, y)
         page.mouse.down()
         page.mouse.move(x + 35, y, steps=8)
+        expect(editor.locator(".eime-cursor-layer")).to_be_visible()
         page.mouse.up()
         mask.wait_for(state="visible", timeout=4000)
         assert pixel_alpha(mask) > 240 and pixel_alpha(mask, 0, 0) == 0
@@ -336,6 +511,8 @@ def run(browser, frontend, web, modern):
         editor.get_by_role("button", name="打开大画布", exact=True).click()
         dialog = page.get_by_role("dialog", name="图像与遮罩编辑器")
         dialog.wait_for(state="visible", timeout=4000)
+        check_hover_brush_shortcut(page, dialog)
+        check_layer_shortcut(page, dialog)
         dialog.get_by_role("button", name="模型放大", exact=True).click()
         upscale_dialog.wait_for(state="visible")
         page.keyboard.press("Escape")
@@ -371,9 +548,14 @@ def run(browser, frontend, web, modern):
         anchor_x = before["x"] + before["width"] * 0.33
         anchor_y = before["y"] + before["height"] * 0.67
         page.mouse.move(anchor_x, anchor_y)
+        badge = stage.locator(".eime-cursor-layer")
+        before_badge = badge.bounding_box()
         page.mouse.wheel(0, -150)
         page.wait_for_function("""w => document.querySelector('.eime-picture').getBoundingClientRect().width > w + 3""", arg=before["width"], timeout=3500)
         after = picture_node.bounding_box()
+        after_badge = badge.bounding_box()
+        assert abs(after_badge["width"] - before_badge["width"]) < .5
+        assert after_badge["x"] > before_badge["x"], "Badge must track the larger brush outline"
         assert abs((anchor_x - after["x"]) / after["width"] - 0.33) < 0.01
         assert abs((anchor_y - after["y"]) / after["height"] - 0.67) < 0.01
         editor.get_by_role("button", name="适合窗口", exact=True).click()
@@ -403,6 +585,25 @@ def run(browser, frontend, web, modern):
         assert pixel_alpha(paint) == 0 and pixel_alpha(mask) > 240
         editor.get_by_role("button", name="撤销", exact=True).click()
         assert pixel_alpha(paint) > 240
+
+        before_copy_requests = (len(uploads), len(prompts))
+        paint_pixel = paint.evaluate("(canvas) => Array.from(canvas.getContext('2d').getImageData(160, 120, 1, 1).data)")
+        assert paint_pixel != [65, 93, 120, 255]
+        orientation = editor.get_by_role("group", name="图像方向")
+        orientation.get_by_role("button", name="向右旋转 90°").click()
+        assert editor.locator(".eime-dimensions").inner_text().startswith("画幅 240 × 320")
+        check_copy_original(page, editor, source_image)
+        open_workspace = editor.get_by_role("button", name="打开大画布", exact=True)
+        open_workspace.click()
+        dialog.wait_for(state="visible")
+        check_copy_original(page, dialog, source_image, keyboard=True)
+        page.keyboard.press("Escape")
+        dialog.wait_for(state="hidden")
+        expect(open_workspace).to_be_focused()
+        orientation.get_by_role("button", name="向左旋转 90°").click()
+        assert pixel_alpha(paint) > 240 and pixel_alpha(mask) > 240
+        assert (len(uploads), len(prompts)) == before_copy_requests, "Copy must stay read-only"
+
         page.evaluate("""() => {
             const app = window.comfyAPI.app.app;
             const gate = window.LiteGraph.createNode('EagleReviewGate');

@@ -27,6 +27,9 @@ from PIL import Image, ImageOps
 from . import api_config_manager as _cfg
 from .logger import logger
 from .prompt_format import (
+    API_PROMPT_STYLES,
+    MOSS_LAYOUT_STYLE,
+    H3_PROMPT_STYLE,
     PROMPT_PRESETS,
     get_system_prompt,
     get_user_suffix,
@@ -34,7 +37,7 @@ from .prompt_format import (
 )
 
 # 保留旧别名，避免外部引用断裂
-PROMPT_FORMAT_TEMPLATES = {k: v.get("system_prompt", "") for k, v in PROMPT_PRESETS.items()}
+PROMPT_FORMAT_TEMPLATES = {style: get_system_prompt(style) for style in (*PROMPT_PRESETS, MOSS_LAYOUT_STYLE)}
 _decode_api_key = _cfg.decode_api_key
 _save_api_config = _cfg.save_api_config
 _load_config = _cfg.load_config
@@ -239,14 +242,14 @@ def _decode_base64_image(b64_text: str) -> Image.Image:
     return _open_limited_image(base64.b64decode(b64_text, validate=True))
 
 
-def _extract_images_from_text(text: str) -> list:
+def _extract_images_from_text(text: str, *, allow_remote: bool = True) -> list:
     """从文本中提取所有图片（URL 或 base64），返回 PIL 列表。"""
     images = []
     if not text:
         return images
 
     # 1) Markdown 图片 / 直接 URL
-    for url in _extract_image_urls(text):
+    for url in (_extract_image_urls(text) if allow_remote else ()):
         try:
             images.append(_download_image(url))
         except Exception as e:
@@ -325,7 +328,14 @@ class EagleAPIUnifiedNode(_BaseAPI):
                 "api_config_key": ("STRING", {"default": "", "multiline": False, "placeholder": "API Key（留空使用 api_config.json）"}),
                 "api_config_url": ("STRING", {"default": "", "multiline": False, "placeholder": "Base URL（留空使用 api_config.json）"}),
                 "api_config_model": ("STRING", {"default": "", "multiline": False, "placeholder": "Model（留空使用 api_config.json）"}),
-                "prompt_model_type": (list(PROMPT_PRESETS.keys()), {"default": "自然语言"}),
+                "prompt_model_type": (list(API_PROMPT_STYLES), {
+                    "default": "自然语言", "tooltip": (
+                        "H3 可在提示词开头注明 mode: T2VA / I2VA / FL2VA / L2VA / Ref2VA。"
+                        "未注明时无图使用 T2VA、单图使用 I2VA，多图需明确模式；H3 使用 text 响应格式。"
+                        "Krea2 输出英文视觉描述，保留原文画面文字。"
+                        "MOSS 布局请注明生成宽高，未注明默认 1024×1024。"
+                    ),
+                }),
                 "system_template": (["custom"] + list(SYSTEM_TEMPLATES.keys()), {"default": "default"}),
                 "system_prompt": ("STRING", {"default": "You are a helpful assistant.", "multiline": True}),
                 "user_prompt": ("STRING", {"default": "", "multiline": True}),
@@ -345,6 +355,8 @@ class EagleAPIUnifiedNode(_BaseAPI):
                 "image_1": ("IMAGE", {}), "image_2": ("IMAGE", {}), "image_3": ("IMAGE", {}),
                 "image_4": ("IMAGE", {}), "image_5": ("IMAGE", {}), "image_6": ("IMAGE", {}),
                 "image_7": ("IMAGE", {}), "image_8": ("IMAGE", {}), "image_9": ("IMAGE", {}),
+                "director_skill": ("STRING", {"forceInput": True,
+                    "tooltip": "可选的导演技能文本。技能正文随本轮系统提示发送至所选 API，不写入对话历史。"}),
             }
         }
 
@@ -353,6 +365,14 @@ class EagleAPIUnifiedNode(_BaseAPI):
     FUNCTION = "process"
     CATEGORY = "🦅 Eagle/API"
     OUTPUT_NODE = True
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, prompt_model_type):
+        # Old API prompts can still arrive directly, without loading the graph UI.
+        # Linked values are supplied to the node after ComfyUI validates the graph.
+        if prompt_model_type is None or prompt_model_type == "SD3" or prompt_model_type in API_PROMPT_STYLES:
+            return True
+        return "请选择有效的提示词风格"
 
     @classmethod
     def IS_CHANGED(cls, api_config_key, api_config_url, api_config_model, **kwargs):
@@ -364,9 +384,13 @@ class EagleAPIUnifiedNode(_BaseAPI):
                 system_template, system_prompt, user_prompt, filter_intro,
                 temperature, max_tokens, seed, top_p,
                 response_format, batch_mode, max_image_size, timeout,
-                api_config=None, history="", **kwargs):
+                api_config=None, history="", director_skill="", **kwargs):
 
         self.timeout = timeout
+        if prompt_model_type == "SD3":
+            prompt_model_type = "FLUX"
+        if prompt_model_type == H3_PROMPT_STYLE and response_format != "text":
+            return ("", "❌ MiniMax H3 官方格式需要 response_format=text，请使用文本响应格式", history)
 
         # 优先使用 api_config 复合端口
         if api_config:
@@ -409,11 +433,9 @@ class EagleAPIUnifiedNode(_BaseAPI):
 
         # 根据 prompt_model_type 动态注入 system prompt 和 user suffix
         sys_prompt = SYSTEM_TEMPLATES.get(system_template, system_prompt.strip())
-        sys_prompt += "\n" + get_system_prompt(prompt_model_type)
 
         history_msgs = _deserialize_history(history)
-        api_messages = [{"role": "system", "content": sys_prompt}] if sys_prompt else []
-        api_messages.extend(history_msgs)
+        api_messages = list(history_msgs)
 
         image_tensors = [(k, v) for k, v in kwargs.items() if k.startswith("image_") and v is not None]
 
@@ -432,13 +454,26 @@ class EagleAPIUnifiedNode(_BaseAPI):
                 return ("", "❌ 所有图像编码失败", history)
 
             prompt_txt = user_prompt.strip() or ("描述这些图片" if len(content) > 1 else "描述这张图片")
-            content.append({"type": "text", "text": prompt_txt + get_user_suffix(prompt_model_type)})
-            api_messages.append({"role": "user", "content": content})
+            image_count = len(content)
         else:
             prompt_txt = user_prompt.strip()
             if not prompt_txt:
                 return ("", "❌ 请输入提示词", history)
-            api_messages.append({"role": "user", "content": prompt_txt + get_user_suffix(prompt_model_type)})
+            image_count = 0
+
+        try:
+            style_context = {"user_prompt": prompt_txt, "image_count": image_count}
+            sys_prompt += "\n" + get_system_prompt(prompt_model_type, director_skill=director_skill, **style_context)
+            suffix = get_user_suffix(prompt_model_type, **style_context)
+        except ValueError as error:
+            return ("", f"❌ {error}", history)
+        if sys_prompt:
+            api_messages.insert(0, {"role": "system", "content": sys_prompt})
+        if image_tensors:
+            content.append({"type": "text", "text": prompt_txt + suffix})
+            api_messages.append({"role": "user", "content": content})
+        else:
+            api_messages.append({"role": "user", "content": prompt_txt + suffix})
 
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         payload = {
@@ -450,13 +485,13 @@ class EagleAPIUnifiedNode(_BaseAPI):
         if response_format == "json_object":
             payload["response_format"] = {"type": "json_object"}
 
-        ok, data, err, elapsed = self._request(f"{url}/chat/completions", headers, payload)
+        ok, data, err, elapsed = self._request(_cfg.api_endpoint(url, "/chat/completions"), headers, payload)
         if not ok:
             return ("", f"❌ {err}", history)
 
         try:
             text = data["choices"][0]["message"]["content"].strip()
-            if filter_intro:
+            if filter_intro and prompt_model_type not in (MOSS_LAYOUT_STYLE, H3_PROMPT_STYLE):
                 text = _filter_intro(text)
             text = _format_prompt_output(text, prompt_model_type)
 
@@ -945,7 +980,7 @@ class EagleAPIImageNode:
                     )
                     files.append(("mask", ("mask.png", mask_bytes, "image/png")))
                 response = requests.post(
-                    f"{url}/images/edits",
+                    _cfg.api_endpoint(url, "/images/edits"),
                     headers=headers,
                     data=parameters,
                     files=files,
@@ -954,7 +989,7 @@ class EagleAPIImageNode:
                 operation = "图片编辑"
             else:
                 response = requests.post(
-                    f"{url}/images/generations",
+                    _cfg.api_endpoint(url, "/images/generations"),
                     headers={**headers, "Content-Type": "application/json"},
                     json=parameters,
                     timeout=int(timeout),

@@ -10,7 +10,10 @@
 因此两个节点共享同一个技能库，无需数据迁移。
 """
 
-from typing import Any
+import hashlib
+
+from .prompt_format import portable_director_skill
+from .utils import MultiInput
 
 
 class EagleDirectorSkillNode:
@@ -24,6 +27,7 @@ class EagleDirectorSkillNode:
                 "director_skill": ("STRING", {
                     "default": "",
                     "multiline": True,
+                    "dynamicPrompts": False,
                     "tooltip": "当前选中的导演技能内容（Markdown）。由前端从技能库写入，"
                                "作为输出端口供其他节点（如 H3 导演台）连接使用。",
                 }),
@@ -39,11 +43,29 @@ class EagleDirectorSkillNode:
             },
         }
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("director_skill",)
+    RETURN_TYPES = ("STRING", MultiInput("*"))
+    RETURN_NAMES = ("director_skill", "any")
+    OUTPUT_TOOLTIPS = (
+        "Eagle 技能文本，连接导演台或反推节点的 director_skill。",
+        "传递 Markdown 正文。直连 Qwen TE 图像推理或多轮对话的「skill加载器」时自动适配。",
+    )
     FUNCTION = "process"
     CATEGORY = "🦅 Eagle Suite/导演技能"
     OUTPUT_NODE = False
 
     def process(self, director_skill="", ui_state="", unique_id="", **kwargs):
-        return (director_skill or "",)
+        original = director_skill or ""
+        return original, portable_director_skill(original)
+
+    @staticmethod
+    def inline_skill(original):
+        text = portable_director_skill(original)
+        if not text.strip():
+            return None
+        # Mirror Qwen TE's inline file contract without depending on that extension.
+        name = "EagleSkill.md"
+        inline = {
+            "name": name, "content": text, "source": "local_file",
+            "id": hashlib.sha256((name + "\0" + text).encode("utf-8")).hexdigest()[:16],
+        }
+        return {"selected": "", "skills": [], "inline_file": inline}

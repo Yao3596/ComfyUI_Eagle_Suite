@@ -4,8 +4,9 @@
  */
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
+import { continuationFrameRequest, sendReviewContinuation, watchLiveReviewContinuation } from "./h3_review_continuation.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
-import { createApp, ref, computed } from "../lib/vue.esm-browser.js";
+import { createApp, ref, computed, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 
 console.log("[EagleH3Pipeline] h3_pipeline.js loaded");
@@ -40,7 +41,7 @@ const H3C_CSS = `
 .h3c-btn:hover{border-color:var(--h3c-primary); color:#fff;}
 .h3c-btn.primary{background:var(--h3c-primary); color:#fff; border-color:var(--h3c-primary);}
 .h3c-btn.danger:hover{border-color:var(--h3c-danger); color:var(--h3c-danger);}
-.h3c-btn:disabled{opacity:.5; cursor:not-allowed;}
+.h3c-btn:disabled,.h3c-btn[aria-disabled="true"]{opacity:.5; cursor:not-allowed;}
 .h3c-input,.h3c-textarea{background:var(--h3c-bg);color:var(--h3c-fg);border:1px solid var(--h3c-bd);border-radius:6px;padding:6px;font:inherit;min-width:0;}
 .h3c-input{width:120px;}.h3c-textarea{width:100%;min-height:66px;resize:vertical;}
 .h3c-video{width:100%; border-radius:6px; background:#000;}
@@ -105,8 +106,8 @@ function resizeReviewPanel(node, vueApp, review = {}) {
   const widget = vueApp && vueApp._h3cWidget;
   if (!widget) return;
   const hasPreview = Boolean(
-    buildViewUrl(review.preview_clip)
-    || (review.history || []).some(item => buildViewUrl(item && item.clip_path))
+    review.preview_url || buildViewUrl(review.preview_clip)
+    || (review.history || []).some(item => item?.preview_url || buildViewUrl(item?.clip_path))
   );
   const hasHistory = (review.history || []).length > 1;
   const hasActions = Boolean(review.awaiting_review);
@@ -305,6 +306,14 @@ function createReviewPanel(node) {
       const review = ref({});
       const busy = ref(false);
       const decisionError = ref("");
+      const continuationBusy = ref(false);
+      const continuationStatus = ref("");
+      let continuationAbort = null;
+      const stopAutoReturn = watchLiveReviewContinuation(node, api, () => app.rootGraph || app.graph);
+      onBeforeUnmount(() => {
+        stopAutoReturn();
+        continuationAbort?.abort();
+      });
       const loadingHistory = ref(false);
       const historyError = ref("");
       const availableRuns = ref([]);
@@ -317,22 +326,48 @@ function createReviewPanel(node) {
       const timeoutMinutes = ref(Number(getWidget(node, "auto_continue_timeout_minutes")?.value || 0));
       const unloadModels = ref(Boolean(getWidget(node, "unload_models_while_waiting")?.value || false));
       const history = computed(() => Array.isArray(review.value.history) ? review.value.history : []);
+      const currentClip = computed(() => review.value.preview_clip || review.value.clip_path || "");
       const selectedTake = computed(() => {
         const items = history.value;
-        if (!items.length) return null;
-        const index = selectedIndex.value >= 0 && selectedIndex.value < items.length
-          ? selectedIndex.value
-          : items.length - 1;
-        return items[index];
+        return items[selectedIndex.value]
+          || items.find(take => take.clip_path === currentClip.value)
+          || items.at(-1) || null;
       });
-      const previewUrl = computed(() => buildViewUrl(
-        (selectedTake.value && selectedTake.value.clip_path) || review.value.preview_clip
-      ));
+      const previewUrl = computed(() => {
+        const clip = selectedTake.value?.clip_path || currentClip.value;
+        const signed = selectedTake.value?.preview_url || (clip === currentClip.value ? review.value.preview_url : "");
+        return signed ? api.apiURL(signed) : buildViewUrl(clip);
+      });
+      const continuationRequest = computed(() => continuationFrameRequest(review.value, selectedTake.value));
       const selectedLabel = computed(() => {
         const take = selectedTake.value;
         if (!take) return `场景 ${(review.value.current_index || 0) + 1}`;
         return `场景 ${Number(take.index || 0) + 1} · r${String(Number(take.revision || 1)).padStart(4, "0")}`;
       });
+
+      async function sendContinuation() {
+        const request = continuationRequest.value;
+        if (!request || continuationBusy.value) return;
+        const label = selectedLabel.value;
+        const controller = new AbortController();
+        continuationAbort = controller;
+        continuationBusy.value = true;
+        continuationStatus.value = "正在回传尾帧…";
+        try {
+          await sendReviewContinuation(node, request, api.fetchApi.bind(api), controller.signal);
+          if (!controller.signal.aborted) continuationStatus.value = `${label} 的尾帧已送回导演台`;
+        } catch (error) {
+          if (!controller.signal.aborted) continuationStatus.value = `尾帧回传失败。${error?.message || error}`;
+        } finally {
+          continuationBusy.value = false;
+          continuationAbort = null;
+        }
+      }
+
+      function resetContinuation() {
+        continuationAbort?.abort();
+        continuationStatus.value = "";
+      }
 
       async function loadHistory() {
         if (review.value.awaiting_review || loadingHistory.value) return;
@@ -361,10 +396,18 @@ function createReviewPanel(node) {
           const manifest = await result.json();
           // A live execution event wins over an older asynchronous disk read.
           if (review.value !== before) return;
-          const rows = (manifest.shots || []).flatMap(item => (item.revisions?.length ? item.revisions : [item]).map(take => ({
-            ...take, index: Number(item.index || 0), clip_path: take.clip || item.clip || '',
-            revision: Number(take.revision || item.active_revision || 1),
-          }))).filter(take => take.clip_path).sort((a, b) => a.index - b.index || a.revision - b.revision);
+          const rows = (manifest.shots || []).flatMap(item => {
+            const activeRevision = Number(item.active_revision || 1);
+            return (item.revisions?.length ? item.revisions : [item]).map(take => {
+              const revision = Number(take.revision || activeRevision);
+              const active = revision === activeRevision;
+              return {
+                ...take, index: Number(item.index || 0), revision,
+                clip_path: take.clip || (active ? item.clip : ""),
+                decision: take.decision || (active ? item.decision : ""),
+              };
+            });
+          }).filter(take => take.clip_path).sort((a, b) => a.index - b.index || a.revision - b.revision);
           applyReviewPayload(node, { run_name: manifest.run_name, current_index: manifest.current_index,
             restored_history: true,
             clip_count: manifest.total_shots, mode: manifest.mode, history: rows,
@@ -439,6 +482,7 @@ function createReviewPanel(node) {
 
       return {
         review, busy, decisionError, history, selectedIndex, selectedTake, selectedLabel, previewUrl,
+        continuationRequest, continuationBusy, continuationStatus, sendContinuation, resetContinuation,
         availableRuns, selectedRun, loadingHistory, historyError, loadHistory,
         retryPrompt, retrySeed, retryLength, assemblePartial, timeoutMinutes, unloadModels, decide,
       };
@@ -462,9 +506,9 @@ function createReviewPanel(node) {
             <span class="h3c-muted" v-if="review.mode">模式: {{ review.mode }}</span>
           </div>
           <div class="h3c-review-history" v-if="history.length > 1">
-            <button v-for="(take, index) in history" :key="take.index + ':' + take.clip_path"
+            <button v-for="(take, index) in history" :key="take.index + ':' + take.revision"
                     class="h3c-btn h3c-review-take"
-                    :class="{ active: (selectedIndex < 0 ? history.length - 1 : selectedIndex) === index }"
+                    :class="{ active: selectedTake === take }"
                     @click="selectedIndex = index">
               S{{ Number(take.index || 0) + 1 }} · r{{ String(Number(take.revision || 1)).padStart(4, '0') }}
             </button>
@@ -473,6 +517,10 @@ function createReviewPanel(node) {
             <video class="h3c-video" :src="previewUrl" controls playsinline preload="metadata"></video>
           </div>
           <div v-else class="h3c-muted">等待预览视频…</div>
+          <div v-if="continuationRequest" class="h3c-row">
+            <button class="h3c-btn" type="button" :aria-disabled="continuationBusy" @click="sendContinuation">尾帧送回导演台</button>
+            <span class="h3c-muted" role="status">{{ continuationStatus }}</span>
+          </div>
           <div v-if="review.summary" class="h3c-muted">{{ review.summary }}</div>
           <template v-if="review.awaiting_review">
             <div class="h3c-muted">重试可修改当前镜头提示词、种子和 H3 原始帧数（必须满足 17k+5）。</div>
@@ -511,6 +559,9 @@ function applyReviewPayload(node, payload) {
   const view = node?._h3cVueApp?._h3cView;
   if (!view || !payload) return;
   view.busy = false;
+  const changedRun = view.review.run_name !== payload.run_name;
+  if (changedRun) view.selectedIndex = -1;
+  if (changedRun || payload.awaiting_review) view.resetContinuation();
   view.review = payload;
   if (!payload.restored_history) {
     const start = findUpstreamNode(node, 'EagleH3NativeLoopStartNode');

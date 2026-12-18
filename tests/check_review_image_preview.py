@@ -3,8 +3,6 @@
 import argparse
 import io
 import json
-from email import policy
-from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -41,10 +39,11 @@ DEFINITIONS = {
     "EagleImageMaskEditor": info("EagleImageMaskEditor", {"required": {
         "image": [["editor.png"], {"image_upload": True}],
     }}, ["IMAGE", "MASK"]),
-    "SaveImage": info("SaveImage", {"required": {
+    "EagleSaver": info("EagleSaver", {"required": {
         "images": ["IMAGE"], "filename_prefix": ["STRING", {"default": "ComfyUI"}],
     }}, ["IMAGE"], terminal=True),
 }
+DEFINITIONS["EagleReviewGate"]["output_name"] = ["结果"]
 
 
 def draw_image(color, size=(1030, 620)):
@@ -138,7 +137,7 @@ def check_hover_comparison(page, panel, image, reference):
     viewport.evaluate("element => element.style.removeProperty('flex')")
 
 
-def check_send_to_input(page, panel, uploads, prompts, thumb_requests, pngs):
+def check_send_to_input(page, panel, transfers, prompts, thumb_requests):
     ids = page.evaluate("""() => {
         const graph = window.comfyAPI.app.app.graph;
         return ["首帧参考", "尾帧参考"].map((title, index) => {
@@ -168,7 +167,7 @@ def check_send_to_input(page, panel, uploads, prompts, thumb_requests, pngs):
         send.click()
     panel.get_by_text("已发送到首帧参考", exact=False).wait_for(timeout=3000)
     assert values() == ["test_two (1).png", "second.png"], "Sending without opening the picker must use the first loader"
-    assert uploads == [{"type": "input", "filename": "test_two.png", "bytes": pngs["test_two.png"]}]
+    assert transfers == [{"type": "temp", "filename": "test_two.png", "subfolder": "eagle_review"}]
     assert not prompts, "Sending an input must not queue the workflow"
 
     trigger.click()
@@ -184,11 +183,11 @@ def check_send_to_input(page, panel, uploads, prompts, thumb_requests, pngs):
     tail.click()
     assert trigger.inner_text() == f"#{ids[1]}"
     send.click()
-    panel.get_by_text("传输失败", exact=False).wait_for(timeout=3000)
-    assert values() == ["test_two (1).png", "second.png"], "A failed upload must keep the target's old image selected"
+    panel.get_by_text("原图已过期", exact=False).wait_for(timeout=3000)
+    assert values() == ["test_two (1).png", "second.png"], "A failed transfer must keep the target's old image selected"
     send.click()
     panel.get_by_text("已发送到尾帧参考", exact=False).wait_for(timeout=3000)
-    assert values() == ["test_two (1).png", "test_two (2).png"] and len(uploads) == 3
+    assert values() == ["test_two (1).png", "test_two (2).png"] and len(transfers) == 3
 
     page.evaluate("""id => {
         const graph = window.comfyAPI.app.app.graph;
@@ -215,7 +214,7 @@ def check_send_to_input(page, panel, uploads, prompts, thumb_requests, pngs):
     send.click()
     panel.get_by_text("已发送到EagleImageMaskEditor", exact=False).wait_for(timeout=3000)
     assert values([ids[0], editor_id]) == ["test_two (1).png", "test_two (3).png"]
-    assert uploads[-1] == {"type": "input", "filename": "test_two.png", "bytes": pngs["test_two.png"]}
+    assert transfers[-1] == {"type": "temp", "filename": "test_two.png", "subfolder": "eagle_review"}
 
     page.evaluate("""id => {
         const graph = window.comfyAPI.app.app.graph;
@@ -279,7 +278,7 @@ def run(browser, frontend, web, modern, pngs):
         context.grant_permissions(["clipboard-read", "clipboard-write"], origin=ORIGIN)
         page = context.new_page()
         requested = []
-        uploads = []
+        transfers = []
         prompts = []
         thumb_requests = []
         install_fixture(page, ORIGIN, modern, False, "legacy", frontend)
@@ -294,21 +293,17 @@ def run(browser, frontend, web, modern, pngs):
             if endpoint == "/view":
                 query = parse_qs(url.query)
                 requested.append(query)
+                if query.get("type") == ["temp"] and route.request.resource_type == "fetch":
+                    return route.abort("failed")
                 return route.fulfill(content_type="image/png", body=pngs.get(query["filename"][0], pngs["test_two.png"]))
             if endpoint == "/eagle_review/input_thumbnail":
                 thumb_requests.append(parse_qs(url.query)["filename"][0])
                 return route.fulfill(content_type="image/png", body=pngs["reference.png"])
-            if endpoint == "/upload/image":
-                header = route.request.headers["content-type"]
-                body = BytesParser(policy=policy.default).parsebytes(
-                    f"Content-Type: {header}\r\n\r\n".encode() + route.request.post_data_buffer
-                )
-                parts = {part.get_param("name", header="content-disposition"): part for part in body.iter_parts()}
-                uploads.append({"type": parts["type"].get_content(), "filename": parts["image"].get_filename(),
-                                "bytes": parts["image"].get_payload(decode=True)})
-                if len(uploads) == 2:
-                    return route.fulfill(status=500, json={})
-                duplicate_number = 1 if len(uploads) == 1 else len(uploads) - 1
+            if endpoint == "/eagle_review/transfer_image":
+                transfers.append(route.request.post_data_json)
+                if len(transfers) == 2:
+                    return route.fulfill(status=404, json={"error": "原图已过期，请重新运行预览。"})
+                duplicate_number = 1 if len(transfers) == 1 else len(transfers) - 1
                 name = f"test_two ({duplicate_number}).png"
                 return route.fulfill(json={"name": name, "subfolder": "", "type": "input"})
             if endpoint == "/prompt" and route.request.method == "POST":
@@ -342,14 +337,14 @@ def run(browser, frontend, web, modern, pngs):
         panel.wait_for(state="visible")
         drag_from_gate(page, (1060, 280))
         try:
-            page.wait_for_function("""() => window.comfyAPI.app.app.graph._nodes.some(n => n.type === "SaveImage")""",
+            page.wait_for_function("""() => window.comfyAPI.app.app.graph._nodes.some(n => n.type === "EagleSaver")""",
                                    timeout=2000)
         except Exception:
-            raise AssertionError(f"Nodes {2 if modern else 1}.0 did not add SaveImage when the image link was dropped")
+            raise AssertionError(f"Nodes {2 if modern else 1}.0 did not add EagleSaver when the image link was dropped")
         assert page.evaluate("""() => {
             const nodes = window.comfyAPI.app.app.graph._nodes;
             const gate = nodes.find(node => node.type === "EagleReviewGate");
-            const savers = nodes.filter(node => node.type === "SaveImage");
+            const savers = nodes.filter(node => node.type === "EagleSaver");
             return savers.length === 1 && savers[0].getInputLink(0)?.origin_id === gate.id &&
                 gate.outputs[0].type === "IMAGE";
         }""")
@@ -360,7 +355,7 @@ def run(browser, frontend, web, modern, pngs):
             const gate = window.comfyAPI.app.app.graph._nodes.find(n => n.type === "EagleReviewGate");
             gate.onExecuted({eagle_review:[{
                 state:"pending", token:"fixture", summary:"1030 × 620", workflow,
-                images:files.map(filename => ({filename, subfolder:"", type:"temp"})),
+                images:files.map(filename => ({filename, subfolder:"eagle_review", type:"temp"})),
                 reference_images:[{filename:"reference.png", subfolder:"", type:"temp"}],
             }]});
         }""", {"files": ["test_one.png", "test_two.png"], "workflow": old_workflow})
@@ -370,13 +365,13 @@ def run(browser, frontend, web, modern, pngs):
                                timeout=3000)
         assert image.evaluate("element => element.naturalHeight") == 620
         assert not reference.is_visible()
-        assert {"filename": ["test_one.png"], "type": ["temp"]} in requested
+        assert {"filename": ["test_one.png"], "type": ["temp"], "subfolder": ["eagle_review"]} in requested
         panel.get_by_role("button", name="下一张").click()
         page.wait_for_function("""() => {
             const image = document.querySelector('.eg-review img[alt="最终图像"]');
             return image.complete && image.src.includes('test_two.png');
         }""")
-        assert {"filename": ["test_two.png"], "type": ["temp"]} in requested
+        assert {"filename": ["test_two.png"], "type": ["temp"], "subfolder": ["eagle_review"]} in requested
         original = panel.get_by_role("link", name="查看原图")
         assert "test_two.png" in original.get_attribute("href")
 
@@ -390,7 +385,7 @@ def run(browser, frontend, web, modern, pngs):
             const ctx = canvas.getContext('2d');
             ctx.drawImage(bitmap, 0, 0);
             return [bitmap.width, bitmap.height, ...ctx.getImageData(0, 0, 1, 1).data];
-        }""") == [1030, 620, 255, 119, 0, 255], "Clipboard contains the final image at original resolution"
+        }""") == [4096, 4096, 255, 119, 0, 255], "Clipboard contains the final image at original resolution"
 
         page.evaluate("""() => {
             const gate = window.comfyAPI.app.app.graph._nodes.find(n => n.type === "EagleReviewGate");
@@ -398,7 +393,7 @@ def run(browser, frontend, web, modern, pngs):
         }""")
         assert image.is_visible()
         assert "test_two.png" in image.get_attribute("src")
-        check_send_to_input(page, panel, uploads, prompts, thumb_requests, pngs)
+        check_send_to_input(page, panel, transfers, prompts, thumb_requests)
         assert "test_two.png" in image.get_attribute("src"), "Transfer must leave the review preview intact"
         check_history(page, panel, image, old_workflow)
         page.evaluate("""() => {
@@ -418,8 +413,8 @@ def run(browser, frontend, web, modern, pngs):
         drag_from_gate(page, (1100, 500))
         assert page.evaluate("""() => {
             const nodes = window.comfyAPI.app.app.graph._nodes;
-            return nodes.filter(n => n.type === "SaveImage").length === 1 &&
-                nodes.find(n => n.type === "EagleReviewGate").outputs[0].type === "*";
+            return nodes.filter(n => n.type === "EagleSaver").length === 1 &&
+                nodes.find(n => n.type === "EagleReviewGate").outputs[0].type === "STRING";
         }""")
         print(f"Nodes {2 if modern else 1}.0: preview, history, workflow download, image transfer and text PASS")
 
@@ -429,7 +424,7 @@ def main():
     parser.add_argument("--frontend-dir", type=Path, required=True)
     parser.add_argument("--web-dir", type=Path, default=ROOT / "web")
     args = parser.parse_args()
-    pngs = {"test_one.png": draw_image("#008899"), "test_two.png": draw_image("#ff7700"),
+    pngs = {"test_one.png": draw_image("#008899"), "test_two.png": draw_image("#ff7700", (4096, 4096)),
             "test_three.png": draw_image("#8b22aa"),
             "reference.png": draw_image("#003377", (128, 72))}
     with sync_playwright() as playwright:

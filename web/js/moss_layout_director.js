@@ -8,6 +8,7 @@ const DISPLAY_NAME = "🦅 MOSS Layout Design";
 const PREVIOUS_DISPLAY_NAMES = new Set(["MOSS Layout Design", "🦅 MOSS 布局导演"]);
 const STATE_INPUT = "layout_state";
 const REFERENCE_INPUT = "reference_images";
+const ASSIST_NODE = "EagleMossPromptAssist";
 const VIEW_TYPES = new Set(["input", "output", "temp"]);
 const DEFAULT_NODE_SIZE = [1040, 830];
 const MIN_NODE_SIZE = [760, 555];
@@ -15,6 +16,7 @@ const MIN_VIEWPORT_HEIGHT = 375;
 const MAX_VIEWPORT_HEIGHT = 4096;
 const LOAD_TIMEOUT = 15000;
 const PREPARE_TIMEOUT = 120000;
+const ASSIST_TIMEOUT = 240000;
 const HIDDEN_STATE = { hidden: true, vueNode: "never", hideInPanel: true };
 const DRAFT_PREFIX = "EagleSuite.MossLayoutDirector.draft.v1:";
 const sessions = new WeakMap();
@@ -57,6 +59,76 @@ function migrateOutputs(graph) {
 
 function stateWidget(node) {
   return node.widgets?.find(widget => widget.name === STATE_INPUT);
+}
+
+function promptLink(value) {
+  return Array.isArray(value) && value.length === 2 &&
+    ["string", "number"].includes(typeof value[0]) && Number.isInteger(value[1]);
+}
+
+async function runPromptAssist(node, request, signal) {
+  if (node.inputs?.find(input => input.name === "api_config")?.link == null) {
+    throw new Error("请先将 Eagle API 配置加载器连接到 api_config 输入。");
+  }
+  const { output } = await app.graphToPrompt();
+  if (signal.aborted) throw signal.reason;
+  const candidates = Object.entries(output).filter(([id, entry]) => entry.class_type === NODE &&
+    (node.graph === (app.rootGraph || app.graph) ? id === String(node.id) : id.endsWith(`:${node.id}`)));
+  if (candidates.length !== 1) throw new Error("找不到当前布局节点在工作流里的执行连接，请检查节点是否启用。");
+  const [, { inputs }] = candidates[0];
+  if (!promptLink(inputs.api_config)) throw new Error("api_config 连线未生效，请检查上游节点是否启用。");
+  const assistInputs = {
+    api_config: inputs.api_config,
+    layout_state: JSON.stringify(request.state),
+    request: request.request,
+    scene_mode: request.scene_mode,
+    language: request.language,
+    fill_policy: request.fill_policy,
+    use_reference: request.use_reference === true,
+  };
+  if (assistInputs.use_reference && promptLink(inputs.reference_images)) {
+    assistInputs.reference_images = inputs.reference_images;
+  }
+
+  // Submit only the assistant and its actual dependencies, never model sampling outputs.
+  const dependencies = new Map();
+  function include(link) {
+    const id = String(link[0]);
+    if (dependencies.has(id)) return;
+    const upstream = output[id];
+    if (!upstream?.inputs) throw new Error("补全所需的上游节点未启用。");
+    dependencies.set(id, upstream);
+    for (const value of Object.values(upstream.inputs)) {
+      if (promptLink(value)) include(value);
+    }
+  }
+  include(assistInputs.api_config);
+  if (assistInputs.reference_images) include(assistInputs.reference_images);
+  const target = "eagle-moss-assist";
+  dependencies.set(target, { class_type: ASSIST_NODE, inputs: assistInputs });
+  const response = await api.fetchApi("/prompt", {
+    method: "POST", signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: Object.fromEntries(dependencies), partial_execution_targets: [target] }),
+  });
+  if (!response.ok) throw new Error("补全任务提交失败，请刷新页面并检查模型与参考图连线。");
+  const { prompt_id: promptId } = await response.json();
+  if (typeof promptId !== "string" || !promptId) throw new Error("没有收到补全任务编号。");
+
+  const deadline = Date.now() + ASSIST_TIMEOUT;
+  while (!signal.aborted && Date.now() < deadline) {
+    const history = await api.fetchApi(`/history/${encodeURIComponent(promptId)}`, { signal, cache: "no-store" });
+    if (!history.ok) throw new Error("无法读取补全任务状态，请检查 ComfyUI 连接。");
+    const entry = (await history.json())[promptId];
+    if (entry) {
+      const suggestion = entry.outputs?.[target]?.eagle_moss_prompt_assist?.[0];
+      if (suggestion?.error) throw new Error(suggestion.error);
+      if (suggestion) return suggestion;
+      throw new Error("补全任务未返回草稿，请检查 API 配置、图像连线和 ComfyUI 运行记录。");
+    }
+    await new Promise(resolve => setTimeout(resolve, 700));
+  }
+  throw signal.reason || new Error("等待模型补全超时，请检查队列和 API 状态。");
 }
 
 function referenceConnection(node) {
@@ -259,6 +331,7 @@ const MossLayoutApp = defineComponent({
     let preparation;
     let nextRequestId = 0;
     let timeout;
+    let assistController;
 
     function reload() {
       status.value = "loading";
@@ -328,7 +401,7 @@ const MossLayoutApp = defineComponent({
       return promise;
     }
 
-    function receive(event) {
+    async function receive(event) {
       if (event.origin !== url.origin || event.source !== frame.value?.contentWindow) return;
       if (event.data?.type === "eagle-layout:ready") {
         clearTimeout(timeout);
@@ -344,6 +417,24 @@ const MossLayoutApp = defineComponent({
           reply.error = error.message;
         }
         event.source.postMessage(reply, url.origin);
+      } else if (status.value === "ready" && event.data?.type === "eagle-layout:assist") {
+        const request = event.data;
+        if (!isLayout(request.state) || typeof request.request !== "string" ||
+            (!Number.isSafeInteger(request.requestId) && typeof request.requestId !== "string")) return;
+        assistController?.abort();
+        const controller = new AbortController();
+        assistController = controller;
+        const reply = { type: "eagle-layout:assisted", requestId: request.requestId };
+        try {
+          reply.suggestion = await editor.assist(request, controller.signal);
+        } catch (error) {
+          reply.error = error.message || "AI 补全失败。";
+        } finally {
+          if (assistController === controller) assistController = null;
+        }
+        if (!controller.signal.aborted && event.source === frame.value?.contentWindow) {
+          event.source.postMessage(reply, url.origin);
+        }
       } else if (event.data?.type === "eagle-layout:prepared" && preparation?.requestId === event.data.requestId) {
         if (preparation.key !== editor.draftKey() || preparation.raw !== (editor.read() || "{}")) {
           finishPreparation(new Error(`${DISPLAY_NAME}：布局已切换，请重新运行。`));
@@ -397,6 +488,7 @@ const MossLayoutApp = defineComponent({
       reload();
     });
     onBeforeUnmount(() => {
+      assistController?.abort();
       window.removeEventListener("message", receive);
       frame.value?.removeEventListener("eagle-layout:draft", receiveDraft);
       frame.value?.removeEventListener("eagle-layout:dirty", markPendingEdit);
@@ -465,6 +557,7 @@ app.registerExtension({
       const editor = {
         read: () => stateWidget(this)?.value,
         readReferences: () => readConnectedReferences(this),
+        assist: (request, signal) => runPromptAssist(this, request, signal),
         draftKey: () => draftKey(this),
         write: (value) => {
           const input = stateWidget(this);

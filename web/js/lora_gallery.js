@@ -14,6 +14,7 @@ import "./eagle_vue_theme.js";
 
 var removedModelIds = new Set();
 var modelsDeletedEvent = "eagle-lora-models-deleted";
+var modelProfileEvent = "eagle-lora-model-profile";
 function availableModels(list) {
   return (list || []).filter(function(item) { return item && !removedModelIds.has(String(item.id)); });
 }
@@ -68,6 +69,8 @@ var galleryIconPaths = {
   ascending: "m5 8 4-4 4 4M9 4v16m6-13h3m-3 5h5m-5 5h7",
   descending: "m5 16 4 4 4-4M9 4v16m6-13h7m-7 5h5m-5 5h3",
   folder: "M3 6h7l2 2h9v10H3z",
+  favorite: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z",
+  note: "M12 5H5v14h14v-7M10 14l1-4 7-7 3 3-7 7z",
 };
 
 function galleryIcon(name) {
@@ -180,6 +183,12 @@ var LoraGallery = {
     var loading = ref(false);
     var listRequestGeneration = 0;
     var selectedOnly = ref(false);
+    var favoritesOnly = ref(false);
+    var profileEditor = ref(null);
+    var profileSaving = ref(new Set());
+    var profileError = ref("");
+    var profileRevision = 0;
+    var profileChanges = new Map();
     var browseScrollTop = 0;
     // Keep observed cover geometry when cards are remounted so restoring a
     // deep browse position is not clamped before lazy images load again.
@@ -266,10 +275,12 @@ var LoraGallery = {
         delete thumbRevision.value[id];
         delete previewAspects[id];
         autoPreviewRequests.delete(id);
+        profileChanges.delete(String(id));
       });
       if (quickHoverItem.value && removedModelIds.has(String(quickHoverItem.value.id))) quickHoverItem.value = null;
       if (detailsTarget.value && removedModelIds.has(String(detailsTarget.value.id))) closeDetails();
       if (triggerEditorTarget.value && removedModelIds.has(String(triggerEditorTarget.value.id))) closeTriggerEditor();
+      if (profileEditor.value && removedModelIds.has(String(profileEditor.value.item.id))) profileEditor.value = null;
       modelManager.removeDeleted(ids);
       if (selectionChanged) syncSelection();
       // Invalidate earlier reads as well as filtering stale server catalog data.
@@ -358,13 +369,14 @@ var LoraGallery = {
       }
       quickLoading.value = true;
       quickError.value = "";
+      var readRevision = profileRevision;
       fetchJson("/lora_gallery/quick_list").then(function(d) {
         quickLoading.value = false;
         if (!d.success) {
           quickError.value = d.error || "模型树加载失败";
           return;
         }
-        quickItems.value = availableModels(Array.isArray(d.items) ? d.items : []);
+        quickItems.value = applyRecentProfiles(d.items, readRevision);
         if (force) quickPath.value = [];
         quickLoaded = true;
         cacheSelectedQuickItems();
@@ -391,6 +403,71 @@ var LoraGallery = {
         var currentGrid = rootElRef?.querySelector(".lg-grid");
         if (currentGrid) currentGrid.scrollTop = selectedOnly.value ? 0 : browseScrollTop;
       });
+    }
+
+    function toggleFavorites() {
+      favoritesOnly.value = !favoritesOnly.value;
+      quickPath.value = [];
+      quickHoverItem.value = null;
+      doSearch();
+    }
+
+    function applyRecentProfiles(list, readRevision) {
+      return availableModels(Array.isArray(list) ? list : []).map(function(item) {
+        var update = profileChanges.get(String(item.id));
+        return update && update.revision > readRevision ? { ...item, ...update.fields } : item;
+      });
+    }
+
+    function onModelProfile(event) {
+      var profile = event.detail;
+      if (destroyed || removedModelIds.has(String(profile.id))) return;
+      var fields = { favorite: profile.favorite === true, alias: profile.alias || "", note: profile.note || "" };
+      profileChanges.set(String(profile.id), { revision: ++profileRevision, fields: fields });
+      [items.value.find(function(item) { return item.id === profile.id; }),
+        quickItems.value.find(function(item) { return item.id === profile.id; }),
+        selectedItems.value[profile.id]].forEach(function(item) {
+        if (item) Object.assign(item, fields);
+      });
+      if (!galleryCollapsed.value && (favoritesOnly.value || searchKeyword)) doSearch(true);
+    }
+
+    async function saveModelProfile(item, changes) {
+      if (profileSaving.value.has(item.id)) return false;
+      profileSaving.value.add(item.id);
+      profileError.value = "";
+      try {
+        var profile = await fetchJson("/lora_gallery/profile", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: item.id, ...changes }),
+        });
+        if (!profile.success) throw new Error(profile.error || "模型资料保存失败");
+        window.dispatchEvent(new CustomEvent(modelProfileEvent, { detail: profile }));
+        return true;
+      } catch (error) {
+        profileError.value = error.message || "模型资料保存失败";
+        return false;
+      } finally {
+        profileSaving.value.delete(item.id);
+      }
+    }
+
+    function openProfileEditor(item) {
+      profileError.value = "";
+      profileEditor.value = { item: item, alias: item.alias || "", note: item.note || "" };
+      nextTick(function() { rootElRef?.querySelector(".lg-profile-alias")?.focus(); });
+    }
+
+    function closeProfileEditor() {
+      if (!profileEditor.value || profileSaving.value.has(profileEditor.value.item.id)) return;
+      profileEditor.value = null;
+      profileError.value = "";
+    }
+
+    async function submitProfileEditor(event) {
+      event.preventDefault();
+      var editor = profileEditor.value;
+      if (editor && await saveModelProfile(editor.item, { alias: editor.alias, note: editor.note })) closeProfileEditor();
     }
 
     function toggleQuickPicker(e) {
@@ -438,14 +515,17 @@ var LoraGallery = {
       cancelSearchTimer();
       resetBrowse();
       if (!galleryCollapsed.value) loadItems(1, false);
+      else if (selectedIds.value.length) loadQuickItems(false);
     }
 
-    function loadItems(targetPage, append) {
+    function loadItems(targetPage, append, fresh) {
       var p = targetPage || page.value || 1;
       if (galleryCollapsed.value || searchTimer !== null || loading.value || !hasMore.value) return;
       loading.value = true;
       var generation = ++listRequestGeneration;
-      fetchGalleryReadJson("/lora_gallery/list", {
+      var readRevision = profileRevision;
+      var readItems = fresh ? fetchJson : fetchGalleryReadJson;
+      readItems("/lora_gallery/list", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -455,6 +535,7 @@ var LoraGallery = {
           pageSize: pageSize.value,
           sortBy: sortBy.value,
           sortDir: sortDir.value,
+          ...(favoritesOnly.value ? { favoritesOnly: true } : {}),
         })
       }).then(function(d) {
         if (destroyed || generation !== listRequestGeneration) return;
@@ -462,7 +543,10 @@ var LoraGallery = {
         if (galleryCollapsed.value) return;
         if (d.success) {
           var rawItems = d.items || [];
-          var newItems = availableModels(rawItems);
+          var newItems = applyRecentProfiles(rawItems, readRevision);
+          for (var item of newItems) {
+            if (selectedIds.value.includes(item.id)) selectedItems.value[item.id] = item;
+          }
           if (append) {
             items.value = items.value.concat(newItems);
           } else {
@@ -505,7 +589,7 @@ var LoraGallery = {
       if (grid && !selectedOnly.value) grid.scrollTop = 0;
     }
 
-    function doSearch() {
+    function doSearch(fresh) {
       cancelSearchTimer();
       if (galleryCollapsed.value) {
         quickQuery.value = searchKeyword;
@@ -517,7 +601,7 @@ var LoraGallery = {
         return;
       }
       resetBrowse();
-      loadItems(1, false);
+      loadItems(1, false, fresh === true);
     }
 
     function onSearchInput(event) {
@@ -715,10 +799,12 @@ var LoraGallery = {
           ids.push(s.id);
           if (s.weight !== undefined) weights.value[s.id] = s.weight;
           enabledMap.value[s.id] = s.enabled !== false && (!data.enabled || data.enabled[s.id] !== false);
-          if (s.name) selectedItems.value[s.id] = s;
+          var catalogItem = items.value.find(function(item) { return item.id === s.id; });
+          if (catalogItem || s.name) selectedItems.value[s.id] = catalogItem || s;
         });
         selectedIds.value = ids;
         cacheSelectedQuickItems();
+        if (galleryCollapsed.value && ids.length) loadQuickItems(false);
         return true;
       }
 
@@ -1132,6 +1218,7 @@ var LoraGallery = {
 
     onMounted(function() {
       window.addEventListener(modelsDeletedEvent, onModelsDeleted);
+      window.addEventListener(modelProfileEvent, onModelProfile);
       readApiKeyFromWidget();
       readManualTriggersFromWidget();
       stopVisibleLoad = loadGalleryWhenVisible(rootElRef, function() {
@@ -1157,6 +1244,7 @@ var LoraGallery = {
       cancelSearchTimer();
       modelManager.dispose();
       window.removeEventListener(modelsDeletedEvent, onModelsDeleted);
+      window.removeEventListener(modelProfileEvent, onModelProfile);
       stopVisibleLoad?.();
       stopAutoEnrichment?.();
       stopAutoEnrichment = null;
@@ -1189,6 +1277,25 @@ var LoraGallery = {
           });
         },
       }, contents);
+    }
+
+    function modelTitle(item) {
+      var fileName = item.fileName || item.name;
+      return [item.alias, item.folderPath ? item.folderPath + "/" + fileName : fileName, item.note].filter(Boolean).join("\n");
+    }
+
+    function renderProfileButton(item, favorite) {
+      var label = favorite ? (item.favorite ? "取消收藏" : "收藏 LoRA") : "编辑模型备注";
+      return galleryIconButton(favorite ? "favorite" : "note", label, {
+        class: ["lg-profile-btn", favorite && "lg-favorite-btn", favorite && item.favorite && "on"],
+        "aria-pressed": favorite ? !!item.favorite : undefined,
+        disabled: profileSaving.value.has(item.id),
+        onClick: function(event) {
+          event.stopPropagation();
+          if (favorite) void saveModelProfile(item, { favorite: !item.favorite });
+          else openProfileEditor(item);
+        },
+      });
     }
 
     return function() {
@@ -1230,8 +1337,13 @@ var LoraGallery = {
             !item.hasPreview ? h("button", { class: "lg-dl-btn", title: "从 civitai.red 识别并获取封面", onClick: function(e) { e.stopPropagation(); downloadPreview(item.id); } }, "⬇") : null
           ]),
           h("div", { class: "lg-card-info" }, [
-            h("div", { class: "lg-name", title: item.name }, item.name),
-            !selectedOnly.value && query.value.trim() ? renderCardFolder(item) : null,
+            h("div", { class: "lg-card-name-row" }, [
+              h("div", { class: "lg-name", title: modelTitle(item) }, item.alias || item.name),
+              renderProfileButton(item, false),
+              renderProfileButton(item, true)
+            ]),
+            !selectedOnly.value && (query.value.trim() || favoritesOnly.value) ? renderCardFolder(item) : null,
+            item.note ? h("div", { class: "lg-card-note", title: item.note }, item.note) : null,
             h("div", { class: "lg-card-meta" }, [
               h("div", { class: "lg-card-trigger", title: cardWords.join(", ") }, cardWords.length ? cardWords.join(", ") : "未设置触发词"),
               h("button", { class: "lg-civ-btn", title: "读取 civitai.red 模型信息", onClick: function(e) { e.stopPropagation(); openDetails(item); } }, "Civitai")
@@ -1279,12 +1391,15 @@ var LoraGallery = {
           }, "⋮⋮"),
           h("img", { src: thumbUrl(id), class: "lg-sel-thumb", loading: "lazy", decoding: "async" }),
           h("div", { class: "lg-sel-info" }, [
-            h("div", { class: "lg-sel-name", title: item.name }, item.name),
+            h("div", { class: "lg-sel-name", title: modelTitle(item) }, item.alias || item.name),
+            item.note ? h("div", { class: "lg-sel-note", title: item.note }, item.note) : null,
             h("div", { class: "lg-sel-trigger" }, (function() {
               var words = (civitaiWords.value[id] && civitaiWords.value[id].length) ? civitaiWords.value[id] : (item.triggerWords || []);
               return words.length > 0 ? "触发词: " + words.join(", ") : "点击 T 读取并保存 Civitai 触发词";
             })())
           ]),
+          galleryCollapsed.value ? renderProfileButton(item, false) : null,
+          galleryCollapsed.value ? renderProfileButton(item, true) : null,
           h("button", { class: "lg-sel-civ", title: "读取并保存 Civitai 触发词", onClick: function(e) { e.stopPropagation(); refreshCivitaiWords(id); } }, "T"),
           h("input", {
             class: "lg-sel-weight",
@@ -1333,7 +1448,7 @@ var LoraGallery = {
         return h("button", {
           key: "model-" + item.id,
           class: "lg-quick-model" + (selected ? " selected" : ""),
-          title: item.folderPath ? item.folderPath + "/" + item.fileName : item.fileName,
+          title: modelTitle(item),
           onMouseenter: function() { quickHoverItem.value = item; },
           onClick: function(e) {
             e.stopPropagation();
@@ -1345,8 +1460,8 @@ var LoraGallery = {
             if (selectedIds.value.includes(item.id)) removeSelected(item.id);
           }
         }, [
-          h("span", { class: "lg-quick-file-icon" }, "L"),
-          h("span", { class: "lg-quick-model-name" }, item.name),
+          h("span", { class: "lg-quick-file-icon", title: item.favorite ? "已收藏" : undefined }, item.favorite ? "★" : "L"),
+          h("span", { class: "lg-quick-model-name" }, item.alias || item.name),
           showFolder && item.folderPath ? h("span", { class: "lg-quick-model-path" }, item.folderPath) : null,
           words.length ? h("span", { class: "lg-quick-trigger-mark", title: words.join(", ") }, "T") : null,
           h("span", { class: "lg-quick-model-state" }, selected ? "✓" : "+")
@@ -1384,13 +1499,14 @@ var LoraGallery = {
       var normalizedQuickQuery = quickQuery.value.trim().toLowerCase();
       var quickPickerBody = null;
       var quickBreadcrumb = null;
+      var quickCatalog = favoritesOnly.value ? quickItems.value.filter(function(item) { return item.favorite; }) : quickItems.value;
       if (quickLoading.value) {
         quickPickerBody = h("div", { class: "lg-quick-state" }, "正在读取模型目录...");
       } else if (quickError.value) {
         quickPickerBody = h("div", { class: "lg-quick-state lg-quick-error" }, quickError.value);
       } else if (normalizedQuickQuery) {
-        var matchedQuickItems = quickItems.value.filter(function(item) {
-          return [item.name, item.fileName, item.folderPath].join(" ").toLowerCase().indexOf(normalizedQuickQuery) >= 0;
+        var matchedQuickItems = quickCatalog.filter(function(item) {
+          return [item.name, item.fileName, item.folderPath, item.alias, item.note].join(" ").toLowerCase().indexOf(normalizedQuickQuery) >= 0;
         });
         var visibleQuickItems = matchedQuickItems.slice(0, 300);
         quickPickerBody = h("div", { class: "lg-quick-column lg-quick-search-column" }, [
@@ -1399,7 +1515,7 @@ var LoraGallery = {
           matchedQuickItems.length > visibleQuickItems.length ? h("div", { class: "lg-quick-limit" }, "仅显示前 300 项，请继续输入关键词缩小范围") : null
         ]);
       } else {
-        var quickRoot = buildQuickTree(quickItems.value);
+        var quickRoot = buildQuickTree(quickCatalog);
         var allQuickColumns = [quickRoot];
         for (var quickIndex = 0; quickIndex < quickPath.value.length; quickIndex++) {
           var quickNode = findQuickNode(quickRoot, quickPath.value[quickIndex]);
@@ -1435,8 +1551,9 @@ var LoraGallery = {
           decoding: "async",
           onError: function(e) { e.target.style.display = "none"; }
         }),
-        h("div", { class: "lg-quick-preview-name", title: quickHoverItem.value.name }, quickHoverItem.value.name),
+        h("div", { class: "lg-quick-preview-name", title: modelTitle(quickHoverItem.value) }, quickHoverItem.value.alias || quickHoverItem.value.name),
         h("div", { class: "lg-quick-preview-path", title: quickHoverItem.value.folderPath || "根目录" }, quickHoverItem.value.folderPath || "根目录"),
+        quickHoverItem.value.note ? h("div", { class: "lg-quick-preview-words", title: quickHoverItem.value.note }, quickHoverItem.value.note) : null,
         h("div", { class: "lg-quick-preview-meta" }, formatSize(quickHoverItem.value.size)),
         h("div", { class: "lg-quick-preview-words" }, (quickHoverItem.value.triggerWords || []).length ? "T · " + quickHoverItem.value.triggerWords.join(", ") : "暂无触发词")
       ]) : null;
@@ -1452,12 +1569,17 @@ var LoraGallery = {
               class: "lg-quick-search",
               type: "text",
               value: quickQuery.value,
-              placeholder: "搜索模型或文件夹...",
+              placeholder: "搜索模型、备注或文件夹...",
               onInput: function(e) { quickQuery.value = e.target.value; }
+            }),
+            galleryIconButton("favorite", "仅看收藏", {
+              class: ["lg-quick-favorites", { on: favoritesOnly.value }],
+              "aria-pressed": favoritesOnly.value,
+              onClick: toggleFavorites,
             }),
             h("button", { class: "lg-btn", title: "重新读取模型目录", onClick: function(e) { e.stopPropagation(); loadQuickItems(true); } }, "刷新")
           ]),
-          h("div", { class: "lg-quick-summary" }, "共 " + quickItems.value.length + " 个模型 · 单击添加 · 双击取消"),
+          h("div", { class: "lg-quick-summary" }, "共 " + quickCatalog.length + " 个模型 · 单击添加 · 双击取消"),
           quickBreadcrumb,
           h("div", { class: "lg-quick-browser" }, [
             h("div", { class: "lg-quick-columns" }, Array.isArray(quickPickerBody) ? quickPickerBody : [quickPickerBody]),
@@ -1602,6 +1724,46 @@ var LoraGallery = {
         ])
       ]) : null;
 
+      var editor = profileEditor.value;
+      var savingProfile = editor && profileSaving.value.has(editor.item.id);
+      var profileModal = editor ? h("div", { class: "lg-modal", onClick: closeProfileEditor }, [
+        h("form", {
+          class: "lg-modal-box lg-profile-editor", role: "dialog", "aria-modal": "true", "aria-label": "编辑模型备注",
+          onSubmit: submitProfileEditor,
+          onClick: function(event) { event.stopPropagation(); },
+          onKeydown: function(event) {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              closeProfileEditor();
+            }
+          },
+        }, [
+          h("div", { class: "lg-modal-hd" }, "编辑模型备注"),
+          h("div", { class: "lg-modal-body lg-profile-body" }, [
+            h("div", { class: "lg-profile-filename", title: modelTitle(editor.item) }, editor.item.fileName || editor.item.name),
+            h("label", { class: "lg-modal-row" }, [
+              h("span", { class: "lg-modal-label" }, "备注名称"),
+              h("input", {
+                class: "lg-modal-input lg-profile-alias", value: editor.alias, maxlength: 120, disabled: savingProfile,
+                onInput: function(event) { editor.alias = event.target.value; },
+              }),
+            ]),
+            h("label", { class: "lg-modal-row" }, [
+              h("span", { class: "lg-modal-label" }, "用途说明"),
+              h("textarea", {
+                class: "lg-modal-input lg-profile-note", rows: 4, value: editor.note, maxlength: 4000, disabled: savingProfile,
+                onInput: function(event) { editor.note = event.target.value; },
+              }),
+            ]),
+            profileError.value ? h("div", { class: "lg-profile-error", role: "alert" }, profileError.value) : null,
+          ]),
+          h("div", { class: "lg-modal-ft" }, [
+            h("button", { class: "lg-btn", type: "button", disabled: savingProfile, onClick: closeProfileEditor }, "取消"),
+            h("button", { class: "lg-btn lg-btn-primary", type: "submit", disabled: savingProfile }, savingProfile ? "保存中…" : "保存"),
+          ]),
+        ]),
+      ]) : null;
+
       var selectedPanel = h("div", {
         class: "lg-selected" + (galleryCollapsed.value ? " lg-selected-full" : ""),
         style: galleryCollapsed.value ? "" : "width:" + selectedWidth.value + "px"
@@ -1699,6 +1861,12 @@ var LoraGallery = {
                 class: "lg-sort-direction", disabled: selectedOnly.value,
                 onClick: function() { sortDir.value = sortDir.value === "asc" ? "desc" : "asc"; doSearch(); },
               }),
+              galleryIconButton("favorite", "仅看收藏", {
+                class: ["lg-favorites-only", { on: favoritesOnly.value && !selectedOnly.value }],
+                "aria-pressed": favoritesOnly.value && !selectedOnly.value,
+                title: "仅看收藏，按当前文件夹和关键词筛选",
+                disabled: selectedOnly.value, onClick: toggleFavorites,
+              }),
               h("button", {
                 class: "lg-btn lg-selected-only" + (selectedOnly.value ? " active on" : ""), type: "button",
                 "aria-pressed": String(selectedOnly.value),
@@ -1707,7 +1875,8 @@ var LoraGallery = {
               }, "仅看已选")
             ]),
           ]),
-          visibleItems.length === 0 && (selectedOnly.value || !loading.value) ? h("div", { class: "lg-empty" }, selectedOnly.value ? "暂无已选 LoRA" : "未找到 LoRA") :
+          visibleItems.length === 0 && (selectedOnly.value || !loading.value) ? h("div", { class: "lg-empty" },
+            selectedOnly.value ? "暂无已选 LoRA" : favoritesOnly.value ? "当前分类和搜索条件下没有收藏" : "未找到 LoRA") :
             h("div", { class: "lg-grid", style: { "--lg-card-scale": previewScale.value / 100 }, onScroll: onScroll }, gridCards)
         ]),
         selectedPanel
@@ -1762,8 +1931,10 @@ var LoraGallery = {
         ]),
 
         h("div", { class: "lg-body" + (galleryCollapsed.value ? " collapsed" : "") }, galleryBody),
+        !editor && profileError.value ? h("div", { class: "lg-profile-error lg-profile-banner", role: "alert" }, profileError.value) : null,
         settingsModal,
         triggerEditorModal,
+        profileModal,
         detailsModal,
         modelManager.render()
       ]);
@@ -1877,6 +2048,14 @@ var CSS = [
   ".lg-edit-btn{position:absolute;top:6px;left:6px;width:22px;height:22px;border-radius:4px;border:none;background:rgba(120,80,200,0.9);color:#fff;font-size:10px;font-weight:bold;cursor:pointer;z-index:5;opacity:0;transition:opacity .2s}",
   ".lg-card:hover .lg-edit-btn{opacity:1}",
   ".lg-name{padding:5px 6px 1px;font-size:11px;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+  ".lg-card-name-row{display:flex;align-items:center;gap:2px;padding-right:4px;min-height:24px}",
+  ".lg-card-name-row .lg-name{flex:1;min-width:0;padding-top:2px}",
+  ".lg-card-info .lg-profile-btn,.lg-sel-item .lg-profile-btn{flex:0 0 18px;min-width:18px;width:18px;height:18px;padding:1px;border:0;background:transparent;color:#9aa8bf}",
+  ".lg-profile-btn .lg-icon{width:13px;height:13px}",
+  ".lg-profile-btn:hover{color:#e1e9fb}",
+  ".lg-profile-btn.on,.lg-quick-favorites.on,.lg-favorites-only.on{color:#ffd37e}",
+  ".lg-profile-btn.on .lg-icon,.lg-quick-favorites.on .lg-icon,.lg-favorites-only.on .lg-icon{fill:currentColor}",
+  ".lg-card-note{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;white-space:pre-line;margin:1px 6px 3px;color:#b4c2d8;font-size:10px;line-height:1.35}",
   ".lg-card-folder{display:flex;align-items:center;gap:4px;width:calc(100% - 10px);min-width:0;margin:0 5px 3px;padding:1px 2px;box-sizing:border-box;background:transparent;border:0;color:#a0b3d0;text-align:left;font:10px/1.4 system-ui}",
   ".lg-card-folder .lg-icon{width:12px;height:12px}",
   ".lg-card-folder-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
@@ -1916,6 +2095,7 @@ var CSS = [
   ".lg-sel-thumb{width:40px;height:40px;border-radius:4px;object-fit:cover;background:#000;flex-shrink:0}",
   ".lg-sel-info{flex:1;min-width:0}",
   ".lg-sel-name{font-size:11px;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+  ".lg-sel-note{font-size:9px;color:#b4c2d8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}",
   ".lg-sel-trigger{font-size:9px;color:#888;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}",
   ".lg-sel-weight{width:50px;padding:3px;border:1px solid #333;border-radius:3px;background:#0e0e12;color:#c8c8cc;font-size:11px;text-align:center}",
   ".lg-sel-remove{width:20px;height:20px;border-radius:50%;border:none;background:#e55;color:#fff;font-size:10px;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0}",
@@ -1929,6 +2109,12 @@ var CSS = [
   ".lg-modal-input{width:100%;padding:8px 10px;border:1px solid #333;border-radius:4px;background:#0e0e12;color:#c8c8cc;font-size:12px;box-sizing:border-box}",
   ".lg-modal-input:focus{outline:none;border-color:#4a7de0}",
   ".lg-modal-tip{font-size:11px;color:#666;margin-top:10px}",
+  ".lg-profile-editor{width:min(420px, calc(100% - 24px))}",
+  ".lg-profile-body{display:flex;flex-direction:column;gap:10px}",
+  ".lg-profile-filename{overflow-wrap:anywhere;color:#98a5b9;font-size:11px}",
+  ".lg-profile-note{min-height:68px;resize:vertical}",
+  ".lg-profile-error{color:#ffb5b5;font-size:11px;white-space:pre-line}",
+  ".lg-profile-banner{position:absolute;z-index:20;right:10px;bottom:10px;max-width:calc(100% - 20px);padding:7px 10px;border:1px solid #683745;border-radius:5px;background:#301b25}",
   ".lg-modal-ft{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;border-top:1px solid #2a2a32;background:#121216}",
   ".lg-auto-preview{display:flex;align-items:center;gap:8px;margin-top:14px;color:#bbb;font-size:11px;cursor:pointer}",
   ".lg-details-box{width:min(780px,calc(100% - 28px));max-height:calc(100% - 28px);display:flex;flex-direction:column}",

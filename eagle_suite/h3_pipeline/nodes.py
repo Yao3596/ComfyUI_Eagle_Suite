@@ -8,6 +8,7 @@ H3 导演台下游循环链路节点。
 
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import time
 from collections.abc import Mapping
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -41,10 +43,13 @@ except Exception:  # 兼容不带动态图 API 的旧版 ComfyUI
             and isinstance(value[1], (int, float))
         )
 
-from ..h3_director_node import H3_MEDIA_BUNDLE_TYPE, H3_PLAN_TYPE, _media_mapping_slots
+from ..h3_director_node import (
+    H3_MEDIA_BUNDLE_TYPE, H3_PLAN_TYPE, _h3_frame_length_for_frames,
+    _load_video_tensor, _media_mapping_slots,
+)
 from ..eagle_client import eagle_client
 from ..logger import logger
-from ..utils import ensure_dir, get_cached_ffmpeg
+from ..utils import ensure_dir, get_audio, get_cached_ffmpeg
 
 from .constants import (
     H3_LOOP_FLOW,
@@ -54,12 +59,15 @@ from .constants import (
     MANIFEST_VERSION,
 )
 from .media_utils import (
+    _ffprobe_streams,
     _resolve_video_path,
     concat_videos,
+    copy_video_without_audio,
     extract_frames,
     extract_audio,
     frames_to_video,
     load_image_tensor,
+    materialized_video_path,
     merge_audio_video,
     native_video,
     probe_decoded_frame_count,
@@ -69,7 +77,8 @@ from .media_utils import (
     video_has_audio,
 )
 from .review_runtime import close_review, open_review, publish_review, review_preview_url
-from .refinement import EagleH3RefineHandoffNode
+from .refinement import EagleH3RefineHandoffNode, reproject_masked_av_context
+from .routes import continuation_video_path
 from .state import (
     _normalize_shot_bounds,
     advance,
@@ -111,8 +120,13 @@ def _portable_state(state):
         return state
     return _clone_state({
         key: value for key, value in state.items()
-        if key not in ("previous_frames", "previous_latent")
+        if key not in ("previous_frames", "previous_latent", "previous_audio")
     })
+
+
+def _mute_output(state):
+    compatibility = (state.get("plan") or {}).get("compatibility") or {}
+    return compatibility.get("mute_output") is True
 
 
 def _reserve_numbered_video_path(directory, prefix, extension, start=1, padding=4):
@@ -210,6 +224,18 @@ def _validate_plan(plan):
         if compatibility.get("anchor_mode", "head") != "head":
             raise ValueError("[H3Chain] masked_av 要求 anchor_mode=head")
         if offset > 0:
+            audio_context = shot.get("audio_context_length")
+            if audio_context in (None, ""):
+                audio_context = compatibility.get("audio_context_length", context)
+            preserves_audio = (
+                compatibility.get("audio_mode", "generated_audio") in ("generated_audio", "source_plus_timeline")
+                and int(audio_context or 0) > 0
+            )
+            if preserves_audio and context not in (39, 90, 141, 192, 243):
+                raise ValueError(
+                    f"[H3Chain] 镜头 {offset + 1} masked_av 保留上一段音频时，"
+                    "视频上下文须为 39、90、141、192 或 243 帧；请选择对应帧长或关闭音频上下文。"
+                )
             previous = shots[offset - 1] if isinstance(shots[offset - 1], dict) else {}
             available = int(previous.get("delivered_frames", 0) or 0)
             if available < context:
@@ -642,7 +668,7 @@ class EagleH3PlanInteropNode:
 # ══════════════════════════════════════════════════════════════════════════════
 
 class EagleH3LoadManifestNode:
-    """🦅 H3 链 · 载入清单：从已有运行恢复状态。"""
+    """载入运行状态和已落盘的分段清单，可接媒体剪辑台重剪。"""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -653,18 +679,28 @@ class EagleH3LoadManifestNode:
             }
         }
 
-    RETURN_TYPES = (H3_RUN_STATE, "STRING")
-    RETURN_NAMES = ("run_state", "summary")
+    RETURN_TYPES = (H3_RUN_STATE, "STRING", H3_MANIFEST)
+    RETURN_NAMES = ("run_state", "summary", "manifest")
     FUNCTION = "execute"
     CATEGORY = "🦅 Eagle Suite/H3 导演台"
+    DESCRIPTION = "从已落盘的运行恢复状态。将 manifest 接到媒体剪辑台，可重剪已通过的片段。"
+
+    @staticmethod
+    def _run_dir(run_name, base_dir):
+        if base_dir.strip():
+            return Path(base_dir.strip())
+        return Path(folder_paths.get_output_directory()) / "h3_eagle_chains" / run_name.strip()
+
+    @classmethod
+    def IS_CHANGED(cls, run_name, base_dir=""):
+        try:
+            return (cls._run_dir(run_name, base_dir) / "manifest.json").stat().st_mtime_ns
+        except OSError:
+            return float("NaN")
 
     def execute(self, run_name, base_dir=""):
-        if base_dir.strip():
-            base = Path(base_dir.strip())
-        else:
-            base = Path(folder_paths.get_output_directory()) / "h3_eagle_chains" / run_name.strip()
-        state = load_state(str(base))
-        return (state, build_summary(state))
+        state = load_state(str(self._run_dir(run_name, base_dir)))
+        return (state, build_summary(state), _portable_state(state))
 
 
 class EagleH3StateInteropNode:
@@ -842,6 +878,11 @@ class EagleH3NativeLoopStartNode:
                 "mode": (["auto", "interactive"], {"default": "auto"}),
                 "max_shots": ("INT", {"default": 0, "min": 0, "max": 1000, "step": 1}),
             },
+            "optional": {
+                "opening_video": ("VIDEO", {
+                    "tooltip": "可选。以已有视频的片尾作为首个生成场景的重叠上下文。",
+                }),
+            },
             "hidden": {
                 "initial_state": (H3_RUN_STATE,),
                 "unique_id": "UNIQUE_ID",
@@ -859,7 +900,7 @@ class EagleH3NativeLoopStartNode:
 
     def execute(self, plan, start_index=1, run_name_override="", output_dir="",
                 resume_policy="resume", mode="auto", max_shots=0,
-                initial_state=None, unique_id=None):
+                initial_state=None, unique_id=None, opening_video=None):
         if initial_state is None:
             initialized = EagleH3PlanNode().execute(
                 plan,
@@ -887,6 +928,7 @@ class EagleH3NativeLoopStartNode:
             width = int(compat.get("width", 1080) or 1080)
             height = int(compat.get("height", 1920) or 1920)
             fps = int(compat.get("fps", 24) or 24)
+        self._prepare_opening(state, opening_video)
         effective_plan = state.get("plan") or {}
         _normalize_shot_bounds(state, plan=effective_plan)
         plan_shot_count = len(effective_plan.get("shots") or [])
@@ -913,6 +955,89 @@ class EagleH3NativeLoopStartNode:
                 total_shots,
             ),
         }
+
+
+    @staticmethod
+    def _prepare_opening(state, opening_video):
+        saved = state.get("opening_source")
+        if opening_video is None and not saved:
+            return
+        cursor = int(state.get("current_index", 0))
+        if cursor > 0 and not saved:
+            raise ValueError("已有场景的运行无法更换开头，请改用新的运行名称。")
+        if cursor > 0 and state.get("previous_frames") is not None:
+            state.pop("previous_audio", None)
+            return
+        path = _resolve_video_path(opening_video) if opening_video is not None else saved["path"]
+        if not path or not Path(path).is_file():
+            raise ValueError("首段视频无法读取。请重新连接原视频，或使用新的运行名称。")
+        source = Path(path).resolve()
+        stat = source.stat()
+        descriptor = {"path": str(source), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        if saved and saved != descriptor:
+            raise ValueError("首段视频已变更，请使用新的运行名称。")
+        if cursor > 0:
+            return
+
+        params = shot_params(state)
+        clip = params["shot"]
+        count = int(params["context_length"] or 0)
+        fps = params["fps"]
+        compat = params["compatibility"]
+        if count < 1 or fps != 24 or compat.get("anchor_mode", "head") != "head":
+            raise ValueError("已有视频接续需要 24 fps、head 锚定和大于零的过渡帧数。")
+        meta = _ffprobe_streams(str(source))
+        try:
+            duration = float(meta.get("duration") or 0)
+            if not duration:
+                duration = int(meta["nb_frames"]) / float(Fraction(meta["r_frame_rate"]))
+        except (KeyError, ValueError, ZeroDivisionError) as error:
+            raise ValueError("无法确定首段视频时长。") from error
+        if not math.isfinite(duration) or duration * fps + 0.01 < count:
+            raise ValueError(f"首段视频过短，需要至少 {count / fps:.2f} 秒的画面。")
+
+        width, height = params["width"], params["height"]
+        if compat.get("crop") == "center":
+            fit = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                   f"crop={width}:{height}")
+        else:
+            fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                   f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")
+        window = (count + 4) / fps
+        ffmpeg = get_cached_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError("已有视频接续需要 FFmpeg。")
+        result = subprocess.run([
+            ffmpeg, "-v", "error", "-ss", f"{max(0, duration - window):.6f}",
+            "-i", str(source), "-map", "0:v:0", "-an",
+            "-vf", f"fps={fps},{fit}", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, timeout=45)
+        if result.returncode:
+            raise RuntimeError("读取首段尾部画面失败：" + result.stderr.decode(errors="replace")[:300])
+        frames = np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, height, width, 3)
+        if len(frames) < count:
+            raise ValueError(f"首段只能解码 {len(frames)} 帧尾部画面，需要 {count} 帧。")
+        state["previous_frames"] = _np_to_tensor(frames[-count:])
+        if not _mute_output(state) and video_has_audio(str(source)):
+            audio_count = count if params["continuation_mode"] == "masked_av" else int(
+                clip.get("audio_context_length", compat.get("audio_context_length", count)) or 0
+            )
+            if audio_count > 0:
+                start = max(0.0, duration - audio_count / fps)
+                state["previous_audio"] = get_audio(str(source), start_time=start, duration=duration - start)
+
+        if int(clip.get("context_trim_frames", 0) or 0) != count:
+            delivered = int(clip["delivered_frames"])
+            raw = _h3_frame_length_for_frames(delivered + count)
+            state.setdefault("shot_overrides", {}).setdefault("0", {}).update({
+                "raw_frames": raw, "length": raw,
+                "context_trim_frames": count, "external_context_frames": count,
+                "tail_trim_frames": raw - delivered - count,
+                "generated_duration_seconds": raw / fps, "audio_duration_seconds": raw / fps,
+            })
+        state["external_context"] = True
+        state["opening_source"] = descriptor
+        save_state(state)
 
 
 class EagleH3CurrentShotNode:
@@ -988,6 +1113,8 @@ class EagleH3ContextNode:
 
         # 首镜：优先使用 seed_image，否则返回空（由 MiniMaxH3 first_frame 决定行为）
         if idx == 0:
+            if state.get("external_context") and torch.is_tensor(frames := state.get("previous_frames")):
+                return (frames, len(frames), True, f"已取已有视频的 {len(frames)} 帧尾部上下文")
             if seed_image is not None:
                 return (_normalize_seed(seed_image), 1, True, "首镜使用 seed_image 作为起始帧")
             return (_empty_image_tensor(), 0, False, "首镜且无 seed_image")
@@ -1137,6 +1264,39 @@ def _is_usable_reference(kind, value):
     return isinstance(value, Mapping) and value.get("waveform") is not None
 
 
+def _bind_continuation_video(entries, descriptor, disabled):
+    """Apply a persisted VIDEO replacement to only the current reference view."""
+    slot = descriptor.get("slot") if isinstance(descriptor, dict) else None
+    last_slot = max((entry["source_index"] for entry in entries if entry["kind"] == "video"), default=0)
+    video_limit = _REFERENCE_SLOT_LIMIT["video"]
+    if len(entries) > 12 or last_slot > video_limit or (len(entries) >= 12 and not last_slot):
+        raise ValueError("续写视频超出 Ref2VA 的 3 路视频或 12 项混合参考上限。")
+    expected = last_slot + 1 if last_slot < video_limit and len(entries) < 12 else last_slot
+    if type(slot) is not int or slot != expected:
+        raise ValueError(f"续写视频需要使用逻辑素材标签 <Video {expected}>，请重新导入上一段视频。")
+    tag = f"<Video {slot}>"
+    path = continuation_video_path(descriptor)
+    value = None
+    if tag not in disabled:
+        if not path.is_file():
+            raise ValueError("找不到续写视频，请从审片工作台重新导出。")
+        value = _load_video_tensor(f"{path.parent.name}/{path.name}", target_fps=24)
+        if not _is_usable_reference("video", value):
+            raise ValueError("无法解码续写视频，请重新导出已批准片段。")
+    replacement = {
+        "kind": "video",
+        "source_index": slot,
+        "source_tag": tag,
+        "value": value,
+        "paired_audio": None,
+        "name": "上一段已批准视频",
+        "role": "continuation_source",
+        "purpose": "承接上一段的动作与画面",
+        "retention": "partially_preserved",
+    }
+    return [entry for entry in entries if entry["source_tag"] != tag] + [replacement], tag
+
+
 def _limit_reference_short_edge(image, target_short_edge):
     """Downscale an NHWC reference to a configurable short-edge ceiling."""
     if not _is_usable_reference("image", image):
@@ -1242,12 +1402,16 @@ def _prepare_reference_condition(run_state, media_bundle, prompt, reference_scop
         state_contract = "plan_only"
     shot = shots[index] if 0 <= index < len(shots) and isinstance(shots[index], dict) else {}
     entries = _reference_media_entries(media_bundle if isinstance(media_bundle, dict) else {})
-    all_tags = {entry["source_tag"] for entry in entries}
     disabled = {
         _canonical_reference_tag(match.group(1), match.group(2))
         for token in shot.get("disabled_reference_tags") or []
         for match in _REFERENCE_TAG_RE.finditer(str(token))
     }
+    continuation = shot.get("continuation_video")
+    continuation_tag = None
+    if continuation is not None:
+        entries, continuation_tag = _bind_continuation_video(entries, continuation, disabled)
+    all_tags = {entry["source_tag"] for entry in entries}
     overrides = (state.get("shot_overrides") or {}) if state_contract == "eagle" else {}
     override = overrides.get(str(index), overrides.get(index, {}))
     edited_prompt = isinstance(override, dict) and bool(override.get("prompt")) and (
@@ -1269,7 +1433,10 @@ def _prepare_reference_condition(run_state, media_bundle, prompt, reference_scop
         for token in scene_sources
         for match in _REFERENCE_TAG_RE.finditer(str(token))
     }
-    use_all = reference_scope == "all" or (not scene_tags and not edited_prompt)
+    # Adding the rolling tag alone leaves the base reference selection intact.
+    use_all = reference_scope == "all" or (not (scene_tags - {continuation_tag}) and not edited_prompt)
+    if continuation_tag:
+        scene_tags.add(continuation_tag)
 
     active = []
     skipped = []
@@ -1454,7 +1621,7 @@ class EagleH3ReferenceConditionNode:
         # collided with attention packs that patch H3's PackedLayout.
         is_first_shot = int(report.get("scene_index", 1) or 1) <= 1
         seed_context = bool(
-            is_first_shot and has_context
+            is_first_shot and has_context and not state.get("external_context")
             and _is_usable_reference("image", context_image)
         )
         if seed_context:
@@ -1586,6 +1753,11 @@ class EagleH3ReferenceConditionNode:
                 )
         if use_context_guide and chain_context_class is not None:
             _validate_native_chain_context_contract(chain_context_class)
+            if continuation_mode == "masked_av" and requested_context > 0 and previous_latent is not None:
+                previous_latent = reproject_masked_av_context(
+                    vae, previous_latent, int(width), int(height), requested_context,
+                    compatibility.get("crop") or "disabled",
+                )
             # 复用 Context Loop 的原生 Context 节点：guide 路径保留现有
             # Motion Context 行为，masked_av 路径则生成含 AV 保留前缀与
             # 双流 noise_mask 的 sampler-ready latent。
@@ -1624,6 +1796,8 @@ class EagleH3ReferenceConditionNode:
                 context_used and previous_latent is not None
                 and (continuation_mode == "masked_av" or generated_audio_context)
             )
+        elif use_context_guide and external_first:
+            raise RuntimeError("已有视频接续需要原生 MiniMaxH3ChainContext 节点。")
         elif use_context_guide and plan_requires_masked:
             raise RuntimeError(
                 "H3 masked_av 需要 MiniMaxH3ChainContext 及原生 H3 AV noise-mask "
@@ -1837,7 +2011,7 @@ class EagleH3TrimNode:
     def execute(self, video, start, end, unit="sec", fps=24):
         in_path = _resolve_video_path(video)
         if not in_path:
-            return ("", "❌ 无法解析输入视频")
+            return (None, "❌ 无法解析输入视频")
         if end <= 0 or (unit == "frame" and end <= start):
             return (native_video(in_path), "无需裁剪")
         out_path = safe_output_path(
@@ -1849,7 +2023,7 @@ class EagleH3TrimNode:
             trim_video(in_path, out_path, start, end, unit=unit, fps=fps)
             return (native_video(out_path), f"已裁剪: {start} -> {end} {unit}")
         except Exception as e:
-            return ("", f"❌ 裁剪失败: {e}")
+            return (None, f"❌ 裁剪失败: {e}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1892,12 +2066,17 @@ class EagleH3SegmentCheckpointNode:
         state = _clone_state(run_state)
         params = shot_params(state)
         if params is None:
-            return ("", state, "❌ 无当前镜头")
+            return (None, state, "❌ 无当前镜头")
 
         in_path = _resolve_video_path(video)
         has_images = torch.is_tensor(images) and images.ndim == 4 and int(images.shape[0]) > 0
         if not in_path and not has_images:
-            return ("", state, "❌ 需要连接 video 或裁剪后的 images")
+            return (None, state, "❌ 需要连接 video 或裁剪后的 images")
+
+        mute_output = _mute_output(state)
+        if mute_output:
+            audio = None
+        copy_video = copy_video_without_audio if mute_output else shutil.copy2
 
         idx = params["index"]
         shot_dir = _shot_dir(state["base_dir"], idx)
@@ -1930,22 +2109,22 @@ class EagleH3SegmentCheckpointNode:
                     frames_to_video(_tensor_to_np(images_with_overlap), overlap_path, fps=fps, crf=crf)
             # 显式首尾裁剪优先；否则按计划 delivered_frames 限长。
             elif trim_end and trim_end > trim_start:
-                trim_video(in_path, clip_path, trim_start, trim_end, unit="sec", fps=fps)
+                trim_video(in_path, clip_path, trim_start, trim_end, unit="sec", fps=fps, mute_output=mute_output)
             elif trim_start > 0:
                 src_duration = _probe_duration(in_path)
                 if src_duration > trim_start:
-                    trim_video(in_path, clip_path, trim_start, src_duration, unit="sec", fps=fps)
+                    trim_video(in_path, clip_path, trim_start, src_duration, unit="sec", fps=fps, mute_output=mute_output)
                 else:
                     raise ValueError("裁剪起点超过视频时长")
             elif delivered and delivered > 0:
                 duration = delivered / float(fps)
                 src_duration = _probe_duration(in_path)
                 if src_duration and duration < src_duration:
-                    trim_video(in_path, clip_path, 0, duration, unit="sec", fps=fps)
+                    trim_video(in_path, clip_path, 0, duration, unit="sec", fps=fps, mute_output=mute_output)
                 else:
-                    shutil.copy2(in_path, clip_path)
+                    copy_video(in_path, clip_path)
             else:
-                shutil.copy2(in_path, clip_path)
+                copy_video(in_path, clip_path)
 
             if audio is not None:
                 audio_path = str(shot_dir / f"{stem}.wav")
@@ -1956,6 +2135,8 @@ class EagleH3SegmentCheckpointNode:
                 os.replace(merged_path, clip_path)
 
             has_audio = (audio is not None or not has_images) and video_has_audio(clip_path)
+            if mute_output and has_audio:
+                raise RuntimeError("静音镜头仍含音轨")
             if audio is not None and not has_audio:
                 raise RuntimeError("合并后的视频缺少已连接的音轨")
 
@@ -2034,7 +2215,7 @@ class EagleH3SegmentCheckpointNode:
                     logger.warning(f"[H3Chain] 清理未完成的分段失败: {cleanup_error}")
             if audio is not None:
                 raise RuntimeError(f"当前场景检查点保存失败，循环不推进：{e}") from e
-            return ("", state, f"❌ 分段保存失败: {e}")
+            return (None, state, f"❌ 分段保存失败: {e}")
 
     def _save_audio(self, audio, output_path):
         try:
@@ -2189,6 +2370,14 @@ class EagleH3ReviewGateNode:
                 self._set_active_decision(state, "reviewing")
             state["awaiting_review"] = True
             save_state(state)
+            if unload_models_while_waiting:
+                try:
+                    import comfy.model_management as model_management
+                    model_management.unload_all_models()
+                    model_management.soft_empty_cache()
+                except Exception as error:
+                    logger.warning(f"[H3Chain] 审片等待时卸载模型失败: {error}")
+            timeout = max(0.0, float(auto_continue_timeout_minutes or 0.0)) * 60.0
             token, future = open_review(
                 unique_id, run_name=state.get("run_name"), base_dir=state.get("base_dir"),
             )
@@ -2197,21 +2386,17 @@ class EagleH3ReviewGateNode:
             )
             pending_payload["token"] = token
             pending_payload["node_id"] = str(unique_id or "")
-            if not publish_review(token, pending_payload):
-                close_review(token)
-                raise RuntimeError("H3 审片任务发布失败")
-            if PromptServer is not None and getattr(PromptServer, "instance", None) is not None:
-                PromptServer.instance.send_sync("eagle_h3_review_pending", pending_payload)
-            if unload_models_while_waiting:
-                try:
-                    import comfy.model_management as model_management
-                    model_management.unload_all_models()
-                    model_management.soft_empty_cache()
-                except Exception as error:
-                    logger.warning(f"[H3Chain] 审片等待时卸载模型失败: {error}")
+            deadline = None
+            if timeout:
+                deadline = asyncio.get_running_loop().time() + timeout
+                pending_payload["review_deadline_ms"] = (time.time() + timeout) * 1000
             try:
-                timeout = max(0.0, float(auto_continue_timeout_minutes or 0.0)) * 60.0
-                body = await asyncio.wait_for(future, timeout) if timeout else await future
+                if not publish_review(token, pending_payload):
+                    raise RuntimeError("H3 审片任务发布失败")
+                if PromptServer is not None and getattr(PromptServer, "instance", None) is not None:
+                    PromptServer.instance.send_sync("eagle_h3_review_pending", pending_payload)
+                async with asyncio.timeout_at(deadline):
+                    body = await future
             except asyncio.TimeoutError:
                 body = {"decision": "approve"}
             finally:
@@ -2810,7 +2995,7 @@ class EagleH3AssembleNode:
         try:
             clip_paths = _validated_assembly_clips(state, allow_partial=partial)
         except Exception as error:
-            return ("", f"❌ 合成前校验失败: {error}")
+            return (None, f"❌ 合成前校验失败: {error}")
 
         run_name = state.get("run_name", "h3_pipeline")
         out_name = Path(filename.strip() or run_name).stem or "h3_pipeline"
@@ -2823,7 +3008,7 @@ class EagleH3AssembleNode:
         try:
             fps = fps_override or int(state["plan"]["compatibility"].get("fps", 24) or 24)
             source_frames = sum(probe_decoded_frame_count(path) for path in clip_paths)
-            concat_videos(clip_paths, out_path, fps=fps)
+            concat_videos(clip_paths, out_path, fps=fps, mute_output=_mute_output(state))
             output_frames = probe_decoded_frame_count(out_path)
             if not output_frames or abs(output_frames - source_frames) > len(clip_paths):
                 raise ValueError(
@@ -2838,7 +3023,7 @@ class EagleH3AssembleNode:
             if not validated_output:
                 Path(out_path).unlink(missing_ok=True)
             retained = f"；已保留可解码文件: {out_path}" if validated_output else ""
-            return ("", f"❌ 合成失败: {e}{retained}")
+            return (None, f"❌ 合成失败: {e}{retained}")
 
 
 class EagleH3ManifestAssembleNode:
@@ -2906,7 +3091,7 @@ class EagleH3CheckpointReviewNode:
                 "state": (H3_RUN_STATE,),
             },
             "optional": {
-                "video": ("VIDEO",),
+                "video": ("VIDEO,IMAGE", {"tooltip": "可接原生视频或图像帧序列。"}),
                 "images": ("IMAGE",),
                 "audio": ("AUDIO",),
                 "images_with_overlap": ("IMAGE",),
@@ -2954,6 +3139,9 @@ class EagleH3CheckpointReviewNode:
                       assemble_partial_on_stop=True, auto_continue_timeout_minutes=0.0,
                       unload_models_while_waiting=False,
                       unique_id=None, prompt=None, extra_pnginfo=None, read_only=False):
+        if torch.is_tensor(video):
+            images = video if images is None else images
+            video = None
         checkpoint_state = _clone_state(state)
         if read_only is True:
             clip_path = _resolve_video_path(video) or ""
@@ -2966,7 +3154,7 @@ class EagleH3CheckpointReviewNode:
                     checkpoint_state, clip_path, False, False, "", summary, "history"
                 )]},
                 "result": (
-                    video, checkpoint_state, "", False, False, clip_path, summary,
+                    native_video(video), checkpoint_state, "", False, False, clip_path, summary,
                     _clone_state(active), _portable_state(checkpoint_state),
                 ),
             }
@@ -2984,23 +3172,25 @@ class EagleH3CheckpointReviewNode:
         # otherwise merely approving it would create a duplicate revision.
         if review_decision and existing is not None:
             discards_take = str(review_decision).strip().lower() in {"retry", "reroll", "stop", "resume"}
-            if audio is not None and not discards_take and not video_has_audio(existing["clip"]):
+            if not _mute_output(checkpoint_state) and audio is not None and not discards_take and not video_has_audio(existing["clip"]):
                 raise RuntimeError("待审版本缺少已连接的音轨，请重试当前场景")
             clip = native_video(existing["clip"])
             checkpoint_status = f"✅ 复用待审版本 r{int(existing.get('active_revision', 1) or 1):04d}"
         else:
-            clip, checkpoint_state, checkpoint_status = EagleH3SegmentCheckpointNode().execute(
-                checkpoint_state,
-                video=video,
-                images=images,
-                images_with_overlap=images_with_overlap,
-                sampled_latent=sampled_latent,
-                trim_start=trim_start,
-                trim_end=trim_end,
-                audio=audio,
-                prompt=prompt,
-                extra_pnginfo=extra_pnginfo,
-            )
+            has_images = torch.is_tensor(images) and images.ndim == 4 and images.shape[0] > 0
+            with materialized_video_path(None if has_images else video) as source:
+                clip, checkpoint_state, checkpoint_status = EagleH3SegmentCheckpointNode().execute(
+                    checkpoint_state,
+                    video=source,
+                    images=images,
+                    images_with_overlap=images_with_overlap,
+                    sampled_latent=sampled_latent,
+                    trim_start=trim_start,
+                    trim_end=trim_end,
+                    audio=audio,
+                    prompt=prompt,
+                    extra_pnginfo=extra_pnginfo,
+                )
         clip_path = _resolve_video_path(clip) or ""
         if not clip_path:
             raise RuntimeError(f"当前场景检查点保存失败，循环不推进：{checkpoint_status}")
@@ -3158,13 +3348,11 @@ class EagleH3SeamProbeNode:
     CATEGORY = "🦅 Eagle Suite/H3 工具"
 
     def execute(self, state, prev_clip, cur_clip, blend_frames=5):
-        prev_path = _resolve_video_path(prev_clip)
-        cur_path = _resolve_video_path(cur_clip)
-        if not prev_path or not cur_path:
-            img = _empty_image_tensor()
-            return (img, "❌ 无法解析输入视频", 0)
         try:
-            preview, report, offset = seam_analysis(prev_path, cur_path, blend_frames)
+            with materialized_video_path(prev_clip) as prev_path, materialized_video_path(cur_clip) as cur_path:
+                if not prev_path or not cur_path:
+                    return (_empty_image_tensor(), "❌ 无法解析输入视频", 0)
+                preview, report, offset = seam_analysis(prev_path, cur_path, blend_frames)
             return (_np_to_tensor(preview[None, ...]), report, offset)
         except Exception as e:
             return (_empty_image_tensor(), f"❌ 接缝分析失败: {e}", 0)
@@ -3236,7 +3424,7 @@ def _make_grid(imgs, size, cols=8):
         c = idx % cols
         pil = Image.fromarray(im).resize((size, size), Image.LANCZOS)
         canvas[r * size:(r + 1) * size, c * size:(c + 1) * size, :] = np.array(pil)
-    return _np_to_tensor(canvas)
+    return _np_to_tensor(canvas[None, ...])
 
 
 class EagleH3SmartSplitNode:
@@ -3247,7 +3435,10 @@ class EagleH3SmartSplitNode:
         # 自动模式每次重新检测（nan），手动模式按视频+手动点参与缓存。
         if kwargs.get("mode") == "自动场景检测":
             return float("nan")
-        return ((_resolve_video_path(kwargs.get("video")) or "") + "|" + (kwargs.get("manual_points") or ""))
+        path = _resolve_video_path(kwargs.get("video"))
+        if not path:
+            return float("nan")
+        return f"{path}|{os.stat(path).st_mtime_ns}|{kwargs.get('manual_points') or ''}"
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -3271,24 +3462,31 @@ class EagleH3SmartSplitNode:
     CATEGORY = "🦅 Eagle Suite/H3 工具"
 
     def execute(self, video, mode, detect_threshold=0.3, min_scene_sec=1.0, manual_points="", preview_size=220):
-        path = _resolve_video_path(video)
-        if not path:
-            return ("{}", _empty_image_tensor(), 0)
+        with materialized_video_path(video) as path:
+            if not path:
+                return ("{}", _empty_image_tensor(), 0)
+            return self._split_file(path, mode, detect_threshold, min_scene_sec, manual_points, preview_size)
 
+    def _split_file(self, path, mode, detect_threshold, min_scene_sec, manual_points, preview_size):
         info = _ffprobe_streams(path)
-        fps = 24.0
-        dur = 0.0
-        if info:
-            fr = info.get("avg_frame_rate") or "24/1"
+        fps = 0.0
+        for key in ("avg_frame_rate", "r_frame_rate"):
             try:
-                a, b = fr.split("/")
-                fps = float(a) / max(1.0, float(b or 1))
-            except Exception:
-                fps = 24.0
-            try:
-                dur = float(info.get("duration") or 0)
-            except Exception:
-                dur = 0.0
+                fps = float(Fraction(str(info.get(key))))
+            except (ValueError, ZeroDivisionError):
+                continue
+            if fps > 0:
+                break
+        fps = fps if fps > 0 else 24.0
+        try:
+            dur = float(info.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        if not math.isfinite(dur) or dur <= 0:
+            frames = str(info.get("nb_frames") or "")
+            dur = int(frames) / fps if frames.isdigit() else _probe_duration(path)
+        if not math.isfinite(dur) or dur <= 0:
+            raise ValueError("H3 智能分镜无法读取视频时长")
 
         if mode == "手动分割点":
             pts = []
@@ -3306,12 +3504,7 @@ class EagleH3SmartSplitNode:
                 n = max(1, int(dur // 10) or 1)
                 pts = [round(i * (dur / n), 3) for i in range(1, n)]
 
-        boundaries = sorted({0.0} | set(pts))
-        if dur:
-            boundaries = sorted(b for b in boundaries if 0 <= b < dur)
-            boundaries.append(dur)
-        if len(boundaries) < 2:
-            boundaries = [0.0, dur or 10.0]
+        boundaries = sorted({0.0, dur} | {t for t in pts if 0 < t < dur})
 
         segments = []
         thumbs = []

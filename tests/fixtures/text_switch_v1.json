@@ -1,0 +1,250 @@
+{
+  "id": "d53b7d45-e13a-42d1-ada5-1c48ee2aefee",
+  "revision": 0,
+  "last_node_id": 5,
+  "last_link_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "EagleTextSwitchMulti",
+      "pos": [
+        210,
+        100
+      ],
+      "size": [
+        430,
+        490
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "字符串_1",
+          "shape": 7,
+          "type": "STRING",
+          "link": 1
+        },
+        {
+          "name": "字符串_2",
+          "shape": 7,
+          "type": "STRING",
+          "link": 2
+        },
+        {
+          "name": "字符串_3",
+          "shape": 7,
+          "type": "STRING",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "字符串",
+          "type": "STRING",
+          "links": [
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "EagleTextSwitchMulti",
+        "eagle_text_switch_preview": "saved, before migration",
+        "eagle_text_switch_preview_layout_version": 1
+      },
+      "widgets_values": [
+        3,
+        "输出全部",
+        " | ",
+        37,
+        "fixed",
+        null,
+        ""
+      ],
+      "widgets_values_named": {
+        "输入数量": 3,
+        "模式": "输出全部",
+        "分隔符": " | ",
+        "seed": 37,
+        "control_after_generate": "fixed",
+        "更新输入": null,
+        "eagle_text_switch_preview": ""
+      }
+    },
+    {
+      "id": 2,
+      "type": "Source",
+      "pos": [
+        10,
+        -100
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Source"
+      },
+      "widgets_values": [
+        "wide, blue sky"
+      ],
+      "widgets_values_named": {
+        "text": "wide, blue sky"
+      }
+    },
+    {
+      "id": 3,
+      "type": "Source",
+      "pos": [
+        10,
+        30
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Source"
+      },
+      "widgets_values": [
+        "unused middle"
+      ],
+      "widgets_values_named": {
+        "text": "unused middle"
+      }
+    },
+    {
+      "id": 4,
+      "type": "Source",
+      "pos": [
+        10,
+        160
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            3
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Source"
+      },
+      "widgets_values": [
+        "portrait, warm light"
+      ],
+      "widgets_values_named": {
+        "text": "portrait, warm light"
+      }
+    },
+    {
+      "id": 5,
+      "type": "Sink",
+      "pos": [
+        750,
+        80
+      ],
+      "size": [
+        140,
+        26
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": 4
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "Sink"
+      }
+    }
+  ],
+  "links": [
+    [
+      1,
+      2,
+      0,
+      1,
+      0,
+      "STRING"
+    ],
+    [
+      2,
+      3,
+      0,
+      1,
+      1,
+      "STRING"
+    ],
+    [
+      3,
+      4,
+      0,
+      1,
+      2,
+      "STRING"
+    ],
+    [
+      4,
+      1,
+      0,
+      5,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9,
+      "offset": [
+        416,
+        110
+      ]
+    },
+    "frontendVersion": "1.59.6"
+  },
+  "version": 0.4
+}

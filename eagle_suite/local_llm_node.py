@@ -526,48 +526,53 @@ def _get_video_duration(video_path: str, ffmpeg: str) -> float:
 
 
 def _extract_video_frames(video_path: str, max_frames: int = 8, max_size: int = 1024):
-    """用 ffmpeg 从视频均匀抽帧，返回 (base64_list, error_msg)。"""
+    """Seek a bounded set of video frames; never materialize a full frame tensor."""
     if not video_path or not os.path.isfile(video_path):
         return None, f"视频文件不存在: {video_path}"
-    ffmpeg = _get_ffmpeg_binary()
-    if not ffmpeg:
-        return None, "未找到 ffmpeg，无法抽帧（可改用图像序列输入）"
-    tmp = tempfile.mkdtemp(prefix="eagle_vid_")
     try:
-        duration = _get_video_duration(video_path, ffmpeg)
-        # 估算帧步长（假设约 30fps），保证全片均匀抽帧
-        est_total = max(1, int(duration * 30)) if duration > 0 else max_frames * 4
-        step = max(1, int(est_total / max_frames))
-        out_pattern = os.path.join(tmp, "f%05d.jpg")
-        vf = f"select=not(mod(n\\,{step})),scale='min({max_size},iw)':-2"
-        cmd = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-i", video_path,
-            "-vf", vf, "-vsync", "vfr", "-frames:v", str(max_frames * 4), out_pattern,
-        ]
-        subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=180)
-        files = sorted(glob.glob(os.path.join(tmp, "*.jpg")))
-        if not files:
-            return None, "ffmpeg 抽帧失败（视频可能无视频流或编码不支持）"
-        if len(files) > max_frames:
-            idxs = [round(i * (len(files) - 1) / (max_frames - 1)) for i in range(max_frames)]
-            files = [files[i] for i in idxs]
+        import av
+        limit, size = max(1, int(max_frames)), max(1, int(max_size))
         results = []
-        for fp in files:
-            try:
-                with open(fp, "rb") as fh:
-                    results.append(base64.b64encode(fh.read()).decode("utf-8"))
-            except Exception:
-                continue
+        with av.open(video_path) as container:
+            stream = next(iter(container.streams.video), None)
+            if stream is None:
+                return None, "视频没有可读取的图像流"
+            if stream.frames:
+                limit = min(limit, int(stream.frames))
+            time_base = stream.time_base
+            duration = float(stream.duration * time_base) if stream.duration and time_base else 0
+            if duration <= 0 and container.duration:
+                duration = float(container.duration / av.time_base)
+            origin = int(stream.start_time or 0)
+            targets = [duration * index / limit for index in range(limit)] if duration > 0 else [None] * limit
+            sequential = container.decode(stream) if duration <= 0 else None
+            seen_pts = set()
+            for target in targets:
+                if target is not None:
+                    if target and time_base:
+                        container.seek(origin + int(target / float(time_base)), stream=stream, backward=True)
+                    frames = container.decode(stream)
+                else:
+                    frames = sequential
+                for frame in frames:
+                    if target is not None and frame.pts is not None and time_base:
+                        if float((frame.pts - origin) * time_base) + 1e-6 < target:
+                            continue
+                    if frame.pts is not None and frame.pts in seen_pts:
+                        continue
+                    image = frame.to_image().convert("RGB")
+                    image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                    buffer = io.BytesIO()
+                    image.save(buffer, format="JPEG", quality=90, optimize=True)
+                    results.append(base64.b64encode(buffer.getvalue()).decode("utf-8"))
+                    if frame.pts is not None:
+                        seen_pts.add(frame.pts)
+                    break
+        if not results:
+            return None, "视频抽帧失败（视频为空或编码不支持）"
         return results, ""
-    except subprocess.TimeoutExpired:
-        return None, "ffmpeg 抽帧超时"
     except Exception as e:
         return None, f"抽帧异常: {e}"
-    finally:
-        try:
-            shutil.rmtree(tmp, ignore_errors=True)
-        except Exception:
-            pass
 
 
 def _model_generation_capability(path: str, source: str) -> tuple[bool, str]:
@@ -1310,10 +1315,12 @@ class EagleLocalLLMNode:
                 "model": ("EAGLE_LOCAL_LLM_MODEL", {"forceInput": True, "tooltip": "最高优先级。连接后 model_path/device/dtype 不再生效。"}),
                 "qwen_model": ("QWENLLAMA", {"forceInput": True, "tooltip": "可直接接入 comfyUI-llama-TE 的 Qwen llama TE 模型加载器输出"}),
                 "history": ("STRING", {"default": "", "multiline": True, "forceInput": True}),
-                "video": ("VIDEO", {"tooltip": "视频帧序列，连接 Load Video / 加载视频 等节点输出"}),
+                "video": ("VIDEO,IMAGE", {"tooltip": "原生视频或图像帧序列；原生视频按 batch_mode 读取首帧或最多 8 帧。"}),
                 "image_1": ("IMAGE", {}), "image_2": ("IMAGE", {}), "image_3": ("IMAGE", {}),
                 "image_4": ("IMAGE", {}), "image_5": ("IMAGE", {}), "image_6": ("IMAGE", {}),
                 "image_7": ("IMAGE", {}), "image_8": ("IMAGE", {}), "image_9": ("IMAGE", {}),
+                "director_skill": ("STRING", {"forceInput": True,
+                    "tooltip": "可选的导演技能文本。叠加在系统模板上，仅用于本轮反推。"}),
             }
         }
 
@@ -1331,7 +1338,7 @@ class EagleLocalLLMNode:
                 video=None,
                 image_1=None, image_2=None, image_3=None,
                 image_4=None, image_5=None, image_6=None,
-                image_7=None, image_8=None, image_9=None):
+                image_7=None, image_8=None, image_9=None, director_skill=""):
 
         # 1. 解析并加载模型：优先使用外部加载器传入的模型句柄（双后端）
         source_validation = model.get("validation") if isinstance(model, dict) else None
@@ -1411,20 +1418,12 @@ class EagleLocalLLMNode:
 
         model = model_obj
 
-        # 3. 系统提示词：注入对应输出风格的身份与格式约束
-        sys_prompt = _SYSTEM_TEMPLATES.get(system_template, system_prompt.strip())
-        sys_prompt += "\n" + get_system_prompt(prompt_model_type)
-
-        # 4. 处理历史
+        # 先保留历史，待图像处理完毕后再按实际帧数解析技能。
         history_msgs = _deserialize_history(history)
-        messages = []
-        if sys_prompt:
-            messages.append({"role": "system", "content": sys_prompt})
-        messages.extend(history_msgs)
 
         # 5. 处理图像：先编码为 JPEG，再解码为 PIL，并按 max_image_size 缩放
-        #    支持 9 路独立图像、以及 video 端口输入的视频帧序列（IMAGE 批次）
-        raw_inputs = [image_1, image_2, image_3, image_4, image_5, image_6, image_7, image_8, image_9, video]
+        #    图像走既有 Tensor 路径；原生 VIDEO 必须先经过保留 trim/crop 的桥。
+        raw_inputs = [image_1, image_2, image_3, image_4, image_5, image_6, image_7, image_8, image_9]
         image_tensors = [(f"图像 {i+1}", img) for i, img in enumerate(raw_inputs) if img is not None]
         pil_images = []
         failed_images = []
@@ -1440,6 +1439,30 @@ class EagleLocalLLMNode:
                     logger.warning(f"[LocalLLM] {img_name} 解码失败: {e}")
                     failed_images.append(img_name)
 
+        if video is not None:
+            try:
+                if isinstance(video, torch.Tensor):
+                    video_frames = _tensor_to_base64(video, batch_mode=batch_mode, max_size=max_image_size)
+                else:
+                    from .video_sources import materialized_video_path
+                    with materialized_video_path(video) as video_path:
+                        if not video_path:
+                            raise ValueError("无法从视频输入读取有效文件")
+                        video_frames, video_error = _extract_video_frames(
+                            video_path, max_frames=1 if batch_mode == "first" else 8,
+                            max_size=max_image_size)
+                        if video_error:
+                            raise ValueError(video_error)
+                if not video_frames:
+                    raise ValueError("视频没有可读取的图像帧")
+                decoded_frames = []
+                for encoded in video_frames:
+                    with Image.open(io.BytesIO(base64.b64decode(encoded))) as frame:
+                        decoded_frames.append(frame.convert("RGB"))
+                pil_images.extend(decoded_frames)
+            except Exception as error:
+                return ("", f"❌ 视频读取失败: {error}", _serialize_history(history_msgs))
+
         # 6. 构建用户消息
         content = []
         for img in pil_images:
@@ -1451,6 +1474,14 @@ class EagleLocalLLMNode:
         else:
             if not prompt_txt:
                 return ("", "❌ 请输入提示词", _serialize_history(history_msgs))
+        sys_prompt = _SYSTEM_TEMPLATES.get(system_template, system_prompt.strip())
+        try:
+            sys_prompt += "\n" + get_system_prompt(
+                prompt_model_type, director_skill=director_skill, user_prompt=prompt_txt, image_count=len(pil_images))
+        except ValueError as error:
+            return ("", f"❌ {error}", _serialize_history(history_msgs))
+        messages = [{"role": "system", "content": sys_prompt}] if sys_prompt else []
+        messages.extend(history_msgs)
         content.append({"type": "text", "text": prompt_txt + get_user_suffix(prompt_model_type)})
         messages.append({"role": "user", "content": content})
 
@@ -1737,6 +1768,8 @@ class EagleLocalLLMServerNode(_BaseAPI):
                 "image_1": ("IMAGE", {}), "image_2": ("IMAGE", {}), "image_3": ("IMAGE", {}),
                 "image_4": ("IMAGE", {}), "image_5": ("IMAGE", {}), "image_6": ("IMAGE", {}),
                 "image_7": ("IMAGE", {}), "image_8": ("IMAGE", {}), "image_9": ("IMAGE", {}),
+                "director_skill": ("STRING", {"forceInput": True,
+                    "tooltip": "可选的导演技能文本。技能正文随本轮系统提示发送至所选模型服务，不写入对话历史。"}),
             }
         }
 
@@ -1753,7 +1786,7 @@ class EagleLocalLLMServerNode(_BaseAPI):
                 history="",
                 image_1=None, image_2=None, image_3=None,
                 image_4=None, image_5=None, image_6=None,
-                image_7=None, image_8=None, image_9=None):
+                image_7=None, image_8=None, image_9=None, director_skill=""):
 
         self.timeout = timeout
 
@@ -1766,12 +1799,7 @@ class EagleLocalLLMServerNode(_BaseAPI):
         if not mdl:
             return ("", "❌ 请输入本地模型名称", history, None)
 
-        sys_prompt = _SYSTEM_TEMPLATES.get(system_template, system_prompt.strip())
-        sys_prompt += "\n" + get_system_prompt(prompt_model_type)
-
         history_msgs = _deserialize_history(history)
-        api_messages = [{"role": "system", "content": sys_prompt}] if sys_prompt else []
-        api_messages.extend(history_msgs)
 
         raw_inputs = [image_1, image_2, image_3, image_4, image_5, image_6, image_7, image_8, image_9]
         image_tensors = [(f"图像 {i+1}", img) for i, img in enumerate(raw_inputs) if img is not None]
@@ -1802,6 +1830,14 @@ class EagleLocalLLMServerNode(_BaseAPI):
                 return ("", "❌ 请输入提示词", _serialize_history(history_msgs), None)
             current_user_msg = {"role": "user", "content": prompt_txt + get_user_suffix(prompt_model_type)}
 
+        sys_prompt = _SYSTEM_TEMPLATES.get(system_template, system_prompt.strip())
+        try:
+            sys_prompt += "\n" + get_system_prompt(
+                prompt_model_type, director_skill=director_skill, user_prompt=prompt_txt, image_count=total_frames)
+        except ValueError as error:
+            return ("", f"❌ {error}", _serialize_history(history_msgs), None)
+        api_messages = [{"role": "system", "content": sys_prompt}] if sys_prompt else []
+        api_messages.extend(history_msgs)
         api_messages.append(current_user_msg)
 
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
@@ -1840,8 +1876,9 @@ class EagleLocalLLMServerNode(_BaseAPI):
             ]
             new_history = _serialize_history(updated_history)
 
-            # 尝试从响应中提取图片
-            out_images = _extract_images_from_text(text)
+            # 本地服务只解析内嵌图片，不自动访问模型回复中的外部网址。
+            from .api_model_loader import _extract_images_from_text, _pil_to_tensor
+            out_images = _extract_images_from_text(text, allow_remote=False)
             image_tensor = None
             if out_images:
                 try:

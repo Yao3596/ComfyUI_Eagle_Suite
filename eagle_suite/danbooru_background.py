@@ -6,6 +6,7 @@ must be explicitly reattached after a restart; no daemon thread invokes an LLM.
 import asyncio
 import json
 import math
+import sqlite3
 import sys
 import threading
 import time
@@ -19,9 +20,13 @@ ACTIVE = frozenset({"queued", "running", "pausing", "retrying"})
 _FIELDS = frozenset({"job_id", "request_id", "node_id", "status", "scope", "batch", "cursor",
     "processed", "applied", "skipped", "remaining", "total", "errors", "message", "error_code", "error_stage", "error_details",
     "updated_at", "auto_approve", "completed_batches", "phase", "phase_started_at", "batch_started_at",
-    "last_saved_at", "last_batch_seconds", "current_batch_size"})
+    "last_saved_at", "last_batch_seconds", "current_batch_size", "effective_batch",
+    "retry_at", "retry_delay_seconds", "success_streak"})
 _TIMING_DEFAULTS = {"phase_started_at": 0, "batch_started_at": 0, "last_saved_at": 0,
                     "last_batch_seconds": 0, "current_batch_size": 0}
+_RETRY_DEFAULTS = {"retry_at": 0, "retry_delay_seconds": 0, "success_streak": 0}
+_RETRYABLE_ANNOTATIONS = frozenset({"model_output_empty", "annotation_json_invalid", "model_output_truncated",
+    "annotation_count_mismatch", "annotation_tag_mismatch", "annotation_schema_invalid", "annotation_rating_conflict"})
 
 _ANNOTATION_ERRORS = {
     "model_output_empty": ("模型返回了空内容；请检查聊天模板或思考输出设置，本批未写入。", "parse"),
@@ -81,8 +86,9 @@ def _annotation_diagnostic(error, phase, rows=None, payload=None):
     if phase == "save" and type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str:
         code = _LIBRARY_ERRORS.get(error.args[0])
         if code:
-            details = ({"expected": len(rows), "received": len(payload)}
-                       if code == "annotation_count_mismatch" and isinstance(rows, list) and isinstance(payload, list) else {})
+            details = _safe_error_details(getattr(error, "annotation_details", {}))
+            if code == "annotation_count_mismatch" and isinstance(rows, list) and isinstance(payload, list):
+                details.update(expected=len(rows), received=len(payload))
             return code, phase, details, _ANNOTATION_ERRORS[code][0]
     return type(error).__name__, phase, {}, "本批未完成；请检查模型设置。"
 
@@ -133,6 +139,12 @@ class BackgroundController:
             self.state["auto_approve"] = True
             for key, value in _TIMING_DEFAULTS.items():
                 self.state.setdefault(key, value)
+            for key, value in _RETRY_DEFAULTS.items():
+                self.state.setdefault(key, value)
+            target = self.state.get("batch", 20)
+            target = target if type(target) is int and 1 <= target <= 50 else 20
+            effective = self.state.get("effective_batch", target)
+            self.state["effective_batch"] = effective if type(effective) is int and 1 <= effective <= target else target
             self.state.setdefault("phase", self.state.get("status", "paused"))
         if self.state.get("status") in ACTIVE:
             self.state.update(status="needs_resume", message="服务已重启；请连接模型并点击继续以恢复断点。")
@@ -147,6 +159,18 @@ class BackgroundController:
         self.state["updated_at"] = time.time()
         self.library_factory().save_checkpoint(RESOURCE, {key: self.state[key] for key in _FIELDS if key in self.state})
 
+    def _persist_or_pause(self):
+        """A failed checkpoint must never leave an apparently active worker."""
+        try:
+            self._persist()
+            return True
+        except Exception:
+            self.state.update(status="paused", error_code="storage_error", error_stage="save", error_details={},
+                              message="本地词库断点无法保存，后台已暂停；请检查磁盘或数据库后继续。")
+            self._finish_batch_timing("paused")
+            self.context = None
+            return False
+
     def _set_phase(self, phase, **values):
         self.state.update(phase=phase, phase_started_at=time.time(), **values)
 
@@ -156,6 +180,8 @@ class BackgroundController:
         if record and started:
             self.state["last_batch_seconds"] = max(0, now - started)
         self.state.update(phase=phase, phase_started_at=now, batch_started_at=0, current_batch_size=0)
+        if phase != "retrying":
+            self.state.update(retry_at=0, retry_delay_seconds=0)
         return now
 
     def status(self):
@@ -212,15 +238,19 @@ class BackgroundController:
                          "cursor": "", "processed": 0, "applied": 0, "skipped": 0, "errors": 0, "completed_batches": 0,
                          **_TIMING_DEFAULTS}
             state.setdefault("completed_batches", 0)
+            effective = state.get("effective_batch", batch)
+            state["effective_batch"] = min(batch, effective) if type(effective) is int and effective >= 1 else batch
+            state.setdefault("success_streak", 0)
             remaining = self.library_factory().background_candidate_count(scope="all", after=state.get("cursor", ""))
             state.update(remaining=remaining, total=state["processed"] + remaining, status="queued",
                          message="后台补全已排队；每批完成后自动继续。", error_code="", error_stage="", error_details={},
-                         auto_approve=auto_approve)
+                         auto_approve=auto_approve, retry_at=0, retry_delay_seconds=0)
             self.state = state
             self._set_phase("queued", batch_started_at=0, current_batch_size=0)
             self.context = {"job_id": state["job_id"], "graph": deepcopy(graph), "port": port, "link": deepcopy(link),
                             "ticket": "", "prompt_id": None, "inflight": False, "scheduling": False, "pause": False}
-            self._persist()
+            if not self._persist_or_pause():
+                return self.status()
             self._schedule()
             return self.status()
 
@@ -239,7 +269,7 @@ class BackgroundController:
                 self.context = None
                 if context.get("prompt_id"):
                     self.cancel(context["prompt_id"])
-            self._persist()
+            self._persist_or_pause()
             return self.status()
 
     def _schedule(self, after_prompt_id=None, delay=0):
@@ -259,7 +289,7 @@ class BackgroundController:
                                   message="后台任务未能排队；断点已保留，请点击继续。")
                 self._finish_batch_timing("paused")
                 self.context = None
-                self._persist()
+                self._persist_or_pause()
 
     def run_batch(self, job_id, ticket, api_config=None, local_model=None, clip=None):
         with self.lock:
@@ -268,10 +298,12 @@ class BackgroundController:
                     or context["pause"] or context["inflight"]):
                 return self.status()
             context["inflight"] = True
-            self.state.update(status="running", message="正在标注当前批次；完成后自动继续。")
+            self.state.update(status="running", message="正在标注当前批次；完成后自动继续。", retry_at=0, retry_delay_seconds=0)
             self._set_phase("candidates", batch_started_at=time.time(), current_batch_size=0)
-            self._persist()
-            cursor, batch = self.state.get("cursor", ""), self.state["batch"]
+            if not self._persist_or_pause():
+                context["inflight"] = False
+                return self.status()
+            cursor, batch = self.state.get("cursor", ""), self.state["effective_batch"]
         phase, rows, payload = "candidates", None, None
         try:
             library = self.library_factory()
@@ -299,14 +331,22 @@ class BackgroundController:
             with self.lock:
                 self._set_phase("generate", current_batch_size=len(rows))
                 self._persist()
+            retry_hint = ({"code": self.state["error_code"],
+                           **_safe_error_details(self.state.get("error_details"))}
+                          if self.state.get("error_code") in _RETRYABLE_ANNOTATIONS else None)
             payload, model = self.infer(rows, api_config=api_config, local_model=local_model,
-                                      **({"clip": clip} if clip is not None else {}))
+                                      **({"clip": clip} if clip is not None else {}),
+                                      **({"retry_hint": retry_hint} if retry_hint else {}))
             phase = "save"
             with self.lock:
                 self._set_phase("save")
                 self._persist()
                 saved_at = time.time()
                 started_at = self.state["batch_started_at"]
+                streak = self.state.get("success_streak", 0) + 1 if len(rows) == batch else 0
+                effective = min(self.state["batch"], batch + 1) if streak >= 3 else batch
+                if streak >= 3:
+                    streak = 0
                 state = {**self.state, "cursor": rows[-1]["name"], "processed": self.state["processed"] + len(rows),
                          "auto_approve": True,
                          "completed_batches": self.state.get("completed_batches", 0) + 1,
@@ -316,6 +356,7 @@ class BackgroundController:
                          "phase": "paused" if context["pause"] else "queued", "phase_started_at": saved_at,
                          "last_saved_at": saved_at, "last_batch_seconds": max(0, saved_at - started_at),
                          "batch_started_at": 0, "current_batch_size": 0,
+                         "effective_batch": effective, "success_streak": streak, "retry_at": 0, "retry_delay_seconds": 0,
                          "message": "已暂停，当前批次结果已保存。" if context["pause"] else "本批结果已保存，继续下一批。",
                          "updated_at": time.time()}
                 # The library validates the entire model payload before writing
@@ -337,7 +378,8 @@ class BackgroundController:
                     self.on_saved()
                 if context["pause"]:
                     self.context = None
-                self._persist()
+                if not self._persist_or_pause():
+                    return self.status()
                 if self.context:
                     self._schedule(context.get("prompt_id"))
                 return self.status()
@@ -361,44 +403,59 @@ class BackgroundController:
                 raise
             if not isinstance(error, Exception):
                 raise
-            # Retry only transport failures, at most twice, with native-queue
-            # backoff. Invalid JSON/model/config errors require an explicit retry.
+            # Retry recoverable generation failures through the native queue.
+            # Invalid annotations remain wholly rejected; shrinking only changes
+            # the next candidate batch, never the cursor or the stored schema.
             try:
                 import requests
                 response = getattr(error, "response", None)
                 code = getattr(response, "status_code", None)
-                retryable = (isinstance(error, (requests.Timeout, requests.ConnectionError))
+                ssl_configuration = isinstance(error, requests.exceptions.SSLError)
+                retryable = phase == "generate" and not ssl_configuration and (isinstance(error, (requests.Timeout, requests.ConnectionError))
                              or isinstance(error, requests.HTTPError) and code in {429, 500, 502, 503, 504})
                 timed_out = isinstance(error, requests.Timeout)
             except ImportError:
-                retryable, response, code, timed_out = False, None, None, False
+                retryable, response, code, timed_out, ssl_configuration = False, None, None, False, False
             with self.lock:
                 context["inflight"] = False
                 self.state["errors"] = int(self.state.get("errors", 0)) + 1
-                retry = retryable and self.state["errors"] <= 2 and not context["pause"]
                 error_code, error_stage, details, message = _annotation_diagnostic(error, phase, rows, payload)
+                malformed = error_code in _RETRYABLE_ANNOTATIONS
+                retry = (retryable or malformed) and not context["pause"]
                 if timed_out:
                     waited = max(0, time.time() - self.state.get("phase_started_at", time.time()))
                     message = f"模型请求等待 {waited:.0f} 秒后超时，本批未写入。"
                 if type(code) is int and 100 <= code <= 599:
                     error_code, message = f"HTTP_{code}", f"模型服务返回 HTTP {code}，本批未写入。"
-                self.state.update(status="retrying" if retry else "paused", error_code=error_code,
-                    error_stage=error_stage, error_details=details,
-                    message=(message + "将在退避后重试当前批次。" if timed_out else "连接暂时失败，将在退避后重试当前批次。")
-                            if retry else message + "断点已保留，请调整后点击继续。")
-                self._finish_batch_timing("retrying" if retry else "paused")
-                self._persist()
+                if ssl_configuration:
+                    error_code, message = "SSLError", "模型服务的 TLS/证书连接失败，后台已暂停；请检查连接设置。"
+                if phase in {"candidates", "save"} and isinstance(error, (OSError, sqlite3.Error)):
+                    error_code, message = "storage_error", "本地词库读写失败，后台已暂停；请检查磁盘或数据库。"
+                    retry = False
+                delay = 0
                 if retry:
-                    delay = 5 * self.state["errors"]
+                    if malformed:
+                        self.state["effective_batch"] = max(1, (self.state["effective_batch"] + 1) // 2)
+                    delay = min(300, 5 * 2 ** min(6, self.state["errors"] - 1))
                     try:
                         advised = float(getattr(response, "headers", {}).get("Retry-After", "0"))
                         if math.isfinite(advised):
-                            delay = max(delay, min(120, max(0, advised)))
+                            delay = max(delay, min(300, max(0, math.ceil(advised))))
                     except (TypeError, ValueError, OverflowError):
                         pass
-                    self._schedule(context.get("prompt_id"), delay=delay)
-                else:
+                self.state.update(status="retrying" if retry else "paused", error_code=error_code,
+                    error_stage=error_stage, error_details=details,
+                    success_streak=0, retry_at=time.time() + delay if retry else 0, retry_delay_seconds=delay,
+                    message=(message + (f"已将有效批次调整为 {self.state['effective_batch']} 条；" if malformed else "")
+                             + f"将在 {delay} 秒后自动重试，可随时暂停。")
+                            if retry else message + "断点已保留，请调整后点击继续。")
+                self._finish_batch_timing("retrying" if retry else "paused")
+                if not retry:
                     self.context = None
+                if not self._persist_or_pause():
+                    return self.status()
+                if retry:
+                    self._schedule(context.get("prompt_id"), delay=delay)
                 return self.status()
 
     @staticmethod
@@ -423,6 +480,7 @@ class BackgroundController:
         from server import PromptServer
         server = PromptServer.instance
         ticket = context["ticket"]
+        ready_at = time.time() + delay
         async def enqueue():
             try:
                 if after_prompt_id:
@@ -438,7 +496,7 @@ class BackgroundController:
                         controller._queue_failed(context, "completion_timeout")
                         return
                 if delay:
-                    await asyncio.sleep(delay)
+                    await asyncio.sleep(max(0, ready_at - time.time()))
                 with controller.lock:
                     if controller.context is not context or context["pause"] or context["ticket"] != ticket:
                         return

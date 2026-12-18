@@ -19,7 +19,7 @@ from ..logger import logger
 from .constants import MANIFEST_VERSION, RESUME_POLICIES
 
 
-_RUNTIME_STATE_KEYS = frozenset(("previous_frames", "previous_latent"))
+_RUNTIME_STATE_KEYS = frozenset(("previous_frames", "previous_latent", "previous_audio"))
 _APPROVED_DECISIONS = frozenset(("approved", "approve", "auto", "approve_stop"))
 
 
@@ -54,15 +54,22 @@ def _validate_plan(plan):
 
 _SHOT_RESUME_KEYS = (
     "id", "prompt_hash", "seed", "steps", "raw_frames", "delivered_frames",
-    "context_length", "continuation_mode", "audio_context_length",
+    "context_length", "continuation_mode", "audio_context_length", "continuation_video",
 )
+
+
+def _resume_compatibility(plan):
+    compatibility = plan.get("compatibility")
+    if isinstance(compatibility, dict) and compatibility.get("mute_output") is False:
+        return {key: value for key, value in compatibility.items() if key != "mute_output"}
+    return compatibility
 
 
 def _first_changed_shot(old_plan, new_plan):
     """Return the earliest checkpoint index invalidated by a plan change."""
     old_plan = old_plan if isinstance(old_plan, dict) else {}
     new_plan = new_plan if isinstance(new_plan, dict) else {}
-    if old_plan.get("compatibility") != new_plan.get("compatibility"):
+    if _resume_compatibility(old_plan) != _resume_compatibility(new_plan):
         return 0
     if old_plan.get("reference_media") != new_plan.get("reference_media"):
         return 0
@@ -276,18 +283,28 @@ def load_state(base_dir):
 def save_state(state):
     """原子写 manifest.json，不把动态循环张量塞进 JSON 清单。"""
     path = _manifest_path(state["base_dir"])
-    tmp = path.with_suffix(f".tmp.{os.getpid()}.{int(time.time()*1000)}")
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.{secrets.token_hex(8)}")
     state["updated_at"] = datetime.now().isoformat()
     persisted = {
         key: value for key, value in state.items()
         if key not in _RUNTIME_STATE_KEYS
     }
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(persisted, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    return path
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(persisted, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        # On Windows a reader can hold the manifest open during replacement.
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return path
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def shot_params(state):
@@ -357,8 +374,8 @@ def apply_shot_overrides(state, prompt="", seed=None, length=0):
     current_raw = int(effective_shot.get("raw_frames", effective_shot.get("length", 0)) or 0)
     if requested and requested != current_raw:
         context = 0
-        if idx > 0 and params["compatibility"].get("anchor_mode", "head") == "head":
-            context = int(authored_shot.get("context_trim_frames", params["context_length"]) or 0)
+        if (idx > 0 or state.get("external_context")) and params["compatibility"].get("anchor_mode", "head") == "head":
+            context = int(effective_shot.get("context_trim_frames", params["context_length"]) or 0)
         if requested <= context:
             raise ValueError(f"H3 length={requested} 必须大于片头上下文 {context} 帧")
         generated_seconds = requested / params["fps"]

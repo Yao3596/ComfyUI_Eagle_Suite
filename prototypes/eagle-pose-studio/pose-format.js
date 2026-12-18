@@ -206,6 +206,9 @@ function nativeState(data) {
   if (data.version !== undefined && data.version !== 1) throw new Error('此 Eagle 姿态 JSON 版本暂不支持。');
   if (!record(data.angles)) throw new Error('Eagle 姿态缺少可用的关节角度。');
   if (!Object.values(data.angles).every(triple)) throw new Error('Eagle 关节角度必须是三个有限数字。');
+  if (data.actorRotation !== undefined && !triple(data.actorRotation)) {
+    throw new Error('Eagle 整体旋转角度必须是三个有限数字。');
+  }
   if (data.camera !== undefined && (!record(data.camera) ||
     ['position', 'target'].some(key => data.camera[key] !== undefined && !triple(data.camera[key])))) {
     throw new Error('Eagle 相机位置和目标必须是三个有限数字。');
@@ -247,6 +250,17 @@ export function parsePose(input) {
   if (Array.isArray(data)) data = data[0];
   if (!record(data)) throw new Error('姿态 JSON 没有找到可读的人体数据。');
   if (data.schema === 'eagle-pose') return nativeState(data);
+  if (data.schema === 'eagle-lighting') {
+    if (data.version !== 1 || !Array.isArray(data.lights)) throw new Error('光照数据格式无效。');
+    const slots = {};
+    for (const light of data.lights) {
+      if (!['key', 'fill', 'rim'].includes(light?.id) || !triple(light.position)) continue;
+      const { position, target, targetPosition, enabled, color, intensity } = light;
+      slots[light.id] = { position, target, targetPosition, enabled, color, intensity, poleAzimuth: light.poleAzimuth ?? light.azimuth };
+    }
+    if (!Object.keys(slots).length) throw new Error('光照文件中没有可用的灯位。');
+    return { kind: 'lighting', lighting: { ambient: data.ambient, slots } };
+  }
 
   const person = record(data.people?.[0]) ? data.people[0] : data;
   const axes = coordinateSpace(person) ?? coordinateSpace(data);
@@ -264,6 +278,67 @@ export function parsePose(input) {
   if (record(person.keypoints_3d)) return namedPoints(person.keypoints_3d, axisConvention(axes, cameraAxes));
   if (Array.isArray(person.pose_keypoints_2d)) return openPose(person);
   throw new Error('未识别出姿态。请提供 Eagle、SAM 3D Body 或 OpenPose COCO18 JSON。');
+}
+
+function shotCaption(camera, rig) {
+  const parts = [];
+  const { focalLength, fov, roll, elevation, azimuth, fisheye, depthOfField, aperture, focusDistance } = camera;
+  const decimal = value => Number(value.toFixed(1));
+  if (Number.isFinite(azimuth)) parts.push(`相机方位角 ${decimal(azimuth)}°`);
+  if (Number.isFinite(elevation)) {
+    const view = elevation > 5 ? '俯拍' : elevation < -5 ? '仰拍' : '平视';
+    parts.push(`${view}（高度角 ${decimal(elevation)}°）`);
+  }
+  const lens = fisheye > 0 ? '鱼眼镜头' : '镜头';
+  if (Number.isFinite(focalLength)) parts.push(`${decimal(focalLength)} mm ${lens}`);
+  else if (Number.isFinite(fov)) parts.push(`垂直视角 ${decimal(fov)}°`);
+  if (Number.isFinite(roll) && Math.abs(roll) >= .05) parts.push(`荷兰角 ${decimal(roll)}°`);
+  if (depthOfField && Number.isFinite(aperture)) {
+    parts.push(`光圈 f/${decimal(aperture)}`);
+    if (Number.isFinite(focusDistance)) parts.push(`对焦距离 ${Number(focusDistance.toFixed(2))} m`);
+  }
+  const lights = rig?.lights?.filter(light => light.enabled && light.intensity > 0) || [];
+  const light = lights.find(item => item.id === 'key') || lights[0];
+  if (light && Number.isFinite(light.azimuth) && Number.isFinite(light.elevation)) {
+    const name = { key: '主光', fill: '补光', rim: '轮廓光' }[light.id] || '光源';
+    parts.push(`${name}方位角 ${decimal(light.azimuth)}°、高度角 ${decimal(light.elevation)}°`);
+  }
+  return parts.join('，');
+}
+
+// MOSS consumes the Director's centered, enclosing YXYX pixels. The editable
+// eagle-layout retains fractional XYXY pixels relative to the output's top left.
+export function poseLayouts(state) {
+  const [width, height] = state.image_size;
+  const { camera = {}, light_rig: rig, actor_bbox: box } = state;
+  const items = [], centered = [];
+  if (Array.isArray(box) && box.length === 4 && box.every(Number.isFinite)) {
+    const bbox = box.map((n, i) => Number(Math.max(0, Math.min(i % 2 ? height : width, n)).toFixed(9)));
+    const [left, top, right, bottom] = bbox;
+    if (right > left && bottom > top) {
+      const x = Math.floor(width / 2), y = Math.floor(height / 2);
+      const item = state.modelRigless ? { label: 'object', caption: '模型主体' } : { label: 'character', caption: '人物' };
+      items.push({ ...item, bbox });
+      centered.push({ ...item, bbox: [Math.floor(top) - y, Math.floor(left) - x,
+        Math.ceil(bottom) - y, Math.ceil(right) - x] });
+    }
+  }
+  const caption = [items[0]?.caption || '空镜头', shotCaption(camera, rig)].filter(Boolean).join('，');
+  const summary = { caption, canvas: 'single' };
+  const { azimuth, elevation, roll, distance, projection } = camera;
+  return {
+    moss: { summary, items: centered, bbox_coord_space: 'abs_centralized', bbox_format: 'yxyx' },
+    universal: {
+      schema: 'eagle-layout', version: 1, width, height, bbox_coord_space: 'abs', bbox_format: 'xyxy',
+      summary, prefix: '', suffix: '', items,
+      camera, light_rig: rig,
+      view: { azimuth, elevation, roll, distance, projection, axes: state.axes,
+        units: { angles: 'degrees', distance: 'm', focalLength: 'mm', sensorHeight: 'mm', focusDistance: 'm' } },
+      actor: { model: state.model, position: state.position, rotation: state.actorRotation,
+        rotation_order: state.rotation_order, joints_3d: state.joints_3d || {},
+        pose_keypoints_2d: state.openpose?.people?.[0]?.pose_keypoints_2d || [] },
+    },
+  };
 }
 
 const zipText = new TextEncoder();

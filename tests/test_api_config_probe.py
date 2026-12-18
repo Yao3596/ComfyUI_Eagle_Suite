@@ -37,6 +37,45 @@ class APIConfigProbeTests(unittest.TestCase):
         loader._request_remote_models("http://127.0.0.1:11434/v1", "", mock.Mock(), get)
         self.assertEqual(get.call_args.kwargs["headers"], {})
 
+    def test_normalization_preserves_provider_paths(self):
+        cases = {
+            "https://api.example/": "https://api.example/v1",
+            "https://api.example:8443/v1beta/openai/": "https://api.example:8443/v1beta/openai",
+            "https://api.example/proxy/v2/chat/completions?api-version=preview#fragment":
+                "https://api.example/proxy/v2?api-version=preview",
+            "https://api.example/chat/completions": "https://api.example",
+            "https://api.example/openai/v1/models": "https://api.example/openai/v1",
+            "https://api.example/v1/tenant/deployment": "https://api.example/v1/tenant/deployment",
+        }
+        for supplied, expected in cases.items():
+            with self.subTest(supplied=supplied):
+                self.assertEqual(manager.normalize_url(supplied), expected)
+
+    def test_probe_appends_models_before_query(self):
+        get = mock.Mock(return_value=self.response(payload={"data": [{"id": "alpha"}]}))
+        loader._request_remote_models(
+            "https://api.example/proxy/v1beta/openai?api-version=preview#fragment",
+            "fixture-key", mock.Mock(), get,
+        )
+        self.assertEqual(
+            get.call_args.args[0],
+            "https://api.example/proxy/v1beta/openai/models?api-version=preview",
+        )
+
+    def test_unknown_profile_does_not_use_active_provider(self):
+        active = {"api_key": "", "base_url": "https://api.example/proxy/v2", "model": "alpha"}
+        profiles = {"profiles": {"alpha": active}, "active_profile": "alpha"}
+        with mock.patch.object(manager, "load_profiles", return_value=profiles), \
+             mock.patch.object(manager, "set_active_profile") as set_active:
+            config = loader.EagleAPILoader()
+            invalid = config.load_config("missing-model")
+            self.assertIn("missing-model", invalid[3][1])
+            set_active.assert_not_called()
+            self.assertEqual(
+                config.load_config("")[3],
+                ("", "https://api.example/proxy/v2", "alpha"),
+            )
+
     def test_redirect_auth_and_invalid_payload_fail_clearly(self):
         for response, message in [
             (self.response(302), "重定向"),

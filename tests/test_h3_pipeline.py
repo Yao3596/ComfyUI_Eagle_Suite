@@ -181,7 +181,7 @@ class H3ChainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "上一镜仅交付 223 帧"):
             h3_nodes._validate_plan(plan)
 
-        plan["shots"][1]["context_length"] = 209
+        plan["shots"][1]["context_length"] = 192
         self.assertIs(plan, h3_nodes._validate_plan(plan))
 
         plan["shots"][1]["context_length"] = 6
@@ -341,6 +341,32 @@ class H3ChainTests(unittest.TestCase):
             data["node_id"], data["requestId"], data["batchId"], data["sceneId"],
         ))
         self.assertIn("test model error", data["error"])
+
+    def test_director_authoring_submission_validates_with_its_internal_output(self):
+        from execution import validate_prompt
+        from nodes import NODE_CLASS_MAPPINGS
+        from eagle_suite_test_package.eagle_suite.execution_isolation import make_prompt_filter
+
+        execution_id = "775cb735-f012-4321-b753-fa8402791b88"
+        request = {"run": True, "executionId": execution_id, "requestId": "h3-scope"}
+        prompt = {
+            "7": {"class_type": "EagleH3DirectorNode", "inputs": {
+                "h3_state": "{}", "skill_request": json.dumps(request),
+            }},
+            "8": {"class_type": "EagleExecutionAnchor", "inputs": {"value": ["7", 0]}},
+        }
+        registry = {**NODE_CLASS_MAPPINGS, **PACKAGE.NODE_CLASS_MAPPINGS}
+        policy = make_prompt_filter(PACKAGE.NODE_CLASS_MAPPINGS, registry)
+        submission = policy({"prompt": prompt, "partial_execution_targets": ["7"]})
+        self.assertEqual(execution_id, submission["prompt_id"])
+        with patch.dict(NODE_CLASS_MAPPINGS, registry):
+            valid, error, targets, node_errors = asyncio.run(validate_prompt(
+                execution_id, submission["prompt"], submission["partial_execution_targets"],
+            ))
+        self.assertTrue(valid, error)
+        self.assertFalse(node_errors)
+        self.assertEqual(["__eagle_execution_0"], targets)
+        self.assertNotIn("8", submission["prompt"])
 
     def test_start_node_outputs_dimensions(self):
         plan = _sample_plan()
@@ -749,6 +775,21 @@ class H3ChainTests(unittest.TestCase):
         self.assertNotIn("expand", stopped)
         self.assertTrue(stopped["result"][2])
         self.assertTrue(stopped["result"][6])
+
+    def test_native_ref2va_accepts_three_second_delivery(self):
+        project = {"mode": "r2v", "fps": 24, "width": 1024, "height": 1024,
+                   "mediaRefs": [{"type": "image", "filename": "subject.png"}]}
+        scene = {"id": 1, "defaultSeconds": 3, "preamble": "<Picture 1> waves.", "shots": []}
+        plan = compile_h3_params(project, [scene])
+
+        started = EagleH3NativeLoopStartNode().execute(plan, output_dir=str(self.tmpdir))
+        shot = started["result"][1]["plan"]["shots"][0]
+        self.assertEqual((72, 73, 1), (shot["delivered_frames"], shot["raw_frames"], shot["tail_trim_frames"]))
+        self.assertTrue(any("[H3-W204]" in entry for entry in plan["preflight"]["warnings"]))
+
+        overlong = compile_h3_params(project, [{**scene, "defaultSeconds": 16}])
+        with self.assertRaisesRegex(ValueError, "H3-E006"):
+            EagleH3NativeLoopStartNode().execute(overlong, output_dir=str(self.tmpdir))
 
     def test_plan_preflight_reports_invalid_reference_tag(self):
         project = {
@@ -1421,7 +1462,7 @@ class H3ChainTests(unittest.TestCase):
         })
         state["previous_frames"] = torch.zeros((39, 16, 16, 3))
         state["previous_latent"] = {"samples": [
-            torch.ones((1, 16, 4, 2, 2)),
+            torch.ones((1, 24, 12, 120, 67)),
             torch.ones((1, 32, 2, 65)),
         ]}
 
@@ -2053,7 +2094,12 @@ class H3ChainTests(unittest.TestCase):
         manifest_node_result = h3_nodes.EagleH3LoadManifestNode().execute(
             "", base_dir=state["base_dir"]
         )
-        self.assertEqual(2, len(manifest_node_result))
+        run_state, summary, manifest = manifest_node_result
+        self.assertIsInstance(summary, str)
+        self.assertEqual(loaded["shots"], run_state["shots"])
+        self.assertEqual(run_state["shots"], manifest["shots"])
+        self.assertIsNot(run_state, manifest)
+        self.assertNotIn("previous_frames", manifest)
 
     def test_manifest_omits_runtime_frame_and_latent_tensors(self):
         state = self._init_state(_sample_plan())
@@ -2416,7 +2462,7 @@ class H3ChainTests(unittest.TestCase):
         self.assertEqual("clip_count", EagleH3NativeLoopStartNode.RETURN_NAMES[-1])
         review_inputs = EagleH3CheckpointReviewNode.INPUT_TYPES()
         self.assertIn("state", review_inputs["required"])
-        self.assertEqual("VIDEO", review_inputs["optional"]["video"][0])
+        self.assertEqual({"VIDEO", "IMAGE"}, set(review_inputs["optional"]["video"][0].split(",")))
         self.assertEqual("IMAGE", review_inputs["optional"]["images"][0])
         self.assertEqual("IMAGE", review_inputs["optional"]["images_with_overlap"][0])
         self.assertEqual("VIDEO", EagleH3CheckpointReviewNode.RETURN_TYPES[0])

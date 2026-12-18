@@ -216,3 +216,71 @@ export function drawOpenPose(context, landmarks, width, height) {
   }
   dots(landmarks.face, 1.45, () => '#f5f5f5');
 }
+
+// Use soft, consistent shading near the subject. Isolated hard edges, flat
+// backgrounds, transparency and opposing gradients provide little evidence.
+function gradientLight({ width, height, data }, camera) {
+  const span = Math.min(width, height);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || span < 16 || data.length !== width * height * 4) return null;
+  const luma = new Float32Array(width * height);
+  for (let i = 0, p = 0; i < luma.length; ++i, p += 4) {
+    luma[i] = data[p + 3] < 220 ? NaN : (.2126 * data[p] + .7152 * data[p + 1] + .0722 * data[p + 2]) / 255;
+  }
+  const d = Math.max(1, Math.round(span / 28));
+  const slope = (a, b) => a * b > 0 ? Math.sign(a) * Math.min(Math.abs(a), Math.abs(b), .06) : 0;
+  let x = 0, y = 0, support = 0, mass = 0, contrast = 0;
+  for (let row = d; row < height - d; ++row) {
+    for (let col = d; col < width - d; ++col) {
+      const i = row * width + col;
+      const value = luma[i];
+      const dx = slope(value - luma[i - d], luma[i + d] - value);
+      const dy = slope(value - luma[i + d * width], luma[i - d * width] - value);
+      const weight = Math.exp(-12 * (((col + .5) / width - .5) ** 2 + ((row + .5) / height - .5) ** 2));
+      mass += weight;
+      if (!dx && !dy) continue;
+      support += weight;
+      contrast += weight * Math.hypot(dx, dy);
+      x += weight * dx;
+      y += weight * dy;
+    }
+  }
+  if (support < mass * .08) return null;
+  const norm = Math.hypot(x, y);
+  const confidence = Math.min(1, norm / contrast) * Math.min(1, norm * span / (mass * d * .32));
+  if (confidence < .28) return null;
+
+  // A single image cannot resolve light depth. Assume 45° from the lens,
+  // and rotate from image space (+right, +up, +toward lens) into the scene.
+  const direction = [x / norm * Math.SQRT1_2, y / norm * Math.SQRT1_2, Math.SQRT1_2];
+  const [right, up, toward] = direction;
+  const [cx, cy, cz] = (camera?.position ?? [0, 0, 1]).map((v, i) => v - (camera?.target?.[i] ?? 0));
+  const yaw = Math.atan2(cx, cz), pitch = Math.atan2(cy, Math.hypot(cx, cz));
+  const depth = toward * Math.cos(pitch) - up * Math.sin(pitch);
+  const wx = right * Math.cos(yaw) + depth * Math.sin(yaw);
+  const wz = depth * Math.cos(yaw) - right * Math.sin(yaw);
+  const wy = up * Math.cos(pitch) + toward * Math.sin(pitch);
+  const azimuth = Math.atan2(wx, wz) * 180 / Math.PI;
+  const elevation = Math.atan2(wy, Math.hypot(wx, wz)) * 180 / Math.PI;
+  return { direction, azimuth, elevation, confidence };
+}
+
+export async function estimateReferenceLight(image, camera) {
+  let bitmap;
+  try {
+    if (image?.data) return gradientLight(image, camera);
+    const input = image instanceof Blob ? (bitmap = await createImageBitmap(image)) : image;
+    const width = input.naturalWidth || input.width, height = input.naturalHeight || input.height;
+    const scale = Math.min(1, 128 / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    const context = canvas.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(input, 0, 0, canvas.width, canvas.height);
+    return gradientLight(context.getImageData(0, 0, canvas.width, canvas.height), camera);
+  } catch {
+    return null;
+  } finally {
+    bitmap?.close();
+  }
+}

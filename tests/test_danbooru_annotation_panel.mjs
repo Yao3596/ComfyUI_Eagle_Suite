@@ -59,7 +59,7 @@ await button('开始后台连续补全').props.onClick();await settle();
 assert.equal(queues,0,'old backend without background capability must not receive native action');
 assert.match(text(render()),/后台接口尚未加载/);
 data.background=null;await button('刷新状态').props.onClick();await settle();
-input('翻译单批').props.onInput({target:{value:'35'}});input('翻译单批').props.onChange();
+input('单次请求上限').props.onInput({target:{value:'35'}});input('单次请求上限').props.onChange();
 assert.equal(JSON.parse(widget.value).library_enrichment_batch,35);
 assert.equal(JSON.parse(widget.value).library_background_auto_approve,true,'ignore the legacy manual-review preference');
 assert.equal(queues,0,'preference changes cannot submit a model request');
