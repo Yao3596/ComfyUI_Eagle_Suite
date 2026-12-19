@@ -2,7 +2,7 @@ import { createPoseScene, poseKey, focalFromFov, fovFromFocal, defaultBody, GROU
 import { makePoseZip, parsePose, POSE_IMAGE_SIZE_RANGE, shotFileStem } from './pose-format.js';
 import { ACTION_PRESETS, canUseAction, chestMotionAt } from './pose-actions.js';
 import { estimateReferenceLight } from './pose-landmarks.js';
-import { sampleVideoPose } from './pose-video.js';
+import { sampleVideoPose, sampleImageBatch } from './pose-video.js';
 import { POWER_BODY_PRESETS, POWER_MODEL_ID } from './modular-body.js';
 
 const byId = id => document.getElementById(id);
@@ -1091,7 +1091,7 @@ function updateHistory() {
 }
 
 function saveLocalPose() {
-  if (!scene || batchExporting || motion) return;
+  if (!scene || batchExporting || motion || videoRequest?.solving) return;
   const draft = { schema: 'eagle-pose', version: 1, ...scene.getState() };
   if (embed) {
     if (embedReady) window.frameElement?.dispatchEvent(new CustomEvent('eagle-pose:draft', { detail: draft }));
@@ -1372,10 +1372,12 @@ async function applyParsed(parsed, revision = parsed.kind === 'eagle' ? beginPos
 }
 
 function updateDetect() {
-  const busy = Boolean(detectRequest || videoRequest || pendingReferenceId);
+  const busy = Boolean(detectRequest || videoRequest || pendingReferenceId || batchExporting);
   const modelAvailable = modelStatus[referenceModel.value]?.available;
   actionButton('detect').disabled = !modelAvailable || !detectionImage || busy;
-  actionButton('detect-connected').disabled = !embedReady || !hasConnectedReference || !modelAvailable || busy;
+  actionButton('detect-connected').disabled = !embedReady || !hasConnectedReference || (busy && !pendingReferenceId);
+  actionButton('detect-connected').textContent = pendingReferenceId ? '取消读取' : '读取连线图像 / 视频';
+  actionButton('open-mocap').disabled = busy;
   actionButton('pick-image').disabled = busy;
   referenceModel.disabled = busy;
   byId('estimate-light').disabled = busy;
@@ -1393,7 +1395,9 @@ async function checkModels() {
   try {
     const response = await fetch('./api/models/status', { cache: 'no-store' });
     if (!response.ok) throw new Error('无法连接姿势估计服务。');
-    modelStatus = (await response.json()).models || {};
+    const data = await response.json();
+    modelStatus = data.models || {};
+    showInventory(data);
     if (!modelStatus[referenceModel.value]?.available) {
       const available = Object.keys(modelStatus).find(model => modelStatus[model]?.available);
       if (available) referenceModel.value = available;
@@ -1496,6 +1500,8 @@ function bindImageDrop(target, { reserve, isCurrent, accept, reportError }) {
     if (target === viewport) {
       const fbx = [...event.dataTransfer.files].find(file => /\.fbx$/i.test(file.name));
       if (fbx) { void importFbx(fbx); return; }
+      const source = [...event.dataTransfer.files].find(file => motionFileKind(file));
+      if (source) { openMocap(source); return; }
     }
     const revision = reserve();
     if (!revision) return;
@@ -1523,14 +1529,29 @@ async function detectDroppedImage(file, revision) {
 
 function detectConnected() {
   if (actionButton('detect-connected').disabled) return;
+  if (pendingReferenceId) {
+    window.parent.postMessage({ type:'eagle-pose:cancel-reference', id:pendingReferenceId }, location.origin);
+    pendingReferenceId = null;
+    detectionImageRevision++;
+    referenceStatus.textContent = '已取消读取。';
+    updateDetect();
+    return;
+  }
   pendingReferenceId = ++detectionImageRevision;
-  referenceStatus.textContent = '正在读取连线图像…';
+  referenceStatus.textContent = '正在读取连线图像或视频…';
   updateDetect();
   window.parent.postMessage({ type: 'eagle-pose:read-reference', id: pendingReferenceId }, location.origin);
 }
 
-async function receiveConnectedReference({ id, blob, name, error }) {
+async function receiveConnectedReference({ id, blob, frames, fps, name, error }) {
   if (!pendingReferenceId || id !== pendingReferenceId) return;
+  if (id === detectionImageRevision && (Array.isArray(frames) || (blob instanceof Blob && blob.type.startsWith('video/')))) {
+    pendingReferenceId = null;
+    updateDetect();
+    referenceStatus.textContent = name || '已读取连线动作。';
+    openMocap(frames ? { frames, fps, name: name || '图像序列' } : new File([blob], name || 'reference.mp4', {type:blob.type}));
+    return;
+  }
   if (id !== detectionImageRevision || !(blob instanceof Blob) || !blob.size) {
     pendingReferenceId = null;
     if (id === detectionImageRevision) referenceStatus.textContent = error || '无法读取连线图像。';
@@ -1541,7 +1562,10 @@ async function receiveConnectedReference({ id, blob, name, error }) {
   if (pendingReferenceId !== id) return;
   pendingReferenceId = null;
   updateDetect();
-  if (accepted && id === detectionImageRevision) await detect();
+  if (accepted && id === detectionImageRevision) {
+    if (modelStatus[referenceModel.value]?.available) await detect();
+    else referenceStatus.textContent = '已读取图片，请先配置识别模型。';
+  }
 }
 
 async function detect() {
@@ -1750,7 +1774,7 @@ function openLibrary() {
 }
 
 function motionState() {
-  const { angles, jointOffsets, position, actorRotation, fingerRotations, poseSource } = scene.getState();
+  const { angles, jointOffsets, position, actorRotation, fingerRotations, poseSource } = scene.getState(false);
   const upper = scene.getJointPosition('shoulderCenter');
   const lower = scene.getJointPosition('chest');
   const chestMotion = scene.chestTracks() ?? [1, 2].map(axis => .75 * upper[axis] + .25 * lower[axis]);
@@ -1785,67 +1809,326 @@ function chooseBuiltin(id) {
   libraryDialog.close();
 }
 
+// Older running ComfyUI servers still have the previous static allow-list.
+// Load these modules only when requested so the existing pose editor stays usable.
+function moduleUnavailable() {
+  throw new Error('未能加载动作模块，请重启 ComfyUI 并刷新工作台。');
+}
+const loadMocap = () => import('./pose-mocap.js').catch(moduleUnavailable);
+const mocapDialog = byId('mocap-dialog');
+const sequenceDialog = byId('sequence-dialog');
+const replaceDialog = byId('replace-dialog');
+const motionModel = byId('motion-model');
+const motionStatus = byId('motion-status');
+let externalModel = {};
+let sequenceRequest;
+
+// A workflow reload must wait for any in-flight pose restoration to finish.
+function cancellableJob() {
+  const controller = new AbortController();
+  controller.done = new Promise(resolve => { controller.finish = resolve; });
+  return controller;
+}
+
+function showInventory(data) {
+  externalModel = data.exmr || {};
+  byId('motion-exmr').textContent = externalModel.detail || '';
+  const list = byId('motion-files');
+  list.replaceChildren();
+  for (const [group, title] of Object.entries({image:'图片与视频逐帧识别', exmr:'ExMR 独立环境', rgbmocap:'RGBMocap 可选文件'})) {
+    const files = (data.inventory || []).filter(item => item.group === group);
+    if (!files.length) continue;
+    const heading = document.createElement('h4');
+    heading.textContent = title;
+    list.append(heading);
+    for (const file of files) {
+      const row = document.createElement('p');
+      row.textContent = (file.available ? '✓ ' : '缺少 · ') + file.label;
+      row.title = file.detail || '';
+      const path = document.createElement('code');
+      path.textContent = file.path;
+      row.append(path);
+      list.append(row);
+    }
+  }
+}
+
+function motionFileKind(file) {
+  if (file?.frames) return 'batch';
+  if (/\.npz$/i.test(file?.name)) return 'npz';
+  if (/\.json$/i.test(file?.name)) return 'json';
+  if (file?.type?.startsWith('video/') || /\.(mp4|m4v|webm|mov|mkv|avi)$/i.test(file?.name)) return 'video';
+  return '';
+}
+
 function updateVideoControls() {
-  const button = actionButton('load-motion');
-  if (!button) return;
-  button.disabled = !videoFile || Boolean(videoRequest || detectRequest) || !modelStatus.wholebody?.available;
+  const kind = motionFileKind(videoFile);
+  const batch = kind === 'batch';
+  const imported = kind === 'npz' || kind === 'json';
+  const busy = Boolean(videoRequest || detectRequest || pendingReferenceId || batchExporting);
+  for (const option of motionModel.options) {
+    option.disabled = option.value === 'exmr' ? batch || !externalModel.available : !modelStatus[option.value]?.available;
+  }
+  if (motionModel.selectedOptions[0]?.disabled) {
+    motionModel.value = [...motionModel.options].find(option => !option.disabled)?.value || 'mediapipe';
+  }
+  const exmr = motionModel.value === 'exmr';
+  const unavailable = motionModel.selectedOptions[0]?.disabled;
+  byId('motion-options').disabled = busy;
+  byId('motion-sampling').hidden = imported;
+  byId('motion-source-fps').parentElement.hidden = !batch;
+  byId('motion-fps').parentElement.hidden = exmr;
+  byId('motion-hint').textContent = unavailable ? '未找到识别模型。可直接导入带关节点的 NPZ 或动作 JSON。'
+    : batch ? '请核对图像序列原始帧率。只按时间采样，不重复补帧。'
+    : exmr ? '独立环境处理所选片段，使用模型原始帧率。视频最大 256 MiB。'
+    : '单人动作，每次最多 60 秒、480 个采样帧。未识别的帧由相邻姿势过渡。';
+  actionButton('load-motion').disabled = !kind || busy || (!imported && unavailable);
+  actionButton('load-motion').textContent = imported ? '导入动作' : '提取动作';
   actionButton('cancel-motion').disabled = !videoRequest;
-  actionButton('pick-motion').disabled = Boolean(videoRequest);
+  actionButton('close-mocap').disabled = Boolean(videoRequest);
+  actionButton('pick-motion').disabled = busy;
+}
+
+function openMocap(file) {
+  if (videoRequest || detectRequest || pendingReferenceId || batchExporting || applying || (embed && !embedReady)) return;
+  pauseKeys();
+  pauseMotion();
+  if (libraryDialog.open) libraryDialog.close();
+  if (file) {
+    if (!motionFileKind(file)) throw new Error('请选择视频、NPZ 或动作 JSON。');
+    videoFile = file;
+    byId('motion-name').textContent = file.name;
+    byId('motion-start').value = '0';
+    if (file.frames) byId('motion-source-fps').value = file.fps || 24;
+  }
+  const existing = scene.getClip().keys.length;
+  motionStatus.textContent = existing ? '已保留 ' + existing + ' 个 K 帧。处理完成后先预览，可手动替换。' : '';
+  updateVideoControls();
+  if (!mocapDialog.open) mocapDialog.showModal();
+}
+
+function motionProgress(prefix) {
+  return ({ completed, total, failed }) => {
+    const progress = byId('motion-progress');
+    progress.max = total;
+    progress.value = completed;
+    motionStatus.textContent = prefix + ' ' + completed + '/' + total + ' 帧' + (failed ? ' · 漏检 ' + failed : '');
+  };
+}
+
+async function motionPost(path, body, signal) {
+  const response = await fetch('./api/' + path, { method: 'POST', signal, body,
+    headers: { 'Content-Type': body.type || 'application/octet-stream' } });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(data?.detail || data?.error || '动作服务未响应，请检查节点服务。');
+  return data;
+}
+
+async function readMotion(file, signal) {
+  const kind = motionFileKind(file);
+  const model = motionModel.value;
+  const fps = byId('motion-fps').valueAsNumber, start = byId('motion-start').valueAsNumber;
+  const duration = byId('motion-duration').valueAsNumber;
+  if (kind === 'json') {
+    if (file.size > 64 * 1024 * 1024) throw new Error('动作 JSON 超过 64 MiB，请先截取片段。');
+    return JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+  }
+  if (kind === 'npz') {
+    if (file.size > 32 * 1024 * 1024) throw new Error('NPZ 超过 32 MiB，请先截取片段。');
+    return motionPost('motion/npz', file, signal);
+  }
+  if (!Number.isFinite(start) || start < 0 || !Number.isFinite(duration) || duration < .1 || duration > 60) {
+    throw new Error('起点需大于等于 0，片段时长需在 0.1–60 秒之间。');
+  }
+  if (model === 'exmr') {
+    if (file.size > 256 * 1024 * 1024) throw new Error('ExMR 视频最大为 256 MiB。');
+    const suffix = file.name.match(/\.[a-z0-9]+$/i)?.[0].toLowerCase() || '.mp4';
+    return motionPost('motion/exmr?' + new URLSearchParams({suffix, start, duration}), file, signal);
+  }
+  const sourceFps = byId('motion-source-fps').valueAsNumber;
+  const options = { fps, sourceFps, start, duration, signal, extended: true, onProgress: motionProgress('识别'),
+    async detect(blob) {
+      const result = await motionPost('models/' + encodeURIComponent(model) + '/detect', blob, signal);
+      if (!result.pose) throw new Error('没有识别到人体。');
+      return result.pose;
+    },
+  };
+  const sampled = kind === 'batch' ? await sampleImageBatch(file.frames, options) : await sampleVideoPose(file, options);
+  return { ...sampled, schema: 'eagle-motion', version: 1, fps: kind === 'batch' ? Math.min(fps, sourceFps) : fps };
 }
 
 async function loadVideoMotion() {
-  if (!videoFile || videoRequest || detectRequest || !modelStatus.wholebody?.available) return;
-  const clip = videoFile;
-  const request = new AbortController();
-  videoRequest = request;
+  if (actionButton('load-motion').disabled || videoRequest) return;
+  const request = videoRequest = cancellableJob();
+  const signal = request.signal;
+  const progress = byId('motion-progress');
+  const file = videoFile;
+  motionStatus.textContent = '正在读取动作…';
+  progress.removeAttribute('value');
+  progress.hidden = false;
   updateDetect();
-  const status = byId('motion-status');
-  status.textContent = '正在读取本机视频…';
   try {
-    const parsed = await sampleVideoPose(clip, {
-      fps: byId('motion-fps').valueAsNumber, start: byId('motion-start').valueAsNumber,
-      duration: byId('motion-duration').valueAsNumber, signal: request.signal,
-      async detect(blob, { signal }) {
-        const response = await fetch('./api/models/wholebody/detect', { method: 'POST', body: blob, signal,
-          headers: { 'Content-Type': blob.type } });
-        const result = await response.json();
-        if (!response.ok || !result.pose) throw new Error(result.error || '这一帧没有得到人体姿势。');
-        return result.pose;
-      },
-      onProgress({ completed, total, failed }) { status.textContent = `已处理 ${completed}/${total} 帧${failed ? ` · 漏检 ${failed} 帧` : ''}`; },
-    });
-    request.signal.throwIfAborted();
-    endEdit();
-    const original = scene.getState();
-    const frames = [];
-    try {
-      scene.setState({ footLocks: {}, poseSource: null });
-      for (const { time, pose } of parsed.frames) {
-        try {
-          const frame = parsePose(pose);
-          scene.applyTargets(frame.points, { fitAnatomy: true, space: frame.space, detail: frame.detail });
-          frames.push({ time, ...motionState(), poseSource: { model: 'wholebody', keypoints: pose } });
-        } catch { /* A frame with unusable body joints is skipped; nearby frames still interpolate. */ }
+    const { retargetMotion } = await loadMocap();
+    signal.throwIfAborted();
+    const data = await readMotion(file, signal);
+    signal.throwIfAborted();
+    if (data?.schema === 'eagle-pose') {
+      // ZIP exports contain complete snapshots, including the original camera and model.
+      const parsed = parsePose(data);
+      const track = parsed.state.keyframes?.[parsed.state.model];
+      if (!track?.keys?.length) throw new Error('这份文件没有 K 帧，请用顶部「导入姿势」打开。');
+      if (scene.getClip().keys.length) throw new Error('当前时间轴已有 K 帧。请先保存，再用顶部「导入姿势」恢复完整镜头。');
+      if (motion) stopMotion(false);
+      if (parsed.state.model) await ensureSavedModel(parsed.state);
+      signal.throwIfAborted();
+      timelineOpen = true;
+      const outcome = await applyParsed(parsed);
+      if (outcome) {
+        mocapDialog.close();
+        notify('已恢复动作、镜头和灯光。');
       }
-    } finally { scene.setState(original); }
-    if (frames.length < 2) throw new Error(parsed.failed[0]?.message || '至少需要两帧可用的人体姿势。');
-    const failed = parsed.failed.length + parsed.frames.length - frames.length;
-    status.textContent = `${frames.length} 帧 · ${parsed.duration.toFixed(1)} 秒${failed ? ` · 已跳过 ${failed} 帧` : ''}`;
+      return;
+    }
+    if (data?.schema !== 'eagle-motion' || data.version !== 1 || !Array.isArray(data.frames)
+        || data.frames.length > 3600 || !(Number.isFinite(data.fps) && data.fps > 0 && data.fps <= 60)) {
+      throw new Error('请选择 eagle-motion v1 动作，最多 3600 帧、60 fps。');
+    }
+    const targets = [];
+    for (const frame of data.frames) {
+      if (!Number.isFinite(frame?.time) || frame.time < 0 || frame.time > 60) throw new Error('动作时间必须在 0 到 60 秒之间。');
+      try {
+        const parsed = parsePose(frame.pose);
+        if (parsed.kind === 'targets' && parsed.points.pelvis) targets.push({ time:frame.time, ...parsed });
+      } catch { /* Count unusable samples below. */ }
+    }
+    if (targets.length < 2) throw new Error(data.failed?.[0]?.message || '至少需要两帧包含骨盆与身体关节的姿势。');
+    const offset = targets[0].time;
+    for (const frame of targets) frame.time -= offset;
     if (motion) stopMotion(false);
-    showMotion(clip.name, parsed.duration, frames);
-    libraryDialog.close();
+    endEdit();
+    request.solving = true;
+    const frames = await retargetMotion(scene, targets, { signal, onProgress:motionProgress('重定向'),
+      smoothing:byId('motion-smooth').valueAsNumber / 100, footContact:byId('motion-foot').checked });
+    signal.throwIfAborted();
+    request.solving = false;
+    const skipped = (data.failed?.length || 0) + data.frames.length - frames.length;
+    const result = frames.length + ' 帧 · ' + frames.at(-1).time.toFixed(2) + ' 秒' + (skipped ? ' · 已跳过 ' + skipped + ' 帧' : '');
+    motionStatus.textContent = referenceStatus.textContent = result;
+    showMotion(file.name, frames.at(-1).time, frames);
+    motion.fps = data.fps;
+    motion.tolerance = Number(byId('motion-tolerance').value);
+    mocapDialog.close();
+    if (byId('motion-auto').checked && !scene.getClip().keys.length) await bakeMotion();
+    else notify(result + ' · 可预览或写入 K 帧');
   } catch (error) {
-    status.textContent = request.signal.aborted ? '已取消视频识别。' : error.message;
+    motionStatus.textContent = signal.aborted ? '已取消处理。' : error.message;
+    if (!mocapDialog.open) notify(motionStatus.textContent);
   } finally {
     videoRequest = null;
+    request.finish();
+    progress.hidden = true;
     updateDetect();
+  }
+}
+
+async function bakeMotion(replace = false) {
+  if (!motion) return;
+  pauseMotion();
+  const count = scene.getClip().keys.length;
+  if (count && !replace) {
+    byId('replace-info').textContent = '写入新动作会替换已有的 ' + count + ' 个 K 帧，其他角色的时间轴保持不变。';
+    replaceDialog.showModal();
+    return;
+  }
+  const preview = motion;
+  const { motionClip } = await loadMocap();
+  if (motion !== preview) return;
+  const { original, frames, fps } = motion;
+  const rate = Math.max(1, Math.min(60, Math.round(fps || 12)));
+  const next = motionClip(original.model, frames, rate, motion.tolerance ?? 1, original);
+  if (JSON.stringify({ ...original.keyframes, [original.model]:next }).length > 2500000) {
+    throw new Error('动作过大，请在动作捕捉中调高 K 帧精简强度或缩短片段后重试。');
+  }
+  stopMotion(false);
+  timelineOpen = true;
+  edit(() => { scene.replaceClip(next); scene.seekClip(0); });
+  notify('已写入 ' + next.keys.length + ' 个 K 帧 · ' + next.fps + ' fps');
+}
+
+function sequenceInfo() {
+  const step = byId('sequence-step').valueAsNumber;
+  const count = Math.floor(Math.round(clip.duration * clip.fps) / step) + 1;
+  const valid = Number.isInteger(step) && step > 0 && count >= 2 && count <= 600;
+  byId('sequence-status').textContent = valid ? count + ' 张 / 组 · ' + Number((clip.fps / step).toFixed(3)) + ' fps'
+    : '请调整采样间隔，每组可导出 2 至 600 张。';
+  actionButton('save-sequence').disabled = !valid || batchExporting;
+}
+
+function openSequence() {
+  if (motion || batchExporting || applying || clip.keys.length < 2) return;
+  pauseKeys();
+  endEdit();
+  const end = Math.round(clip.duration * clip.fps);
+  byId('sequence-step').max = end;
+  byId('sequence-step').value = Math.ceil(end / 599);
+  sequenceInfo();
+  sequenceDialog.showModal();
+}
+
+async function saveSequence() {
+  if (batchExporting || actionButton('save-sequence').disabled) return;
+  const request = sequenceRequest = cancellableJob();
+  const status = byId('sequence-status'), progress = byId('sequence-progress');
+  function busy(value) {
+    batchExporting = value;
+    byId('sequence-mode').disabled = byId('sequence-step').disabled = value;
+    actionButton('close-sequence').disabled = actionButton('save-sequence').disabled = value;
+    actionButton('cancel-sequence').disabled = !value;
+    progress.hidden = !value;
+    updateDetect();
+  }
+  busy(true);
+  progress.value = 0;
+  try {
+    const { exportPoseSequence } = await import('./pose-sequence.js').catch(moduleUnavailable);
+    const zip = await exportPoseSequence(scene, {
+      signal: request.signal, mode:byId('sequence-mode').value, step:byId('sequence-step').valueAsNumber,
+      onProgress({completed, total}) {
+        progress.max = total;
+        progress.value = completed;
+        status.textContent = completed === total ? '正在打包…' : '已渲染 ' + completed + ' / ' + total;
+      },
+    });
+    request.signal.throwIfAborted();
+    downloadBlob(zip, 'eagle-pose-sequence.zip');
+    sequenceDialog.close();
+    notify('已导出动作序列。');
+  } catch (error) {
+    status.textContent = request.signal.aborted ? '已取消导出。' : error.message;
+  } finally {
+    sequenceRequest = null;
+    request.finish();
+    busy(false);
+    updateStageSettings();
+    updateSelection();
+  }
+}
+
+function bindMotionDialogs() {
+  motionModel.addEventListener('change', updateVideoControls);
+  byId('motion-smooth').addEventListener('input', event => { byId('motion-smooth-value').value = event.target.value + '%'; });
+  byId('sequence-step').addEventListener('input', sequenceInfo);
+  for (const [dialog, request] of [[mocapDialog, () => videoRequest], [sequenceDialog, () => sequenceRequest]]) {
+    dialog.addEventListener('cancel', event => {
+      if (request()) { event.preventDefault(); request().abort(); }
+    });
   }
 }
 
 function displayKeyFrame(frame) {
   clip.frame = frame;
   const exact = clip.keys.findIndex(key => key.frame === frame);
-  const last = clip.duration * clip.fps;
+  const last = Math.round(clip.duration * clip.fps);
   byId('key-frame').value = byId('key-scrub').value = frame;
   byId('key-time').textContent = '/ ' + last + ' · ' + (frame / clip.fps).toFixed(2) + ' s';
   byId('key-prev').disabled = !clip.keys.length || frame <= clip.keys[0].frame;
@@ -1867,16 +2150,17 @@ function refreshTimeline() {
   const count = clip.keys.length;
   toggle.textContent = count ? '◆ K 帧 · ' + count : '◇ K 帧';
   if (!visible) return;
-  byId('key-frame').max = byId('key-scrub').max = clip.duration * clip.fps;
+  byId('key-frame').max = byId('key-scrub').max = Math.round(clip.duration * clip.fps);
   byId('key-fps').value = clip.fps;
   byId('key-duration').value = clip.duration;
   byId('key-play').disabled = count < 2;
+  actionButton('export-sequence').disabled = count < 2;
   byId('key-marks').replaceChildren(...clip.keys.map(({ frame }) => {
     const marker = document.createElement('button');
     marker.type = 'button';
     marker.title = '第 ' + frame + ' 帧';
     marker.setAttribute('aria-label', marker.title);
-    marker.style.left = 100 * frame / (clip.duration * clip.fps) + '%';
+    marker.style.left = 100 * frame / (Math.round(clip.duration * clip.fps)) + '%';
     marker.addEventListener('click', () => jumpToKey(frame));
     return marker;
   }));
@@ -1895,7 +2179,7 @@ function writeKey(remove = false) {
 }
 
 function seekKey(frame) {
-  frame = Math.round(Math.min(clip.duration * clip.fps, Math.max(0, frame)));
+  frame = Math.round(Math.min(Math.round(clip.duration * clip.fps), Math.max(0, frame)));
   scene.previewInteraction();
   scene.seekClip(frame);
   displayKeyFrame(frame);
@@ -1924,7 +2208,7 @@ function playKeys() {
   endEdit();
   startEdit();
   leaveLightTool();
-  const total = clip.duration * clip.fps;
+  const total = Math.round(clip.duration * clip.fps);
   const start = clip.frame === total ? 0 : clip.frame;
   const epoch = performance.now();
   const button = byId('key-play');
@@ -1964,12 +2248,12 @@ function configureTimeline() {
   byId('key-frame').addEventListener('change', event => jumpToKey(event.target.valueAsNumber));
   for (const field of ['fps', 'duration']) {
     byId('key-' + field).addEventListener('change', event => {
-      const value = Math.round(event.target.valueAsNumber);
-      if (!Number.isFinite(value) || value < 1 || value > 60) return refreshTimeline();
+      const value = field === 'fps' ? Math.round(event.target.valueAsNumber) : event.target.valueAsNumber;
+      if (!Number.isFinite(value) || value < (field === 'fps' ? 1 : 1 / clip.fps) || value > 60) return refreshTimeline();
       const next = scene.getClip();
       const ratio = field === 'fps' ? value / next.fps : 1;
       next[field] = value;
-      const end = next.duration * next.fps;
+      const end = Math.max(1, Math.round(next.duration * next.fps));
       next.frame = Math.min(end, Math.round(next.frame * ratio));
       for (const key of next.keys) key.frame = Math.round(key.frame * ratio);
       if (next.keys.some((k, i) => k.frame > end || k.frame === next.keys[i-1]?.frame)) {
@@ -2258,7 +2542,7 @@ async function copyOutput() {
 function updateApplyButton() {
   if (!embed) return;
   const button = actionButton('apply-node');
-  button.disabled = !embedReady || applying || Boolean(modelRequest || modelSelection || detectRequest || videoRequest || motion || pendingReferenceId);
+  button.disabled = !embedReady || batchExporting || applying || Boolean(modelRequest || modelSelection || detectRequest || videoRequest || motion || pendingReferenceId);
   button.textContent = applying ? '保存中…' : '应用到节点';
 }
 
@@ -2273,7 +2557,7 @@ function setApplying(value) {
 
 async function applyToNode() {
   pauseKeys();
-  if (!embedReady || applying || modelRequest || detectRequest || videoRequest || motion || pendingReferenceId) return;
+  if (!embedReady || batchExporting || applying || modelRequest || detectRequest || videoRequest || motion || pendingReferenceId) return;
   setApplying(true);
   const revision = applyRevision;
   try {
@@ -2325,8 +2609,16 @@ function configureEmbed() {
       detectionImageName.hidden = true;
       detectionImageName.textContent = '';
       detectionImageName.removeAttribute('title');
-      videoRequest?.abort();
+      const job = videoRequest || sequenceRequest;
+      if (job) {
+        job.abort();
+        await job.done;
+        if (revision !== restoreRevision || selection !== poseSelectionRevision) return;
+      }
+      for (const dialog of [mocapDialog, sequenceDialog, replaceDialog]) if (dialog.open) dialog.close();
       if (motion) stopMotion(false);
+      videoFile = null;
+      byId('motion-name').textContent = '支持视频、RGBMocap / ExMR 的 NPZ 和 Eagle 动作 JSON';
       clearBodySliders();
       beforeEdit = null;
       undo.length = redo.length = 0;
@@ -2620,7 +2912,8 @@ function bindInputs() {
   byId('reference-file').addEventListener('change', event => {
     const file = event.target.files[0];
     event.target.value = '';
-    if (file) void chooseDetectionImage(file);
+    if (motionFileKind(file)) openMocap(file);
+    else if (file) void chooseDetectionImage(file);
   });
   const editingReferenceFile = byId('viewport-reference-file');
   byId('viewport-reference-pick').addEventListener('click', () => editingReferenceFile.click());
@@ -2661,10 +2954,12 @@ function bindInputs() {
   byId('action-category').addEventListener('change', renderLibrary);
   byId('personal-picker').addEventListener('change', () => updatePersonalControls());
   byId('motion-file').addEventListener('change', event => {
-    videoFile = event.target.files[0];
+    const file = event.target.files[0];
     event.target.value = '';
-    byId('motion-status').textContent = videoFile?.name || '';
-    updateVideoControls();
+    if (file) {
+      try { openMocap(file); }
+      catch (error) { motionStatus.textContent = error.message; }
+    }
   });
   byId('motion-time').addEventListener('input', event => {
     pauseMotion();
@@ -2673,7 +2968,13 @@ function bindInputs() {
 }
 
 function bindButtons() {
+  bindMotionDialogs();
   const actions = {
+    'open-mocap': openMocap, 'library-mocap': openMocap, 'close-mocap': () => mocapDialog.close(),
+    'bake-motion': bakeMotion, 'close-replace': () => replaceDialog.close(),
+    'confirm-replace': () => { replaceDialog.close(); return bakeMotion(true); },
+    'export-sequence': openSequence, 'close-sequence': () => sequenceDialog.close(),
+    'save-sequence': saveSequence, 'cancel-sequence': () => sequenceRequest?.abort(),
     undo: () => restore(undo, redo), redo: () => restore(redo, undo),
     reset: () => {
       videoRequest?.abort();
@@ -2734,6 +3035,7 @@ function bindButtons() {
   for (const button of all('[data-output]')) button.addEventListener('click', () => void showOutput(button.dataset.output));
   outputDialog.addEventListener('close', () => { if (!outputDialog.open) outputRevision += 1; });
   document.addEventListener('keydown', event => {
+    if (mocapDialog.open || sequenceDialog.open || replaceDialog.open) return;
     if (event.key === 'Escape' && !outputDialog.open && !batchDialog.open && !libraryDialog.open && document.documentElement.classList.contains('is-focus-view')) {
       event.preventDefault();
       setFocusView(false);

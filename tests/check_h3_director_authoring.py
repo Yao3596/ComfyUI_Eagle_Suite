@@ -133,6 +133,8 @@ def run(browser, frontend, web, modern):
             state.scenes.push({ ...state.scenes[0], id: 2, title: "Second scene" });
             state.project.workflowType = "ai_drama";
             state.project.skill.tasks = ["script"];
+            state.project.skill.scheduleMode = "manual";
+            state.project.skill.scheduleMinSeconds = 4;
             state.project.mediaRefs = [{
                 id: "old-motion", type: "video", filename: "h3_director/old.mp4", name: "Old motion",
                 role: "motion_reference", duration: 3, trimEnd: 3
@@ -170,7 +172,7 @@ def run(browser, frontend, web, modern):
         assert scene["dialogues"] == []
         assert "<d>" not in scene["preamble"]
         page.locator(".h3d-tabs .h3d-tab").filter(has_text="生成").click()
-        page.get_by_role("button", name="生成全部 2 场景").click()
+        page.get_by_role("button", name="生成已有 2 场", exact=True).click()
         for scene_id in (1, 2):
             job, director_id, request = wait_for_job(scene_id)
             assert request["sceneId"] == scene_id
@@ -211,6 +213,7 @@ def run(browser, frontend, web, modern):
 
         page.locator(".h3d-topbar select").filter(has=page.locator('option[value="r2v"]')).select_option("r2v")
         page.get_by_label("锁定本场时长").nth(1).check()
+        page.get_by_role("button", name="项目设定", exact=True).click()
         page.get_by_text("剧情走向与前情", exact=False).first.click()
         page.get_by_label("续写时带上上一段视频", exact=True).check()
         page.get_by_label("剧情大纲", exact=True).fill("The next scene should reach the pier.")
@@ -230,7 +233,9 @@ def run(browser, frontend, web, modern):
         assert request["continuation"]["frame"] == result["frame"]
         binding = {**video, "slot": 2}
         assert request["continuation"]["video"] == binding, request["continuation"]["video"]
-        assert request["includeRecap"] is True and "timing" not in request
+        # A lock protects the existing scene. The new scene has its own duration.
+        assert request["includeRecap"] is True
+        assert request["timing"] == {"original": 7, "min": 4, "max": 15}
         authoring_input = json.loads(job["prompt"][director_id]["inputs"]["h3_state"])
         assert authoring_input["project"]["storyOutline"] == "The next scene should reach the pier."
         return_result(director_id, request, sceneTitle="The pier", preamble="Next story beat", scheduledSeconds=9,
@@ -239,7 +244,7 @@ def run(browser, frontend, web, modern):
         assert after["scenes"][:2] == before["scenes"]
         assert after["project"]["mediaRefs"] == before["project"]["mediaRefs"]
         assert after["scenes"][2]["preamble"] == "Next story beat"
-        assert after["scenes"][2]["title"] == "The pier" and after["scenes"][2]["defaultSeconds"] == 7
+        assert after["scenes"][2]["title"] == "The pier" and after["scenes"][2]["defaultSeconds"] == 9
         assert after["scenes"][2]["narrativeContinuation"] is True
         assert after["scenes"][2]["continuationVideo"] == binding
         assert after["project"]["storyMemory"][0]["summary"] == "The light is still on."

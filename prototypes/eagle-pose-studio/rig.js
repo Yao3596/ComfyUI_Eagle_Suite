@@ -5,7 +5,7 @@ import { GLTFLoader } from './vendor/loaders/GLTFLoader.js';
 import { collectLandmarks, drawOpenPose, footPoints, openPoseDocument } from './pose-landmarks.js';
 import { constrainRootDisplacement, limitBendTarget, solveTwoBone } from './pose-ik.js';
 import { createHumanModel, heightRange, legLengthRange, torsoWidthRange } from './human-model.js';
-import { enableVolumeSkinning, createHandContact, posedFloor } from './pose-skinning.js';
+import { addForearmRoll, enableVolumeSkinning, createHandContact, posedFloor } from './pose-skinning.js';
 import { ACTION_PRESETS, canUseAction, actionHeadFacing, actionRootOffset, actionTargets } from './pose-actions.js';
 import { DEFAULT_POSE_IMAGE_SIZE, POSE_IMAGE_SIZE_RANGE, normalizePoseImageSize, poseLayouts } from './pose-format.js';
 import { createModularBody, readModularBodySettings, createPowerBodyDeformer, splitPowerClothing,
@@ -97,7 +97,9 @@ function twistDegrees(q, axis) {
   const d = q.x * axis.x + q.y * axis.y + q.z * axis.z;
   return Math.abs(d) < 1e-8 ? 0 : wrap(THREE.MathUtils.radToDeg(2 * Math.atan2(d, q.w)));
 }
-const maxBend = chain => chain.type === 'leg' ? 155 : 150;
+// High-flexibility dance posing. These are artistic envelopes, not clinical
+// measurements. Use the pelvis and spine for the remainder of a split or arch.
+const maxBend = chain => chain.type === 'leg' ? 165 : 155;
 
 export function bindJointLimits(rig) {
   const limits = new Map(), bones = rig.bones;
@@ -146,17 +148,17 @@ export function bindJointLimits(rig) {
     const left = chain.side === 'left';
     // A T-pose requires more inward travel than the lowered-arm bind pose.
     const outward = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(upper.dot(across) * (left ? 1 : -1), 0, 1)));
-    const side = leg ? [Math.min(0, -35 - outward), Math.max(0, 70 - outward)]
-      : [Math.min(0, -45 - outward), 170 - outward];
-    cone(first, upper, forward, leg ? [-38, 135] : [-70, 165],
-      left ? [ -side[1], -side[0] ] : side, leg ? 55 : 105);
+    const side = leg ? [Math.min(0, -45 - outward), Math.max(0, 115 - outward)]
+      : [Math.min(0, -55 - outward), 178 - outward];
+    cone(first, upper, forward, leg ? [-55, 165] : [-85, 178],
+      left ? [ -side[1], -side[0] ] : side, leg ? 80 : 115);
     if (leg) {
       const toe = chain.side + 'Toe';
       const foot = along(bones[end], bones[toe], forward);
       const hinge = up.clone().cross(transverse(up, foot, forward)).normalize();
-      cone(end, foot, up, [-55, 35], left ? [-20, 28] : [-28, 20], 32);
+      cone(end, foot, up, [-78, 42], left ? [-25, 35] : [-35, 25], 38);
       for (const id of [toe, toe + 'Bend']) if (bones[id]) {
-        limits.set(id, { axis: local(id, hinge), bend: [-65, 45] });
+        limits.set(id, { axis: local(id, hinge), bend: [-85, 55] });
       }
     } else {
       const wrist = bones[end];
@@ -167,17 +169,17 @@ export function bindJointLimits(rig) {
       const radial = transverse(line, index && pinky ? world(index).sub(world(pinky)) : new THREE.Vector3(),
         thumb ? world(thumb).sub(world(wrist)) : forward, forward, across);
       const palm = line.clone().cross(radial).multiplyScalar(left ? 1 : -1);
-      // Drawing limits: 20° towards the thumb, 35° towards the little finger.
+      // Deviation toward the thumb stays smaller than toward the little finger.
       // Positive side swing points away from the thumb on the left hand.
-      cone(end, line, palm, [-75, 80], left ? [-20, 35] : [-35, 20], 80);
+      cone(end, line, palm, [-90, 90], left ? [-28, 45] : [-45, 28], 90);
     }
   }
   for (const [id, next, bend, side, roll] of [
     // Pelvis tilt is local. The ground pivot remains available for a full turn.
-    ['pelvis', 'spine', [-35, 50], 30, 45],
-    ['spine', 'chest', [-25, 38], 25, 25], ['chest', 'neck', [-22, 32], 24, 35],
-    ['shoulderCenter', 'neck', [-20, 20], 20, 25], ['neck', 'head', [-32, 32], 25, 45],
-    ['head', null, [-28, 28], 22, 40],
+    ['pelvis', 'spine', [-55, 72], 52, 65],
+    ['spine', 'chest', [-48, 55], 38, 35], ['chest', 'neck', [-40, 48], 36, 48],
+    ['shoulderCenter', 'neck', [-22, 24], 28, 30], ['neck', 'head', [-46, 40], 35, 55],
+    ['head', null, [-35, 32], 26, 45],
   ]) if (bones[id]) {
     const segment = next ? along(bones[id], bones[next], up) : up;
     cone(id, segment.dot(up) > .5 ? segment : up, forward, bend, [-side, side], roll);
@@ -619,6 +621,7 @@ export function chestArticulationOffsets(controls, motion) {
 
 const whiteMaterial = new THREE.MeshStandardMaterial({ color: '#e5e8e6', roughness: .67, metalness: .035 });
 const humanMaterial = enableVolumeSkinning(whiteMaterial.clone());
+const volumeModels = new Set(['human', 'modular-female', 'modular-male', 'modular-petite']);
 
 function addOval(bone, center, scale) {
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 18), whiteMaterial);
@@ -1259,7 +1262,7 @@ async function skinnedModel(asset = './assets/quaternius-mannequin.glb', {
   model.traverse(node => {
     if (node.isBone) sourceBones.set(node.userData.name ?? node.name, node);
     if (node.isMesh) {
-      if (!appearance?.previewColors) node.material = whiteMaterial;
+      if (!appearance?.previewColors) node.material = volumeModels.has(id) ? humanMaterial : whiteMaterial;
       node.frustumCulled = false;
       skinned ||= Boolean(node.isSkinnedMesh);
     }
@@ -1288,6 +1291,7 @@ async function skinnedModel(asset = './assets/quaternius-mannequin.glb', {
   }
   const rest = restOf(bones);
   const modularBody = createModularBody(model, sourceBones);
+  if (modularBody && volumeModels.has(id)) addForearmRoll(model.getObjectByProperty('isSkinnedMesh', true), THREE);
   const setModularBody = modularBody ? settings => {
     modularBody.apply(settings);
     for (const [id, bone] of Object.entries(bones)) rest[id].copy(bone.quaternion);
@@ -1667,11 +1671,11 @@ function readClips(data) {
   for (const [id, clip] of Object.entries(data)) {
     if (!/^[a-z][a-z0-9-]{1,70}$/.test(id) || id !== clip?.model || !Array.isArray(clip.keys)) continue;
     const fps = Math.round(limited(clip.fps, 1, 60, 30));
-    const duration = Math.round(limited(clip.duration, 1, 60, 5));
+    const duration = Math.round(limited(clip.duration, 1 / fps, 60, 5) * fps) / fps;
     const frame = Math.round(limited(clip.frame, 0, duration * fps, 0));
     const keys = new Map();
     for (const key of clip.keys) {
-      if (key?.model !== id || !Number.isInteger(key.frame) || key.frame < 0 || key.frame > duration * fps
+      if (key?.model !== id || !Number.isInteger(key.frame) || key.frame < 0 || key.frame > Math.round(duration * fps)
           || !key.angles || !Object.values(key.angles).every(triple) || !triple(key.actorRotation) || !triple(key.position)
           || !triple(key.camera?.position) || !triple(key.camera?.target)) continue;
       const safe = poseKey(key, key.frame);
@@ -2920,12 +2924,12 @@ export async function createPoseScene(canvas, callbacks = {},
       fingerRotations: structuredClone(fingerRotations), chestControls: structuredClone(chestControls),
       jointOffsets: structuredClone(jointOffsets) };
   }
-  function getState() {
+  function getState(includeTimeline = true) {
     return {
       ...getActor(), camera: getCamera(), navigation: { ...navigation }, pelvisFollow, gizmoScale, handContact, landmarks: { ...landmarks },
       image_size: imageSize.slice(), image_aspect_lock: imageAspectLock, whiteBackground,
-      shots: structuredClone(shots), activeShot, viewGuides: { ...viewGuides }, skeletonStyle, skeletonScale, previewQuality,
-      keyframes: structuredClone(keyframes),
+      ...(includeTimeline ? { shots: structuredClone(shots), activeShot, keyframes: structuredClone(keyframes) } : {}),
+      viewGuides: { ...viewGuides }, skeletonStyle, skeletonScale, previewQuality,
     };
   }
 
@@ -3081,7 +3085,7 @@ export async function createPoseScene(canvas, callbacks = {},
     }
     if (Object.hasOwn(next, 'poseSource')) {
       const source = next.poseSource;
-      poseSource = ['sam3d', 'wholebody'].includes(source?.model) && source?.keypoints &&
+      poseSource = ['sam3d', 'wholebody', 'mediapipe'].includes(source?.model) && source?.keypoints &&
         JSON.stringify(source).length <= 64 * 1024 ? structuredClone(source) : null;
     }
     if (next.navigation) {
@@ -3501,6 +3505,36 @@ export async function createPoseScene(canvas, callbacks = {},
     }
   }
 
+  // A preset gives the wrist a world orientation. Direction-only retargeting
+  // can put the elbow off its hinge and leave the hand carrying all arm roll.
+  // Try an equivalent hinge solution, preserving the world target and palm.
+  function redistributeArmRoll(side) {
+    const ids = [side+'Shoulder', side+'Elbow', side+'Wrist'];
+    const [upper, lower, hand] = ids.map(id => active.bones[id]);
+    const rules = ids.map(id => active.limits?.get(id));
+    if (!rules[2]?.direction || !rules[1]?.axis || !rules[0]?.direction) return;
+    const delta = i => active.rest[ids[i]].clone().invert().multiply(active.bones[ids[i]].quaternion).normalize();
+    const roll = () => Math.abs(twistDegrees(delta(2), rules[2].direction));
+    const initial = roll();
+    if (initial <= rules[2].roll) return;
+    const error = () => Math.max(...rules.map((rule,i) => {
+      const q = delta(i);
+      return q.angleTo(limitJointRotation(rule,q));
+    }));
+    const before = error(), target = world(hand);
+    const orientation = hand.getWorldQuaternion(new THREE.Quaternion());
+    const saved = [upper, lower, hand].map(b => b.quaternion.clone());
+    if (alignHingePlane(active, ids, { end:target.toArray() })) {
+      hand.quaternion.copy(hand.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(orientation)).normalize();
+      if (roll() < initial && error() < before && world(hand).distanceToSquared(target) < 1e-8) {
+        active.root.updateMatrixWorld(true);
+        ids.forEach(id => recordJoint(id));
+        return;
+      }
+    }
+    [upper, lower, hand].forEach((b,i) => b.quaternion.copy(saved[i]));
+    active.root.updateMatrixWorld(true);
+  }
   function orientHand(side, desired) {
     const hand = handFrame(side, active.root);
     if (!hand) return;
@@ -3511,6 +3545,7 @@ export async function createPoseScene(canvas, callbacks = {},
     };
     changeWorldOrientation(`${side}Wrist`, basis(vector(desired.fingers).normalize(), vector(desired.palm))
       .multiply(basis(hand.fingers, hand.palm).invert()));
+    redistributeArmRoll(side);
   }
 
 
@@ -3600,7 +3635,7 @@ export async function createPoseScene(canvas, callbacks = {},
   }
 
   function applyTargets(points,
-    { shoulderAngles = [0, 0, 0], offsets, reanchorFeet = false, fitAnatomy = false, detail, space = detail?.space } = {}) {
+    { shoulderAngles = [0, 0, 0], offsets, reanchorFeet = false, fitAnatomy = false, constrain = false, detail, space = detail?.space } = {}) {
     const usable = rigDefinition.filter(([id, , , , end]) => end && triple(points[id]) && triple(points[end])
       && vector(points[id]).distanceToSquared(vector(points[end])) > 1e-8);
     if (usable.length < 1) throw new Error('姿态缺少可用的骨骼方向。');
@@ -3649,6 +3684,9 @@ export async function createPoseScene(canvas, callbacks = {},
       matched.add(id);
     }
     if (fitAnatomy && detail) applyDetectedExtremities(detail, space === '2d', matched);
+    if (constrain && jointLimits) {
+      for (const id of matched) if (active.bones[id] && constrainManualJoint(id)) recordJoint(id);
+    }
     if (reanchorFeet) {
       for (const side of ['left', 'right']) {
         // Only replace an existing pin when both leg segments were detected.
@@ -3903,7 +3941,7 @@ export async function createPoseScene(canvas, callbacks = {},
       },
     });
   }
-  function exportState(depthCanvas) {
+  function exportState(depthCanvas, { includeTimeline = true } = {}) {
     // Use the real silhouette, including skinned extremities and clothing,
     // clipped to the output crop. Reuse the captured depth when applying.
     if (!depthCanvas && renderer.isWebGLRenderer) {
@@ -3915,7 +3953,7 @@ export async function createPoseScene(canvas, callbacks = {},
       const { moss, universal } = poseLayouts(pose);
       return { ...pose, moss_layout: moss, universal_layout: universal };
     };
-    const state = getState();
+    const state = getState(includeTimeline);
     const canvas = { canvas_width: imageSize[0], canvas_height: imageSize[1] };
     const schema = { schema: 'eagle-pose', version: 1, ...state, actor_bbox, light_rig: lightReport(),
       rotation_order: 'XYZ', rotation_units: 'degrees', axes: 'x-right-y-up-z-forward' };
@@ -4004,7 +4042,7 @@ export async function createPoseScene(canvas, callbacks = {},
     // Use the same clay material and draw order in every capture, regardless of viewport colours.
     const previewColors = modelAppearance[model]?.previewColors && active.appearance?.setPreviewColors;
     if (mode === 'depth') {
-      const material = model === 'human' ? humanDepthMaterial : depthMaterial;
+      const material = volumeModels.has(model) ? humanDepthMaterial : depthMaterial;
       const bounds = active.staticMeshBounds;
       const points = bounds ? [bounds.min.x, bounds.max.x].flatMap(x => [bounds.min.y, bounds.max.y]
         .flatMap(y => [bounds.min.z, bounds.max.z].map(z => actorPoint(new THREE.Vector3(x, y, z)).toArray())))
@@ -4351,7 +4389,7 @@ export async function createPoseScene(canvas, callbacks = {},
     saveShot, loadShot: grounded(loadShot), removeShot, canMove, getJointPosition, moveJoint: grounded(moveJoint),
     resetPose: grounded(resetPose), toggleFootLock, groundFeet: grounded(groundFeet), applyAction: grounded(applyAction), portraitView,
     getClip: () => structuredClone(currentClip()), replaceClip, seekClip: grounded(seekClip),
-    snapToGround, previewInteraction: () => interactivePreview(), chestTracks: () => active.chestTracks?.(),
+    snapToGround, soleHeight, previewInteraction: () => interactivePreview(), chestTracks: () => active.chestTracks?.(),
     resetJointOffset: grounded(resetJointOffset), setChestMotion: grounded(setChestMotion), getChestMotionOffsets,
     getLight, selectLight, moveLight, frameLight, getHandJoints, frameHand, getFingerCurl,
     getThumbClosure, setThumbClosure: grounded(setThumbClosure),

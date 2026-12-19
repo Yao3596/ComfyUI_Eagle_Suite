@@ -70,6 +70,24 @@ function setWidgetVisible(node, widget, visible) {
   if (index >= 0) node.widgets.splice(index, 1, widget);
 }
 
+function syncInterpolationInput(node, visible) {
+  const name = "interpolation_multiplier";
+  const widget = findWidget(node, name);
+  if (!widget) return;
+  const index = (node.inputs || []).findIndex(input => input.name === name);
+  const input = node.inputs?.[index];
+  if (!visible && widget.type === "hidden" && input?.widget?.name === name && input.link == null) {
+    widget._eagleInterpolationInput = {
+      type: input.type, shape: input.shape, widget: input.widget,
+      label: input.label, localized_name: input.localized_name,
+    };
+    node.removeInput(index);
+  } else if (visible && !input && widget._eagleInterpolationInput) {
+    const { type, ...options } = widget._eagleInterpolationInput;
+    node.addInput(name, type, options);
+  }
+}
+
 function removeLegacySeparators(node) {
   if (!node.widgets) return;
   node.widgets = node.widgets.filter((widget) => !String(widget?.name || "").startsWith("__sep__"));
@@ -147,6 +165,8 @@ function syncVideoWidgets(node, nodeName) {
   if (nodeName === "EagleAdvancedVideoSaver") {
     const interpolate = hasLinkedWidgetInput(node, "enable_interpolation") || findWidget(node, "enable_interpolation")?.value === true;
     setWidgetVisible(node, findWidget(node, "interpolation_multiplier"), interpolate);
+    // Wait until restored links have been associated with their final slots.
+    queueMicrotask(() => syncInterpolationInput(node, interpolate));
   }
   node.setDirtyCanvas?.(true, true);
 }

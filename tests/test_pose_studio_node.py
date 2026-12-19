@@ -47,8 +47,9 @@ def test_pose_node_declares_optional_reference_image():
     inputs = NODE.INPUT_TYPES()
     assert list(inputs['required']) == ['pose_state']
     image_type, options = inputs.get('optional', {}).get('reference_image', (None, {}))
-    assert image_type == 'IMAGE'
-    assert options['display_name'] == '参考图像'
+    assert image_type == 'IMAGE,VIDEO'
+    assert options['lazy'] is True
+    assert options['display_name'] == '参考图像 / 视频'
 
 
 def test_pose_node_accepts_an_optional_mesh_without_changing_the_committed_outputs(tmp_path, monkeypatch):
@@ -190,7 +191,8 @@ def test_model_status_and_detection_use_eagle_models(monkeypatch):
     monkeypatch.setattr(MODULE.pose_inference, 'detect', detect)
 
     status = asyncio.run(MODULE.model_status(request()))
-    assert json.loads(status.body) == {'models': models}
+    assert json.loads(status.body)['models'] == models
+    assert 'smplx' in [item['id'] for item in json.loads(status.body)['inventory']]
 
     data = capture()
     accepted = asyncio.run(MODULE.model_detect(request({

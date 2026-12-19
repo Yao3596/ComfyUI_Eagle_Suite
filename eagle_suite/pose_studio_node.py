@@ -15,7 +15,7 @@ import torch
 from aiohttp import web
 from PIL import Image
 
-from . import moss_layout_node, pose_inference, pose_mesh
+from . import moss_layout_node, pose_exmr, pose_inference, pose_mesh
 from .moss_layout_node import asset_path
 from .pose_model_node import existing_model_asset
 from .route_registry import route
@@ -31,7 +31,7 @@ _OUTPUTS = {'white': '白模图', 'depth': '深度图', 'pose': 'OpenPose 姿态
 # Matches the files served by the standalone pose_server.py.
 _STATIC = {
     'index.html', 'pose.css', 'pose.js', 'pose-format.js', 'rig.js', 'pose-ik.js', 'pose-landmarks.js', 'human-model.js', 'pose-skinning.js',
-    'pose-actions.js', 'pose-video.js', 'modular-body.js',
+    'pose-actions.js', 'pose-video.js', 'pose-mocap.js', 'pose-sequence.js', 'modular-body.js',
     'assets/quaternius-mannequin.glb', 'assets/quaternius-mannequin.SOURCES.md',
     'assets/quaternius-mannequin.LICENSE.txt', 'vendor/LICENSE.three',
     'assets/eagle-human-adult-v1.bin.gz', 'assets/eagle-human-adult-v1.SOURCES.md', 'assets/eagle-human-adult-v1.CC0-1.0.md',
@@ -231,9 +231,10 @@ class EaglePoseStudio:
         return {
             'required': {'pose_state': ('STRING', {'default': '{}', 'multiline': True, 'dynamicPrompts': False})},
             'optional': {
-                'reference_image': ('IMAGE', {
-                    'display_name': '参考图像',
-                    'tooltip': '为姿势工作台提供待识别的参考图像。',
+                'reference_image': ('IMAGE,VIDEO', {
+                    'lazy': True,
+                    'display_name': '参考图像 / 视频',
+                    'tooltip': '接入图像、图像批次或 VIDEO。打开工作台点「读取连线」进行姿态识别或动捕，执行时输出已应用的姿态。',
                 }),
                 'model_mesh': ('MESH', {
                     'display_name': '角色网格',
@@ -292,8 +293,84 @@ async def model_status(request):
         return web.json_response({'error': str(exc)}, status=400)
     if not _same_origin(request, authority):
         return web.json_response({'error': '请从同源姿态工作台读取模型状态。'}, status=403)
-    return web.json_response({'models': await asyncio.to_thread(pose_inference.status)},
+    models = await asyncio.to_thread(pose_inference.status)
+    inventory = await asyncio.to_thread(pose_inference.mocap_inventory, statuses=models)
+    exmr = await asyncio.to_thread(pose_exmr.status)
+    return web.json_response({'models': models, 'inventory': inventory, 'exmr': exmr},
                              headers={'Cache-Control': 'no-store'})
+
+
+@route('POST', _ROUTE + '/api/motion/exmr')
+async def exmr_motion(request):
+    try:
+        authority = _request_authority(request)
+    except ValueError as exc:
+        return web.json_response({'error': str(exc)}, status=400)
+    if not _same_origin(request, authority):
+        return web.json_response({'error': '请从同源姿态工作台发起 ExMR 识别。'}, status=403)
+    params = request.query
+    if len(params) != 3 or set(params) != {'suffix', 'start', 'duration'}:
+        return web.json_response({'error': '请提供视频扩展名、起始时间和片段时长。'}, status=400)
+    try:
+        clip = pose_exmr.parse_clip(params['suffix'], params['start'], params['duration'])
+    except ValueError as exc:
+        return web.json_response({'error': str(exc)}, status=400)
+    limit = pose_exmr.MAX_VIDEO_BYTES
+    too_large = {'error': '视频超过 256 MiB，请先截取较短的片段。'}
+    if (request.content_length or 0) > limit:
+        return web.json_response(too_large, status=413)
+    with io.BytesIO() as data:
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            if data.tell() + len(chunk) > limit:
+                return web.json_response(too_large, status=413)
+            data.write(chunk)
+        if not data.tell():
+            return web.json_response({'error': '请选择非空视频。'}, status=400)
+        job = asyncio.create_task(pose_exmr.infer(data.getvalue(), *clip))
+    try:
+        # aiohttp does not always cancel handlers when the browser aborts a fetch.
+        while not job.done():
+            await asyncio.wait((job,), timeout=.25)
+            if not job.done() and (request.transport is None or request.transport.is_closing()):
+                return web.Response(status=499)
+        result = job.result()
+        payload = await asyncio.to_thread(json.dumps, result, allow_nan=False, separators=(',', ':'))
+    except pose_exmr.Unavailable as exc:
+        return web.json_response({'error': str(exc)}, status=503)
+    except ValueError as exc:
+        return web.json_response({'error': str(exc)}, status=422)
+    except Exception:
+        logging.getLogger(__name__).exception('Eagle Pose ExMR 推理失败')
+        return web.json_response({'error': 'ExMR 未能返回动作，请查看服务端日志。'}, status=502)
+    finally:
+        if not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+    return web.Response(text=payload, content_type='application/json', headers={'Cache-Control': 'no-store'})
+
+
+@route('POST', _ROUTE + '/api/motion/npz')
+async def import_motion(request):
+    from .pose_motion import MAX_UPLOAD_BYTES, decode_motion
+    try:
+        authority = _request_authority(request)
+    except ValueError as exc:
+        return web.json_response({'error': str(exc)}, status=400)
+    if not _same_origin(request, authority):
+        return web.json_response({'error': '请从同源姿态工作台导入动作。'}, status=403)
+    too_large = {'error': 'NPZ 文件超过 32 MiB，请先截取动作片段。'}
+    if (request.content_length or 0) > MAX_UPLOAD_BYTES:
+        return web.json_response(too_large, status=413)
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > MAX_UPLOAD_BYTES:
+            return web.json_response(too_large, status=413)
+        data.extend(chunk)
+    try:
+        payload = await asyncio.to_thread(lambda: json.dumps(decode_motion(bytes(data)), allow_nan=False, separators=(',', ':')))
+    except ValueError as exc:
+        return web.json_response({'error': str(exc)}, status=422)
+    return web.Response(text=payload, content_type='application/json', headers={'Cache-Control': 'no-store'})
 
 
 @route('POST', _ROUTE + '/api/models/{model}/detect')

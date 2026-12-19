@@ -6,6 +6,7 @@ import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
 import { renderH3CardRound } from "./h3_card_loop.js";
+import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import {
     createApp, defineComponent, reactive, computed, watch,
     ref, nextTick, provide, inject, onBeforeUnmount
@@ -553,6 +554,8 @@ function defaultProject(legacyOverlap = false) {
         director_skill: '',
         // AI 生成后的动作/运镜/转场摘要；仅保存短期记录用于跨场景去重。
         generationHistory: [],
+        storyWorld: '',
+        storyDirection: '',
         storyOutline: '',
         storyMemory: [],
         autoReturnTail: true,
@@ -637,6 +640,8 @@ function normalizeProjectEnums(project) {
     if (!Array.isArray(project.pv.history)) project.pv.history = [];
     project.pv.drawing = false;
     if (!Array.isArray(project.generationHistory)) project.generationHistory = [];
+    if (typeof project.storyWorld !== 'string') project.storyWorld = '';
+    if (typeof project.storyDirection !== 'string') project.storyDirection = '';
     if (typeof project.storyOutline !== 'string') project.storyOutline = '';
     project.storyMemory = Array.isArray(project.storyMemory) ? project.storyMemory.filter(function(item) {
         return item && typeof item === 'object' && item.runId && Number.isSafeInteger(item.index) && Number.isSafeInteger(item.revision);
@@ -1274,7 +1279,6 @@ var H3DirectorApp = defineComponent({
             dirty: false,
             generationMode: project.skill.generationMode,
             continuation: null,
-            storyDraft: null,
             storyStatus: '',
             storyPlanning: false,
             cardLoop: { active:false, stop:false, round:0, total:0, message:'' },
@@ -2163,6 +2167,7 @@ var H3DirectorApp = defineComponent({
         var pendingSkillSubmission = null;
         var resolveCardDraft = null;
         var resolveStoryPlan = null;
+        var stagedStory = null;
         var cardLoopController = null;
         watch(function() { return store.generationMode; }, function(mode) {
             if (mode !== 'continue') store.project.skill.generationMode = mode;
@@ -2171,6 +2176,8 @@ var H3DirectorApp = defineComponent({
             cardLoopController?.abort();
             if (resolveCardDraft) resolveCardDraft(false);
             if (resolveStoryPlan) resolveStoryPlan(false);
+            stagedStory?.resolve(false);
+            stagedStory = null;
         });
         function storyRecord(take) {
             return store.project.storyMemory.find(function(item) {
@@ -2274,13 +2281,13 @@ var H3DirectorApp = defineComponent({
                 return false;
             }
             store.storyPlanning = true;
-            store.storyStatus = '正在规划世界观、角色与场景…';
-            store.storyDraft = null;
+            store.storyStatus = '正在规划场次和时长…';
             try {
                 await submitSkillRequest({
                     run:true, operation:'plan_story', sceneId:store.currentSceneId,
                     requestId:'h3-story-' + Date.now(), hint:sk.hint,
                     modelPref:sk.modelPref, temperature:sk.temperature, sceneLimit:limit, tasks:[],
+                    freshStory:true,
                     startContinuously: startContinuously === true,
                 });
                 return true;
@@ -2290,30 +2297,43 @@ var H3DirectorApp = defineComponent({
                 return false;
             }
         }
-        function applyStoryDraft() {
-            var draft = store.storyDraft;
-            if (!draft || store.skillBatch.active || store.cardLoop.active) return;
-            var empty = store.scenes.filter(function(scene) {
-                return !scene.title && !scene.storyBeat && !scene.preamble && !scene.shots?.length && !scene.dialogues?.length;
+        async function generatePlannedStory(startContinuously = false) {
+            if (activeSkillRequest || store.storyPlanning || store.skillBatch.active || store.cardLoop.active) return false;
+            var graph = props.node.graph;
+            var sourceState = snapshot.value;
+            var draft = await new Promise(function(resolve) {
+                resolveStoryPlan = resolve;
+                draftStory(startContinuously).then(function(started) {
+                    if (!started && resolveStoryPlan === resolve) {
+                        resolveStoryPlan = null;
+                        resolve(false);
+                    }
+                });
             });
-            var firstId;
-            draft.scenes.forEach(function(row, index) {
-                var scene = empty[index];
-                if (scene) {
-                    var seconds = scene.lockTiming ? scene.defaultSeconds : row.defaultSeconds;
-                    Object.assign(scene, row, { defaultSeconds:seconds });
-                } else {
-                    scene = Object.assign(createScene(allocSceneId(), row.defaultSeconds), row);
-                    store.scenes.push(scene);
-                }
-                if (index === 0) firstId = scene.id;
+            if (!draft) return false;
+            if (props.node.graph !== graph || app.graph !== graph || sourceState !== snapshot.value) {
+                store.storyStatus = '工作流或剧本在规划期间已修改，保留当前内容';
+                return false;
+            }
+            var sk = store.project.skill;
+            var nextId = Math.max(maxId(store.scenes), Number(store.project.lastSceneId) || 0);
+            var scenes = draft.scenes.map(function(row) {
+                return { ...createScene(++nextId, row.defaultSeconds), ...row, lockTiming:true };
             });
-            if (draft.foundation.trim()) store.project.foundation = draft.foundation.trim();
-            if (draft.storyOutline.trim()) store.project.storyOutline = draft.storyOutline.trim();
-            store.currentSceneId = firstId;
-            store.storyDraft = null;
-            store.storyStatus = '已写入 ' + draft.scenes.length + ' 个场景';
-            markDirty(true);
+            var tasks = ['script', 'shots'];
+            if (sk.tasks.includes('dialogue')) tasks.push('dialogue');
+            var cast = scenes[0].castTags;
+            var refs = store.project.mediaRefs;
+            var useIpOpening = store.generationMode === 'ip_two_stage' && store.project.mode === 'r2v' &&
+                sk.readReferenceImages && refs.some(function(ref) {
+                    if (ref.type !== 'image' || !ref.filename) return false;
+                    return ref.role !== 'subject_person' || !Array.isArray(cast) || cast.includes(mediaTagFor(ref, refs));
+                });
+            return new Promise(function(resolve) {
+                stagedStory = { graph:graph, sourceState:sourceState, resolve:resolve, lastSceneId:nextId,
+                    draft:{ foundation:draft.foundation, storyOutline:draft.storyOutline, scenes:scenes } };
+                startSkillBatch(useIpOpening ? 'ip_two_stage' : 'standard', scenes.map(function(scene) { return scene.id; }), tasks);
+            });
         }
 
         async function drawPvCards() {
@@ -2368,15 +2388,38 @@ var H3DirectorApp = defineComponent({
         }
         function finishSkillBatch(message) {
             var batch = store.skillBatch;
+            var success = !batch.failed && !batch.stopRequested && batch.completed === batch.sceneIds.length;
             batch.active = false;
             batch.currentSceneId = null;
             batch.requestId = '';
             batch.status = message || ('已完成 ' + batch.completed + ' 个场景');
+            if (stagedStory) {
+                var stage = stagedStory;
+                stagedStory = null;
+                if (success && (stage.graph !== props.node.graph || stage.graph !== app.graph || stage.sourceState !== snapshot.value)) {
+                    success = false;
+                    batch.status = '工作流或剧本在生成期间已修改，保留当前内容';
+                }
+                if (success) {
+                    var draft = stage.draft;
+                    store.scenes.splice(0, store.scenes.length, ...draft.scenes);
+                    Object.assign(store.project, {foundation:draft.foundation, storyOutline:draft.storyOutline,
+                        storyMemory:[], generationHistory:[], lastSceneId:stage.lastSceneId});
+                    store.currentSceneId = draft.scenes[0].id;
+                    store.continuation = null;
+                    store.editorTab = 'script';
+                    var total = draft.scenes.reduce(function(sum, scene) { return sum + scene.defaultSeconds; }, 0);
+                    batch.status = '已生成 ' + draft.scenes.length + ' 场 · ' + Number(total.toFixed(2)) + ' 秒';
+                    markDirty(true);
+                }
+                store.storyStatus = batch.lastError || batch.status;
+                stage.resolve(success);
+            }
             flash(batch.status);
             if (resolveCardDraft) {
                 var resolve = resolveCardDraft;
                 resolveCardDraft = null;
-                resolve(!batch.failed && !batch.stopRequested && batch.completed === batch.sceneIds.length);
+                resolve(success);
             }
         }
         async function submitSkillScene() {
@@ -2386,6 +2429,7 @@ var H3DirectorApp = defineComponent({
                 finishSkillBatch('已停止：完成 ' + batch.completed + '/' + batch.sceneIds.length + '，失败 ' + batch.failed);
                 return;
             }
+            if (batch.failed && stagedStory) { finishSkillBatch('本次剧本生成失败，保留当前剧本'); return; }
             if (batch.loopRound && batch.failed) { finishSkillBatch('本轮抽卡失败'); return; }
             if (batch.cursor >= batch.sceneIds.length) {
                 finishSkillBatch('场景内容已更新 ' + batch.completed + '/' + batch.sceneIds.length +
@@ -2393,7 +2437,7 @@ var H3DirectorApp = defineComponent({
                 return;
             }
             var sceneId = batch.sceneIds[batch.cursor];
-            var scene = store.scenes.find(function(item) { return item.id === sceneId; });
+            var scene = (stagedStory?.draft.scenes || store.scenes).find(function(item) { return item.id === sceneId; });
             if (!scene) {
                 batch.failed += 1; batch.cursor += 1;
                 batch.lastError = '批量期间场景已被删除: ' + sceneId;
@@ -2404,9 +2448,10 @@ var H3DirectorApp = defineComponent({
             batch.currentSceneId = sceneId;
             batch.requestId = batch.batchId + ':' + batch.cursor + ':' + Date.now();
             batch.status = '正在生成场景 ' + (batch.cursor + 1) + '/' + batch.sceneIds.length + '：' + (scene.title || '未命名');
+            if (stagedStory) store.storyStatus = batch.status;
             var req = {
                 run: true,
-                generationMode: batch.mode,
+                generationMode: stagedStory && batch.cursor > 0 ? 'standard' : batch.mode,
                 sceneId: sceneId,
                 requestId: batch.requestId,
                 batchId: batch.batchId,
@@ -2426,6 +2471,10 @@ var H3DirectorApp = defineComponent({
                 releaseAfter: !!getEagleSetting(EAGLE_SETTING_IDS.unloadAfterSkillBatch, true)
                     && batch.cursor === batch.sceneIds.length - 1
             };
+            if (stagedStory) {
+                req.plannedStory = stagedStory.draft;
+                req.mergeMode = 'overwrite';
+            }
             var minSeconds = Number(sk.scheduleMinSeconds);
             var maxSeconds = Number(sk.scheduleMaxSeconds);
             if (sk.scheduleMode === 'model' && (batch.mode === 'continue' || !scene.lockTiming) && minSeconds >= 2 &&
@@ -2478,7 +2527,7 @@ var H3DirectorApp = defineComponent({
                 (store.project.pv && store.project.pv.enabled);
             if (mode !== 'continue' && mode !== 'card' && !tasks.length && !automation) { flash('请选择台本、分镜或台词'); return; }
             if (store.cardLoop.active && !loopRound) return;
-            if (activeSkillRequest || store.skillBatch.active) { flash('已有模型任务正在运行'); return; }
+            if (activeSkillRequest || store.storyPlanning || store.skillBatch.active) { flash('已有模型任务正在运行'); return; }
             if (mode === 'continue' && !store.continuation) { flash('请先从审片工作台回传已批准片段的尾帧'); return; }
             if (sk.scheduleMode === 'model' && !(Number(sk.scheduleMinSeconds) >= 2 &&
                 Number(sk.scheduleMinSeconds) <= Number(sk.scheduleMaxSeconds) && Number(sk.scheduleMaxSeconds) <= 15)) {
@@ -2490,6 +2539,9 @@ var H3DirectorApp = defineComponent({
                     .map(function(scene) { return scene.id; })
                 : [store.currentSceneId];
             if (!ids.length) { flash('没有可生成的场景'); return; }
+            return startSkillBatch(mode, ids, tasks, loopRound);
+        }
+        function startSkillBatch(mode, ids, tasks, loopRound = false) {
             Object.assign(store.skillBatch, {
                 active:true, stopRequested:false, mode:mode, loopRound:loopRound, tasks:tasks,
                 batchId:'h3skill-' + Date.now() + '-' + Math.random().toString(16).slice(2),
@@ -2545,17 +2597,8 @@ var H3DirectorApp = defineComponent({
             var opening = store.scenes[0];
             if (store.scenes.length === 1 && !opening.title?.trim() && !opening.storyBeat?.trim() &&
                 !opening.preamble?.trim() && !opening.shots?.length && !opening.dialogues?.length) {
-                var planned = await new Promise(function(resolve) {
-                    resolveStoryPlan = resolve;
-                    draftStory(true).then(function(started) {
-                        if (!started && resolveStoryPlan === resolve) {
-                            resolveStoryPlan = null;
-                            resolve(false);
-                        }
-                    });
-                });
+                var planned = await generatePlannedStory(true);
                 if (!planned || node.graph !== graph || app.graph !== graph) return;
-                applyStoryDraft();
             }
             cardLoopController = new AbortController();
             var signal = cardLoopController.signal;
@@ -2594,6 +2637,7 @@ var H3DirectorApp = defineComponent({
             if (!store.skillBatch.active) return;
             store.skillBatch.stopRequested = true;
             store.skillBatch.status = '正在停止，当前场景返回后不再继续…';
+            if (stagedStory) store.storyStatus = store.skillBatch.status;
             flash(store.skillBatch.status);
         }
 
@@ -2605,13 +2649,13 @@ var H3DirectorApp = defineComponent({
             activeSkillRequest = null;
             if (data.operation === 'plan_story') {
                 store.storyPlanning = false;
-                store.storyDraft = data.storyPlan || null;
-                store.storyStatus = data.error || '请检查世界观、角色和场景计划';
+                var plan = !data.error && data.storyPlan?.scenes?.length ? data.storyPlan : null;
+                store.storyStatus = data.error || (plan ? '已规划 ' + plan.scenes.length + ' 场，正在生成剧本…' : '模型未返回可用的场景规划');
                 flash(store.storyStatus);
                 if (resolveStoryPlan) {
                     var resolve = resolveStoryPlan;
                     resolveStoryPlan = null;
-                    resolve(!!store.storyDraft && !data.error);
+                    resolve(plan);
                 }
                 return;
             }
@@ -2645,7 +2689,8 @@ var H3DirectorApp = defineComponent({
             var batch = store.skillBatch;
             if (batch.active && data.batchId && data.batchId !== batch.batchId) return;
             if (batch.active && data.requestId && data.requestId !== batch.requestId) return;
-            var scene = store.scenes.find(function(s) { return String(s.id) === String(data.sceneId); });
+            var targetScenes = stagedStory?.draft.scenes || store.scenes;
+            var scene = targetScenes.find(function(s) { return String(s.id) === String(data.sceneId); });
             if (!scene) {
                 batch.lastError = '拒绝回填：返回的 sceneId 不存在（' + data.sceneId + '）';
                 if (batch.active) { batch.failed += 1; batch.cursor += 1; setTimeout(submitSkillScene, 0); }
@@ -2657,12 +2702,23 @@ var H3DirectorApp = defineComponent({
             var requiresScript = continuing || batch.tasks?.includes('script');
             var error = data.error || (requiresScript && !(typeof data.preamble === 'string' && data.preamble.trim())
                 ? '模型未返回有效台本' : '');
+            if (!error && stagedStory && (!Array.isArray(data.shots) || !data.shots.some(function(shot) {
+                return typeof shot?.content === 'string' && shot.content.trim();
+            }))) {
+                error = '模型未返回有效分镜';
+            }
             if (!error && cardRound && (!Array.isArray(data.creativeTags) || !data.creativeTags.length ||
                 typeof data.preamble !== 'string' || !data.preamble.trim())) {
                 error = '模型未返回有效的新标签与台本';
             }
             if (error) {
-                batch.lastError = '场景「' + (scene.title || data.sceneId) + '」生成出错：' + error;
+                var index = targetScenes.indexOf(scene) + 1;
+                batch.lastError = 'S' + index + (scene.title ? ' · ' + scene.title : '') + ' 生成出错：' + error;
+                if (batch.active && data.errorCode === 'ip_reference_setup') {
+                    batch.failed += 1;
+                    finishSkillBatch('已停止生成，请检查 IP 短片参考设置');
+                    return;
+                }
                 if (batch.active) { batch.failed += 1; batch.cursor += 1; setTimeout(submitSkillScene, 0); }
                 else flash(batch.lastError);
                 return;
@@ -2758,7 +2814,7 @@ var H3DirectorApp = defineComponent({
             if (data.preamble != null && data.dialogues == null) {
                 syncPreambleToDlg(scene);
             }
-            if (data.memoryRecord && typeof data.memoryRecord === 'object') {
+            if (!stagedStory && data.memoryRecord && typeof data.memoryRecord === 'object') {
                 var history = store.project.generationHistory || (store.project.generationHistory = []);
                 history = history.filter(function(item) {
                     return item && String(item.sceneId) !== String(scene.id);
@@ -2804,7 +2860,7 @@ var H3DirectorApp = defineComponent({
             removeLastRef: removeLastRef, onRefDrop: onRefDrop,
             generateSkill: generateSkill, stopSkillGeneration: stopSkillGeneration,
             startCardLoop: startCardLoop, stopCardLoop: stopCardLoop,
-            draftStory: draftStory, applyStoryDraft: applyStoryDraft, renderStory: renderStory,
+            generatePlannedStory: generatePlannedStory, renderStory: renderStory,
             applyTailOverlap: function() {
                 Object.assign(store.project, H3_TAIL_OVERLAP_PRESET);
                 markDirty(true);
@@ -3401,35 +3457,25 @@ var PlanPanel = defineComponent({
   </div>
   <div v-show="section==='scenes'" class="h3d-col-body">
     <div class="h3d-card">
-      <label class="h3d-row col"><span class="h3d-label">故事构思</span>
-        <textarea class="h3d-textarea" v-model="store.project.skill.hint" placeholder="可留空让 AI 构思，也可写角色关系或开场线索"></textarea>
+      <label class="h3d-row col"><span class="h3d-label">世界观与角色</span>
+        <textarea class="h3d-textarea" v-model="store.project.storyWorld" maxlength="8000" placeholder="地点、时代、角色身份、关系和必须保留的设定"></textarea>
+      </label>
+      <label class="h3d-row col" style="margin-top:6px"><span class="h3d-label">剧情方向</span>
+        <textarea class="h3d-textarea" v-model="store.project.storyDirection" maxlength="4000" placeholder="写想发生的新事件、角色目标和想要的结局，可留空让 AI 构思"></textarea>
       </label>
       <label class="h3d-row" style="margin:6px 0">本次最多规划
         <input class="h3d-inp sm" type="number" min="1" max="12" v-model.number="store.project.skill.storySceneLimit" style="width:62px"> 场
       </label>
       <div class="h3d-row" style="flex-wrap:wrap;gap:4px">
-        <button class="h3d-btn sm" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active" @click="actions.draftStory">AI 规划</button>
-        <button class="h3d-btn sm primary" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active || !!store.storyDraft" @click="actions.renderStory">补写分镜并运行 H3</button>
-        <button v-if="store.cardLoop.active && store.skillBatch.active" class="h3d-btn sm" @click="actions.stopCardLoop">停止编写</button>
+        <button class="h3d-btn sm primary" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active" @click="actions.generatePlannedStory()">规划并生成剧本</button>
+        <button class="h3d-btn sm" :disabled="store.storyPlanning || store.skillBatch.active || store.cardLoop.active" @click="actions.renderStory">补写分镜并运行 H3</button>
+        <button v-if="store.skillBatch.active" class="h3d-btn sm" :disabled="store.skillBatch.stopRequested" @click="store.cardLoop.active ? actions.stopCardLoop() : actions.stopSkillGeneration()">停止编写</button>
       </div>
       <div v-if="store.project.skill.scheduleMode==='model'" class="h3d-hint" style="margin-top:5px">
         AI 按剧情决定场数，每场 {{ store.project.skill.scheduleMinSeconds }}–{{ store.project.skill.scheduleMaxSeconds }} 秒。
       </div>
       <div v-if="store.storyStatus" class="h3d-mini" role="status" style="margin-top:6px">{{ store.storyStatus }}</div>
-      <div v-if="store.storyDraft" style="margin-top:8px">
-        <strong>已规划 {{ store.storyDraft.scenes.length }} 场 · 待应用</strong>
-        <label class="h3d-row col">世界观与角色<textarea class="h3d-textarea" v-model="store.storyDraft.foundation"></textarea></label>
-        <label class="h3d-row col">剧情大纲<textarea class="h3d-textarea" v-model="store.storyDraft.storyOutline"></textarea></label>
-        <div v-for="(draft,index) in store.storyDraft.scenes" :key="index" style="margin:5px 0">
-          <strong>{{ index+1 }}. {{ draft.title }} · {{ draft.defaultSeconds }}s</strong>
-          <div class="h3d-mini">{{ draft.storyBeat }}</div>
-          <div v-if="draft.castTags?.length" class="h3d-mini">出场参考 {{ draft.castTags.join('、') }}</div>
-        </div>
-        <div class="h3d-row" style="gap:4px">
-          <button class="h3d-btn sm primary" @click="actions.applyStoryDraft">应用规划</button>
-          <button class="h3d-btn sm" @click="store.storyDraft=null;store.storyStatus=''">关闭</button>
-        </div>
-      </div>
+      <div class="h3d-hint" style="margin-top:5px">规划并生成会在整套新剧本完成后替换下方场景列表。</div>
     </div>
     <div class="h3d-card">
       <div class="h3d-card-title">
@@ -4242,7 +4288,7 @@ var EditorPanel = defineComponent({
               规划时读取参考图，按场生成时读取本场启用的图。使用 API 时会向所用模型发送缩略图。
             </div>
             <div v-if="store.generationMode==='ip_two_stage'" class="h3d-hint" style="margin-bottom:8px">
-              给场景图选「首帧锚点」，可选的角色三视图设为「主体 · 人物/角色」。打开「AI 读取参考图」后，两阶段均读取本场素材。
+              角色图可直接用于两阶段生成，开场构图由剧情决定。需要固定开场时，将一张场景图设为「首帧锚点」。
               <details v-if="scene.motionBrief">
                 <summary>查看本场动态简报</summary>
                 <pre style="white-space:pre-wrap;max-height:240px;overflow:auto">{{ JSON.stringify(scene.motionBrief, null, 2) }}</pre>
@@ -4350,16 +4396,17 @@ var EditorPanel = defineComponent({
                 </div>
               </div>
             </div>
-            <textarea class="h3d-textarea" style="min-height:60px;margin-bottom:8px" v-model="store.project.skill.hint" placeholder="给模型的额外指令（如：风格偏赛博朋克、主角 Nali 是龙女仆）"></textarea>
+            <textarea class="h3d-textarea" style="min-height:60px;margin-bottom:8px" v-model="store.project.skill.hint" placeholder="额外拍摄要求（如：保持服装，运镜克制）"></textarea>
             <div v-if="store.skillBatch.active || store.skillBatch.status" style="margin:0 0 7px">
               <div class="h3d-row" style="justify-content:space-between"><span class="h3d-mini">{{ store.skillBatch.status }}</span><span class="h3d-mini">{{ store.skillBatch.completed }}/{{ store.skillBatch.sceneIds.length }}</span></div>
               <div class="h3d-bar"><i :style="{width:((store.skillBatch.completed + store.skillBatch.failed) / Math.max(1,store.skillBatch.sceneIds.length) * 100)+'%'}"></i></div>
               <div v-if="store.skillBatch.lastError" class="h3d-mini" style="color:var(--h3d-danger);margin-top:3px">{{ store.skillBatch.lastError }}</div>
             </div>
             <div class="h3d-row" style="gap:6px">
-              <button v-if="store.generationMode==='continue' && !store.continuation" class="h3d-btn primary" :disabled="store.storyPlanning || store.cardLoop.active || store.skillBatch.active || !!store.storyDraft" @click="actions.renderStory" style="flex:1">生成首段并接续</button>
-              <button v-else class="h3d-btn" :class="{primary:store.generationMode==='continue'}" :disabled="store.cardLoop.active || store.skillBatch.active" @click="actions.generateSkill('current')" style="flex:1">{{ store.generationMode==='continue' ? '续写下一段' : '🎬 生成当前' }}</button>
-              <button v-if="!store.skillBatch.active && !store.cardLoop.active && store.generationMode!=='continue'" class="h3d-btn primary" @click="actions.generateSkill('all')" style="flex:1">🎬 生成全部 {{ store.scenes.length }} 场景</button>
+              <button v-if="store.generationMode==='continue' && !store.continuation" class="h3d-btn primary" :disabled="store.storyPlanning || store.cardLoop.active || store.skillBatch.active" @click="actions.renderStory" style="flex:1">生成首段并接续</button>
+              <button v-else class="h3d-btn" :class="{primary:store.generationMode==='continue'}" :disabled="store.storyPlanning || store.cardLoop.active || store.skillBatch.active" @click="actions.generateSkill('current')" style="flex:1">{{ store.generationMode==='continue' ? '续写下一段' : '生成当前场' }}</button>
+              <button v-if="!store.skillBatch.active && !store.cardLoop.active && store.generationMode!=='continue'" class="h3d-btn" :disabled="store.storyPlanning" @click="actions.generateSkill('all')" style="flex:1">生成已有 {{ store.scenes.length }} 场</button>
+              <button v-if="!store.skillBatch.active && !store.cardLoop.active && store.generationMode!=='continue'" class="h3d-btn primary" :disabled="store.storyPlanning" @click="actions.generatePlannedStory()" style="flex:1">规划并生成剧本</button>
               <button v-if="store.skillBatch.active" class="h3d-btn danger" @click="actions.stopSkillGeneration" style="flex:1">■ 生成后停止</button>
             </div>
           </div>
@@ -4537,7 +4584,8 @@ app.registerExtension({
         };
         console.log('[EagleH3Director] matched EagleH3DirectorNode, mounting...');
 
-        var hiddenStateNames = new Set(['h3_state', 'scene_index', 'LLM_HINT', 'skill_request']);
+        var hiddenStateNames = new Set(['h3_state', 'scene_index', 'skill_request']);
+        installHiddenWidgetInputCleanup(nodeType, hiddenStateNames);
         // Preview-oriented Eagle nodes share a predictable 960x720 starting
         // frame.  The three columns scroll internally and their split ratios
         // remain user controlled after creation.

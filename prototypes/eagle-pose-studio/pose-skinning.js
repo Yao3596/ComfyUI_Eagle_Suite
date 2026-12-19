@@ -385,3 +385,76 @@ export function posedFloor(root, markers) {
   return { height, contacts: sorted.filter(([, gap]) => gap <= .005).map(([name]) => name),
     nearby: sorted.filter(([, gap]) => gap > .005).map(([name]) => name) };
 }
+
+// The modular meshes have a single lower-arm joint. Split its weight between
+// successive twists, leaving the wrist pivot, fingers and editable rig intact.
+// Run once in bind pose, after measuring arm morphs and before first render.
+export function addForearmRoll(mesh, THREE) {
+  const base = mesh?.skeleton;
+  if (!base || base.bones.some(b => b.name.startsWith('eagle_roll_'))) return;
+  const { position, skinIndex, skinWeight } = mesh.geometry.attributes;
+  const steps = 5;
+  if (!position || skinWeight?.itemSize !== 4 || skinIndex?.itemSize !== 4 ||
+      skinWeight.normalized || skinIndex.normalized || base.bones.length + 2 * steps > 255) return;
+  const bones = base.bones.slice(), inverses = base.boneInverses.slice();
+  const drivers = new Map();
+  for (const side of ['l','r']) {
+    const index = base.bones.findIndex(b => b.name === 'lowerarm_' + side);
+    const arm = bones[index], hand = arm?.children.find(b => b.name === 'hand_' + side);
+    if (!hand || hand.position.lengthSq() < 1e-8) continue;
+    const axis = hand.position.clone().normalize(), length = hand.position.length();
+    const unbind = hand.quaternion.clone().invert(), delta = new THREE.Quaternion();
+    const local = inverses[index].clone().multiply(mesh.bindMatrix);
+    const ids = [index];
+    for (let step = 1; step <= steps; step++) {
+      const helper = new THREE.Bone();
+      helper.name = 'eagle_roll_' + side + '_' + step;
+      // Derive roll from the current wrist quaternion on every world update,
+      // including IK, timeline playback, undo and loading an existing pose.
+      helper.updateMatrix = function () {
+        delta.copy(hand.quaternion).multiply(unbind).normalize();
+        const dot = delta.x * axis.x + delta.y * axis.y + delta.z * axis.z;
+        const angle = 2 * Math.atan2(dot * (delta.w < 0 ? -1 : 1), Math.abs(delta.w));
+        this.quaternion.setFromAxisAngle(axis, angle * step / steps);
+        THREE.Bone.prototype.updateMatrix.call(this);
+      };
+      arm.add(helper);
+      ids.push(bones.length);
+      bones.push(helper);
+      // Same origin and bind as the forearm, even after changing leg length.
+      inverses.push(inverses[index]);
+    }
+    drivers.set(index,{ axis, length, local, ids });
+  }
+  if (!drivers.size) return;
+  const indices = skinIndex.clone(), weights = skinWeight.clone();
+  const p = new THREE.Vector3();
+  for (let i = 0; i < position.count; i++) {
+    for (let k = 0; k < 4; k++) {
+      const driver = drivers.get(skinIndex.getComponent(i,k));
+      const w = skinWeight.getComponent(i,k);
+      if (!driver || !w) continue;
+      p.fromBufferAttribute(position,i).applyMatrix4(driver.local);
+      const t = p.dot(driver.axis) / driver.length;
+      const u = THREE.MathUtils.smoothstep(t, .1, .97) * steps;
+      if (u <= 0) continue;
+      const lo = Math.floor(u), mix = u - lo;
+      let free = -1;
+      for (let j = 0; j < 4 && mix; j++) if (skinWeight.getComponent(i,j) === 0) { free=j; break; }
+      if (free < 0) {
+        // Preserve all other influences on a fully weighted vertex.
+        indices.setComponent(i,k,driver.ids[Math.round(u)]);
+      } else {
+        indices.setComponent(i,k,driver.ids[lo]);
+        indices.setComponent(i,free,driver.ids[lo+1]);
+        weights.setComponent(i,k,w*(1-mix));
+        weights.setComponent(i,free,w*mix);
+      }
+      break;
+    }
+  }
+  mesh.geometry.setAttribute('skinIndex',indices);
+  mesh.geometry.setAttribute('skinWeight',weights);
+  mesh.skeleton = new THREE.Skeleton(bones,inverses);
+  mesh.skeleton.bones.slice(base.bones.length).forEach(b=>b.updateWorldMatrix(true,false));
+}

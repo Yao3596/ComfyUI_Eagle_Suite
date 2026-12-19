@@ -67,8 +67,14 @@ function ensureEditorSize(node) {
 }
 
 function ensureInputPorts(node) {
-  if (!node.inputs?.some(input => input.name === POSE_REFERENCE_INPUT)) {
-    node.addInput?.(POSE_REFERENCE_INPUT, "IMAGE", { localized_name: "参考图像" });
+  const reference = node.inputs?.find(input => input.name === POSE_REFERENCE_INPUT);
+  const label = "参考图像 / 视频";
+  if (reference) {
+    // Old workflows restore the IMAGE slot after node creation. Preserve its link and position.
+    reference.type = "IMAGE,VIDEO";
+    reference.localized_name = label;
+  } else {
+    node.addInput?.(POSE_REFERENCE_INPUT, "IMAGE,VIDEO", { localized_name: label });
   }
   if (!node.inputs?.some(input => input.name === POSE_MODEL_INPUT)) {
     node.addInput?.(POSE_MODEL_INPUT, "MESH", { localized_name: "角色网格" });
@@ -205,7 +211,7 @@ const PoseStudioApp = defineComponent({
       if (changed && referenceRequest) {
         const { id } = referenceRequest;
         stopReference();
-        post({ type: "eagle-pose:reference-result", id, error: "参考图像连线已更改，请重新估计。" });
+        post({ type: "eagle-pose:reference-result", id, error: "参考图像或视频连线已更改，请重新读取。" });
       }
       if (status.value === "ready") {
         post({ type: "eagle-pose:reference-connection", connected: editor.hasReference() });
@@ -213,15 +219,16 @@ const PoseStudioApp = defineComponent({
     }
 
     async function readReference(id) {
-      if (!Number.isSafeInteger(id) || id <= 0 || referenceRequest) return;
+      if (!Number.isSafeInteger(id) || id <= 0 || referenceRequest?.id === id) return;
+      stopReference();
       const request = { id, controller: new AbortController() };
       referenceRequest = request;
       try {
-        const { blob, name } = await editor.readReference(request.controller.signal);
-        if (referenceRequest === request) post({ type: "eagle-pose:reference-result", id, blob, name });
+        const media = await editor.readReference(request.controller.signal);
+        if (referenceRequest === request) post({ type: "eagle-pose:reference-result", id, ...media });
       } catch (error) {
         if (referenceRequest === request) {
-          post({ type: "eagle-pose:reference-result", id, error: error.message || "无法读取连线图像。" });
+          post({ type: "eagle-pose:reference-result", id, error: error.message || "无法读取连线图像或视频。" });
         }
       } finally {
         if (referenceRequest === request) referenceRequest = null;
@@ -391,6 +398,8 @@ const PoseStudioApp = defineComponent({
         finishCapture(event.data.message || "无法生成姿势输出，请重新运行。");
       } else if (status.value === "ready" && event.data?.type === "eagle-pose:read-reference") {
         void readReference(event.data.id);
+      } else if (event.data?.type === "eagle-pose:cancel-reference" && referenceRequest?.id === event.data.id) {
+        stopReference();
       } else if (status.value === "ready" && event.data?.type === "eagle-pose:read-model") {
         void readModel(event.data.id);
       } else if (status.value === "ready" && event.data?.type === "eagle-pose:focus" && typeof event.data.active === "boolean") {

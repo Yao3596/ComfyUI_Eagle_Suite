@@ -64,6 +64,8 @@ def install_gate(page, frontend, web, modern, navigation):
             const target = window.LiteGraph.createNode('LoadImage');
             target.pos = [2100, 150 + i * 200];
             app.graph.add(target);
+            // The strength slider only appears when a reference is connected.
+            if (i === 0) target.connect(0, gate, gate.findInputSlot('对比图像'));
         }
         gate.onExecuted({eagle_review:[{state:'pending', token:'fixture',
             images:[{filename:'candidate.png', type:'temp'}],

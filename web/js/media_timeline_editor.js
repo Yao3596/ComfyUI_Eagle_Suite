@@ -3,6 +3,7 @@ import { api } from "../../../scripts/api.js";
 import { createApp, ref, computed, nextTick, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 import { queueNodeTask } from "./review_gate_flow.js";
+import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 
 const STYLE_ID = "eagle-media-timeline-editor-style";
 const HIDDEN_WIDGETS = new Set([
@@ -817,6 +818,7 @@ app.registerExtension({
   name: "EagleSuite.MediaTimelineEditor",
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "EagleMediaTimelineEditor") return;
+    installHiddenWidgetInputCleanup(nodeType, HIDDEN_WIDGETS);
     const inputDefs = nodeData?.input || nodeData?.inputs;
     for (const groupName of ["required", "optional"]) {
       const group = inputDefs?.[groupName];

@@ -291,6 +291,7 @@
       <div id="motion-controls" class="motion-controls" role="group" aria-label="动作播放" hidden>
         <button type="button" class="button compact" data-action="toggle-motion" aria-pressed="false">播放</button>
         <label class="motion-timeline"><input id="motion-time" type="range" min="0" max="0" step="any" value="0" aria-label="动作时间"><output id="motion-label" for="motion-time"></output></label>
+        <button type="button" class="button compact primary" data-action="bake-motion">写入 K 帧</button>
         <button type="button" class="button compact" data-action="commit-motion">应用当前帧</button>
         <button type="button" class="button compact" data-action="close-motion">关闭播放</button>
       </div>
@@ -301,7 +302,8 @@
           <button type="button" class="button compact" id="key-next" title="下一个关键帧" aria-label="下一个关键帧">◆▶</button>
           <button type="button" class="button compact primary" id="key-save" title="记录当前姿态、镜头和灯光（K）">插入 K 帧</button>
           <button type="button" class="button compact" id="key-delete" title="删除当前关键帧">删除</button>
-          <label><input type="number" id="key-duration" aria-label="时长（秒）" min="1" max="60" value="5"> 秒</label>
+          <button type="button" class="button compact" data-action="export-sequence">导出序列</button>
+          <label><input type="number" id="key-duration" aria-label="时长（秒）" min="0.01" step="any" max="60" value="5"> 秒</label>
           <label><input type="number" id="key-fps" aria-label="帧率" min="1" max="60" value="30"> fps</label>
         </div>
         <div class="key-track">
@@ -443,7 +445,7 @@
             <label class="joint-limit-toggle" title="移动整个人物，让最低的可见表面贴地。需要腾空时请关闭。">
               <input type="checkbox" id="ground-snap" aria-describedby="ground-contact">地面吸附
             </label>
-            <label class="joint-limit-toggle"><input type="checkbox" id="joint-limits" checked>关节限位</label>
+            <label class="joint-limit-toggle"><input type="checkbox" id="joint-limits" checked>关节限位 · 舞蹈柔韧度</label>
             <label class="joint-limit-toggle" title="拖动手腕时，尽量让手掌和手指停在躯干表面"><input type="checkbox" id="hand-contact" checked>手腕拖动防穿模（躯干）</label>
           </div>
         </details>
@@ -574,13 +576,15 @@
         <label class="field reference-model"><span>识别模型</span><select id="reference-model">
           <option value="sam3d">SAM 3D Body · 三维骨骼</option>
           <option value="wholebody">WholeBody · 二维全身关键点</option>
+          <option value="mediapipe">MediaPipe · 快速三维</option>
         </select></label>
         <label class="joint-limit-toggle" title="按图像亮度估算，保留原有灯距、颜色和强度"><input type="checkbox" id="estimate-light">同时估算并应用主光方向</label>
         <div class="reference-actions">
           <button type="button" class="button compact" data-action="pick-image">选择识别图</button>
           <button type="button" class="button compact" data-action="detect" disabled>估计姿势</button>
-          <button type="button" class="button compact" data-action="detect-connected" title="接入参考图像后估计骨骼" hidden disabled>从连线估计姿势</button>
-          <input type="file" id="reference-file" accept="image/*" hidden>
+          <button type="button" class="button compact" data-action="detect-connected" title="图像直接估计姿势，图像批次或视频进入动作捕捉" hidden disabled>读取连线图像 / 视频</button>
+          <button type="button" class="button compact" data-action="open-mocap">动作捕捉 · 视频 / NPZ</button>
+          <input type="file" id="reference-file" accept="image/*,video/*,.npz,.json" hidden>
         </div>
         <p id="detection-image-name" class="panel-note detection-image-name" hidden></p>
         <p id="reference-status" class="panel-note" role="status"></p>
@@ -636,6 +640,86 @@
       <button type="button" class="button primary" data-action="execute-batch" disabled>导出选中镜头</button>
     </div>
   </dialog>
+  <dialog id="mocap-dialog" class="output-dialog motion-dialog" aria-labelledby="motion-heading">
+    <div class="dialog-heading">
+      <h2 id="motion-heading">动作捕捉</h2>
+      <button type="button" class="button compact" data-action="close-mocap">关闭</button>
+    </div>
+    <div class="motion-body">
+      <div class="motion-source">
+        <input type="file" id="motion-file" accept="video/*,.mkv,.npz,.json" hidden>
+        <button type="button" class="button compact" data-action="pick-motion">选择视频或动作文件</button>
+        <span id="motion-name">支持视频、RGBMocap / ExMR 的 NPZ 和 Eagle 动作 JSON</span>
+      </div>
+      <fieldset id="motion-options">
+        <div id="motion-sampling">
+          <label class="field"><span>识别模型</span><select id="motion-model">
+            <option value="mediapipe">MediaPipe · 快速三维</option>
+            <option value="wholebody">WholeBody · 二维全身</option>
+            <option value="sam3d">SAM 3D Body · 逐帧三维</option>
+            <option value="exmr">ExMR · 独立环境</option>
+          </select></label>
+          <div class="motion-video-fields">
+            <label class="field"><span>开始（秒）</span><input type="number" id="motion-start" min="0" step="any" value="0"></label>
+            <label class="field"><span>时长（秒）</span><input type="number" id="motion-duration" min=".1" max="60" step="any" value="6"></label>
+            <label class="field"><span>采样帧率</span><input type="number" id="motion-fps" min="2" max="30" step="1" value="8"></label>
+            <label class="field" hidden><span>原始帧率</span><input type="number" id="motion-source-fps" min="1" max="240" step="any" value="24"></label>
+          </div>
+          <p class="panel-note" id="motion-hint"></p>
+        </div>
+        <div class="motion-params">
+          <label class="field"><span>动作平滑 <output id="motion-smooth-value">40%</output></span><input id="motion-smooth" type="range" min="0" max="100" value="40"></label>
+          <label class="field"><span>K 帧精简</span><select id="motion-tolerance">
+            <option value="0">逐帧保留</option><option value="0.5">精细 · 0.5°</option>
+            <option value="1" selected>标准 · 1°</option><option value="2">简洁 · 2°</option><option value="4">精简 · 4°</option>
+          </select></label>
+          <label><input type="checkbox" id="motion-foot" checked> 估算触地并稳脚</label>
+          <label><input type="checkbox" id="motion-auto" checked> 自动写入空时间轴</label>
+        </div>
+      </fieldset>
+      <details id="motion-inventory">
+        <summary>本机模型与存放路径</summary>
+        <p class="panel-note" id="motion-exmr"></p>
+        <div id="motion-files"></div>
+      </details>
+      <p id="motion-status" class="panel-note" role="status"></p>
+      <progress id="motion-progress" hidden></progress>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="button compact" data-action="cancel-motion" disabled>取消处理</button>
+      <button type="button" class="button primary" data-action="load-motion" disabled>提取动作</button>
+    </div>
+  </dialog>
+  <dialog id="sequence-dialog" class="output-dialog motion-dialog" aria-labelledby="sequence-heading">
+    <div class="dialog-heading">
+      <h2 id="sequence-heading">导出动作序列</h2>
+      <button type="button" class="button compact" data-action="close-sequence">关闭</button>
+    </div>
+    <div class="motion-body">
+      <div class="motion-params">
+        <label class="field"><span>图像类型</span><select id="sequence-mode">
+          <option value="all">白模、深度、OpenPose</option><option value="white">白模</option>
+          <option value="depth">深度</option><option value="pose">OpenPose</option>
+        </select></label>
+        <label class="field"><span>采样间隔（帧）</span><input type="number" id="sequence-step" min="1" step="1" value="1"></label>
+      </div>
+      <p class="panel-note">ZIP 包含连号 PNG、逐帧姿态、完整 K 帧和播放清单。每次最多 600 帧、512 MiB。</p>
+      <p class="panel-note" id="sequence-status" role="status"></p>
+      <progress id="sequence-progress" hidden></progress>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="button compact" data-action="cancel-sequence" disabled>取消导出</button>
+      <button type="button" class="button primary" data-action="save-sequence">导出 ZIP</button>
+    </div>
+  </dialog>
+  <dialog id="replace-dialog" class="output-dialog motion-dialog" aria-labelledby="replace-heading">
+    <div class="dialog-heading"><h2 id="replace-heading">替换当前角色的 K 帧？</h2></div>
+    <p class="motion-body" id="replace-info"></p>
+    <div class="dialog-footer">
+      <button type="button" class="button compact" data-action="close-replace" autofocus>保留原时间轴</button>
+      <button type="button" class="button primary" data-action="confirm-replace">替换 K 帧</button>
+    </div>
+  </dialog>
   <dialog id="library-dialog" class="output-dialog action-library" aria-labelledby="library-heading">
     <div class="dialog-heading"><h2 id="library-heading">动作库</h2><p id="library-status" class="panel-note" role="status"></p><button type="button" class="button compact" data-action="close-library">关闭</button></div>
     <div class="dialog-body action-library-body">
@@ -665,20 +749,10 @@
             <button type="button" class="button compact" data-action="delete-personal" disabled>删除</button>
           </div>
         </section>
-        <section class="action-library-video" aria-labelledby="motion-heading">
-          <h3 id="motion-heading">视频动作</h3>
-          <input type="file" id="motion-file" accept="video/*" hidden>
-          <div class="motion-video-fields">
-            <label class="field"><span>帧／秒</span><input type="number" id="motion-fps" min="2" max="8" step="1" value="4"></label>
-            <label class="field"><span>起点（秒）</span><input type="number" id="motion-start" min="0" step=".1" value="0"></label>
-            <label class="field"><span>时长（秒）</span><input type="number" id="motion-duration" min=".1" step=".1" value="6"></label>
-          </div>
-          <div class="action-library-buttons">
-            <button type="button" class="button compact" data-action="pick-motion">选择视频</button>
-            <button type="button" class="button compact" data-action="load-motion" disabled>提取动作</button>
-            <button type="button" class="button compact" data-action="cancel-motion" disabled>取消分析</button>
-          </div>
-          <p id="motion-status" class="panel-note" role="status"></p>
+        <section class="action-library-video">
+          <h3>视频动作</h3>
+          <button type="button" class="button compact" data-action="library-mocap">动作捕捉与导入</button>
+          <p class="panel-note">提取视频姿势，或导入 RGBMocap / ExMR 动作，写入可编辑的 K 帧。</p>
         </section>
       </div>
     </div>

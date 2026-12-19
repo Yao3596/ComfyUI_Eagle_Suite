@@ -141,7 +141,22 @@ function mhrPoints(value, axes, label) {
   return targets(points, label, '3d', localDetail(head, feet, hands));
 }
 
-function namedPoints(value, axes) {
+function namedDetail(detail, axes) {
+  if (!record(detail)) return undefined;
+  const at = value => pointOf(value, axes);
+  const face = ['nose', 'leftEye', 'rightEye', 'leftEar', 'rightEar', 'chin'];
+  const head = headDetail(Object.fromEntries(face.map(key => [key, at(detail.head?.[key])])));
+  const feet = {}, hands = {};
+  for (const side of ['left', 'right']) {
+    const foot = detail.feet?.[side];
+    if (record(foot)) feet[side] = footDetail(at(foot.heel), at(foot.bigToe), at(foot.smallToe), at(foot.ankle));
+    const hand = detail.hands?.[side];
+    if (Array.isArray(hand) && hand.length === 21) hands[side] = handDetail(hand.map(at));
+  }
+  return localDetail(head, feet, hands);
+}
+
+function namedPoints(value, axes, detail) {
   const points = {};
   for (const [name, valuePoint] of Object.entries(value)) {
     const key = aliases.get(normalize(name));
@@ -149,7 +164,7 @@ function namedPoints(value, axes) {
     const point = pointOf(valuePoint, axes);
     if (point && (!points[key] || normalize(name) === normalize(key))) points[key] = point;
   }
-  return targets(points, '命名 3D 关节', '3d');
+  return targets(points, '命名 3D 关节', '3d', namedDetail(detail, axes));
 }
 
 function pixelReader(rows, length) {
@@ -274,8 +289,8 @@ export function parsePose(input) {
   if (Array.isArray(person.keypoints_3d)) {
     return mhrPoints(person.keypoints_3d, axisConvention(axes, cameraAxes), 'MHR70 · 相机坐标');
   }
-  if (record(person.points)) return namedPoints(person.points, axisConvention(axes, worldAxes));
-  if (record(person.keypoints_3d)) return namedPoints(person.keypoints_3d, axisConvention(axes, cameraAxes));
+  if (record(person.points)) return namedPoints(person.points, axisConvention(axes, worldAxes), person.detail);
+  if (record(person.keypoints_3d)) return namedPoints(person.keypoints_3d, axisConvention(axes, cameraAxes), person.detail);
   if (Array.isArray(person.pose_keypoints_2d)) return openPose(person);
   throw new Error('未识别出姿态。请提供 Eagle、SAM 3D Body 或 OpenPose COCO18 JSON。');
 }

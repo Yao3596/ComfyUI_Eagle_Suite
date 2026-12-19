@@ -50,7 +50,9 @@ from .memory_node import EagleMemoryReleaseNode
 from .moss_layout_node import EagleMossLayoutDirector
 from .moss_prompt_assist import EagleMossPromptAssist
 from .pose_studio_node import EaglePoseStudio
+from .packaging_studio import EaglePackagingStudio
 from .pose_model_node import EagleHunyuan3DGenerate, EaglePosePreviewMesh
+from .pose_media_node import EaglePosePreviewMedia
 from . import moss_layout_routes  # noqa: F401
 
 # ── 工具节点 ─────────────────────────────────────────────
@@ -115,8 +117,10 @@ NODE_CLASS_MAPPINGS = {
     "EagleMossLayoutDirector": EagleMossLayoutDirector,
     "EagleMossPromptAssist": EagleMossPromptAssist,
     "EaglePoseStudio": EaglePoseStudio,
+    "EaglePackagingStudio": EaglePackagingStudio,
     "EagleHunyuan3DGenerate": EagleHunyuan3DGenerate,
     "EaglePosePreviewMesh": EaglePosePreviewMesh,
+    "EaglePosePreviewMedia": EaglePosePreviewMedia,
 
     # Danbooru
     "DanbooruVueSearchNode": DanbooruVueSearchNode,
@@ -196,8 +200,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
     "EagleMossPromptAssist": "MOSS AI 补全",
     "EaglePoseStudio": "🦅 角色姿势工作台",
+    "EaglePackagingStudio": "包装预览台",
     "EagleHunyuan3DGenerate": "🦅 混元 3D 角色网格生成",
     "EaglePosePreviewMesh": "Eagle Pose Mesh Preview",
+    "EaglePosePreviewMedia": "Eagle Pose Media Preview",
     # Danbooru
     "DanbooruVueSearchNode": "🦅 Danbooru 标签搜索",
 
@@ -280,6 +286,7 @@ _CATEGORY_GROUPS = {
         EagleImageCollage,
         EagleMossLayoutDirector,
         EaglePoseStudio,
+        EaglePackagingStudio,
         EagleHunyuan3DGenerate,
     ),
     f"{MENU_ROOT}/H3 导演台": (

@@ -130,7 +130,13 @@ class ImageMaskEditorTests(unittest.TestCase):
         self.assertLessEqual(required["百万像素"][1]["step"], 0.01)
         optional = inputs["optional"]
         self.assertEqual(["edit_layers", "legacy_resize", "image_input", "sam_model", "clip", "sam_text",
-                          "sam_prompt", "sam_auto", "editor_adjustments", "editor_request"], list(optional))
+                          "sam_prompt", "sam_auto", "editor_adjustments", "editor_request", "layer_images",
+                          "image_transparency"], list(optional))
+        self.assertEqual("MASK", optional["image_transparency"][0])
+        self.assertEqual("底图透明区", optional["image_transparency"][1]["display_name"])
+        self.assertTrue(optional["image_transparency"][1]["lazy"])
+        self.assertEqual("IMAGE", optional["layer_images"][0])
+        self.assertTrue(optional["layer_images"][1]["lazy"])
         self.assertEqual("IMAGE", optional["image_input"][0])
         model_type, model_options = optional["sam_model"]
         self.assertEqual(model_type, "SAM_MODEL,MODEL")
@@ -332,6 +338,217 @@ class ImageMaskEditorTests(unittest.TestCase):
         self.assert_shape(resized, 4, 2)
         self.assertAlmostEqual(128 / 255, resized[1][0, 0, 0].item())
         self.assertEqual(0, resized[1][0, 0, 3].item())
+
+    def test_png_background_replaces_automatic_alpha_but_not_manual_or_sam_masks(self):
+        self.save_png("source.png", (6, 4), (255, 0, 0, 128))
+        settings = json.dumps({"png_background": "#0000ff"})
+        rgb, mask = self.run_editor("source.png", editor_adjustments=settings)[:2]
+        torch.testing.assert_close(rgb[0, 0, 0], torch.tensor([128, 0, 127]) / 255)
+        self.assertEqual(0, mask.max().item())
+        for old in ("", '{"png_background":"alpha"}'):
+            rgb, mask = self.run_editor("source.png", editor_adjustments=old)[:2]
+            torch.testing.assert_close(rgb[0, 0, 0], torch.tensor([255, 127, 127]) / 255)
+            self.assertAlmostEqual(127 / 255, mask.min().item())
+        manual = "eagle_image_editor/brush.png"
+        self.save_png(manual, (6, 4), (0, 0, 0, 42))
+        manifest = json.dumps(dict(source="source.png", mask=manual))
+        result = self.run_editor("source.png", edit_layers=manifest, editor_adjustments=settings)
+        self.assertAlmostEqual(42 / 255, result[1].min().item())
+        predictor = PointPredictor()
+        routed = self.run_editor("source.png", editor_adjustments=settings, sam_model=predictor,
+                                 editor_request=self.segment_request("source.png"))
+        self.assertEqual(6, routed["result"][1].sum().item())
+        self.assertEqual([128, 0, 127], predictor.calls[1][0][0, 0].tolist())
+        for color in ("#abc", "#1234567", "red", 0, None):
+            serialized = json.dumps(dict(png_background=color))
+            self.assertIsInstance(self.node.VALIDATE_INPUTS("source.png", editor_adjustments=serialized), str)
+            with self.assertRaises(ValueError):
+                self.run_editor("source.png", editor_adjustments=serialized)
+
+    def test_linked_rgba_background_keeps_original_preview_and_identity(self):
+        frame = torch.tensor([[[[1., 0., 0., 0.25], [0., 0., 1., 0.]]]])
+        previous = self.run_editor("", image_input=frame)
+        updated = self.run_editor("", image_input=frame, editor_adjustments='{"png_background":"#00FF00"}')
+        self.assertEqual(previous["ui"], updated["ui"])
+        rgb, mask = updated["result"][:2]
+        torch.testing.assert_close(rgb[0, 0], torch.tensor([[0.25, 0.75, 0.], [0., 1., 0.]]))
+        self.assertEqual(0, mask.max().item())
+        torch.testing.assert_close(previous["result"][1], 1 - frame[..., 3])
+        with self.temp_image(updated["ui"]["eagle_image_editor"][0]["image"]) as raw:
+            self.assertEqual((0, 0, 255, 0), raw.getpixel((1, 0)))
+
+    def test_load_image_transparency_uses_first_frame_for_background_identity_and_sam(self):
+        from nodes import LoadImage
+
+        self.save_png("source.png", (6, 4), (255, 0, 0, 128))
+        image, mask = LoadImage().load_image("source.png")
+        settings = '{"png_background":"#0000ff"}'
+        inputs = dict(image_input=image, image_transparency=torch.cat((mask, torch.ones_like(mask))),
+                      editor_adjustments=settings)
+        result = self.run_editor("", **inputs)
+        rgb, global_mask = result["result"][:2]
+        torch.testing.assert_close(rgb[0, 0, 0], torch.tensor([128, 0, 127]) / 255)
+        self.assertEqual(0, global_mask.max().item())
+        payload = result["ui"]["eagle_image_editor"][0]
+        with self.temp_image(payload["image"]) as raw:
+            self.assertEqual((255, 0, 0, 128), raw.getpixel((0, 0)))
+        old = self.run_editor("", image_input=image, image_transparency=mask[0])
+        self.assertEqual(payload, old["ui"]["eagle_image_editor"][0])
+        torch.testing.assert_close(old["result"][1], mask.cpu())
+        request = self.segment_request(payload["source"])
+        predictor = PointPredictor()
+        segmented = self.run_editor("", **inputs, sam_model=predictor, editor_request=request)
+        self.assertEqual([128, 0, 127], predictor.calls[1][0][0, 0].tolist())
+        self.assertEqual(6, segmented["result"][1].sum().item())
+        self.assertEqual(["sam_model"], self.node.check_lazy_status(
+            "", **inputs, sam_model=None, editor_request=request))
+        inputs["image_transparency"] = torch.ones_like(mask)
+        self.assertEqual([], self.node.check_lazy_status("", **inputs, sam_model=None, editor_request=request))
+        changed = self.run_editor("", **inputs)
+        self.assertNotEqual(payload["source"], changed["ui"]["eagle_image_editor"][0]["source"])
+        torch.testing.assert_close(changed["result"][0][0, 0, 0], torch.tensor([0., 0., 1.]))
+
+    def test_transparency_skips_local_rgba_and_load_image_placeholder_and_validates_sizes(self):
+        frame = torch.ones((1, 4, 6, 3))
+        self.save_png("source.png", (6, 4))
+        placeholder = torch.zeros((1, 64, 64))
+        self.assertEqual(self.run_editor("", image_input=frame)["ui"], self.run_editor(
+            "", image_input=frame, image_transparency=placeholder)["ui"])
+        self.assertEqual(["image_transparency"], self.node.check_lazy_status(
+            "", image_input=frame, image_transparency=None))
+        for invalid in (torch.ones_like(placeholder), torch.ones((1, 2, 3)), torch.empty((0, 4, 6))):
+            with self.assertRaisesRegex(ValueError, "底图透明区"):
+                self.run_editor("", image_input=frame, image_transparency=invalid)
+        rgba = torch.cat((frame, torch.full((1, 4, 6, 1), 0.25)), dim=-1)
+        for linked in (None, rgba):
+            self.assertEqual([], self.node.check_lazy_status(
+                "source.png", image_input=linked, image_transparency=None))
+            output = self.run_editor("source.png", image_input=linked, image_transparency=torch.ones_like(placeholder))
+            self.assertEqual(0 if linked is None else 0.75, (output if linked is None else output["result"])[1].max())
+
+    def test_overlay_masks_affect_only_their_own_layer_under_existing_paint(self):
+        self.save_png("source.png", (6, 1), (0, 255, 0, 0))
+        bottom = "eagle_image_editor/lower.png"
+        upper = "eagle_image_editor/upper.png"
+        mask = "eagle_image_editor/local.png"
+        paint = "eagle_image_editor/paint.png"
+        self.save_png(bottom, (4, 1), (0, 0, 255, 255))
+        self.save_png(upper, (4, 1), (255, 0, 0, 128))
+        local = Image.new("RGBA", (4, 1))
+        local.putalpha(Image.frombytes("L", (4, 1), bytes([0, 255, 128, 255])))
+        local.save(self.input / mask)
+        drawing = Image.new("RGBA", (6, 1))
+        drawing.putpixel((4, 0), (0, 255, 0, 255))
+        drawing.save(self.input / paint)
+        bounds = dict(x=1, y=0, width=4, height=1)
+        overlay = dict(bounds, image=upper, mask=mask, opacity=0.5)
+        manifest = dict(source="source.png", paint=paint, overlays=[
+            dict(bounds, image=bottom), overlay, dict(bounds, image=bottom, visible=False)])
+
+        def render():
+            rgb, main = self.run_editor("source.png", edit_layers=json.dumps(manifest))[:2]
+            self.assertEqual(1, main.min().item())
+            return (rgb[0, 0] * 255).round().int().tolist()
+
+        white, red, blue, green, feather = [255] * 3, [64, 0, 191], [0, 0, 255], [0, 255, 0], [32, 0, 223]
+        self.assertEqual([white, red, blue, feather, green, white], render())
+        overlay["inverted"] = True
+        self.assertEqual([white, blue, red, feather, green, white], render())
+        del overlay["mask"]
+        self.assertEqual([white, blue, blue, blue, green, white], render())
+        with Image.open(self.input / "source.png") as unchanged:
+            self.assertEqual((0, 255, 0, 0), unchanged.getpixel((0, 0)))
+
+    def test_overlay_rotation_uses_layer_center_and_transforms_mask_with_image(self):
+        self.save_png("source.png", (5, 5), (0, 0, 0, 255))
+        image = "eagle_image_editor/strip.png"
+        mask = "eagle_image_editor/strip-mask.png"
+        strip = Image.new("RGB", (3, 1))
+        strip.putdata([(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+        strip.save(self.input / image)
+        local = Image.new("RGBA", (3, 1))
+        local.putpixel((0, 0), (255, 255, 255, 255))
+        local.save(self.input / mask)
+        layer = dict(image=image, mask=mask, x=1, y=2, width=3, height=1, rotation=90)
+
+        def render():
+            manifest = json.dumps(dict(source="source.png", overlays=[layer]))
+            return self.run_editor("source.png", edit_layers=manifest)[0][0]
+
+        rgb = render()
+        self.assertEqual(2, torch.count_nonzero(rgb).item())
+        self.assertEqual([0, 1, 0], rgb[2, 2].tolist())
+        self.assertEqual([0, 0, 1], rgb[3, 2].tolist())
+        layer.update(x=-499997.5, y=-499997.5, width=1000000, height=1000000, rotation=-30.5)
+        self.assertEqual([0, 1, 0], render()[2, 2].tolist())
+        layer.update(x=-20000, y=-20000, width=200, height=300)
+        self.assertEqual(0, torch.count_nonzero(render()).item())
+
+    def test_overlay_paths_dimensions_validation_and_fingerprints(self):
+        self.save_png("source.png")
+        image = "eagle_image_editor/overlay.png"
+        mask = "eagle_image_editor/local.png"
+        self.save_png(image)
+        self.save_png(mask)
+        spec = dict(image=image, mask=mask, x=0, y=0, width=9, height=5)
+
+        def manifest(**overrides):
+            return json.dumps(dict(source="source.png", overlays=[{**spec, **overrides}]))
+
+        for invalid in (dict(width=0), dict(height=False), dict(x=float("inf")), dict(opacity=1.2),
+                        dict(visible="false"), dict(rotation=float("nan")), dict(image="source.png"),
+                        dict(mask="eagle_image_editor/../source.png"), dict(image=""), dict(image=False)):
+            with self.subTest(invalid=invalid):
+                self.assertIsInstance(self.node.VALIDATE_INPUTS("source.png", manifest(**invalid)), str)
+                with self.assertRaises(ValueError):
+                    self.run_editor("source.png", edit_layers=manifest(**invalid))
+        for filename in (image, mask):
+            previous = self.node.IS_CHANGED("source.png", manifest())
+            self.save_png(filename, color=(10, 20, 30, 0))
+            self.assertNotEqual(previous, self.node.IS_CHANGED("source.png", manifest()))
+        self.save_png(mask, size=(5, 9))
+        with self.assertRaisesRegex(ValueError, "尺寸"):
+            self.run_editor("source.png", edit_layers=manifest())
+        self.assert_shape(self.run_editor("source.png", edit_layers=json.dumps(
+            dict(source="previous.png", overlays=[dict(image="not-here.png")]))), 9, 5)
+
+    def test_overlay_on_linked_image_is_visible_and_does_not_edit_source_or_mask(self):
+        frame = torch.full((1, 2, 3, 4), 0.23456)
+        previous = frame.clone()
+        source = self.run_editor("", image_input=frame)["ui"]["eagle_image_editor"][0]["source"]
+        path = "eagle_image_editor/overlay.webp"
+        Image.new("RGB", (1, 1), "red").save(self.input / path, lossless=True)
+        overlay = dict(image=path, x=-1, y=-1, width=2, height=2)
+        manifest = json.dumps(dict(source=source, overlays=[overlay]))
+        rgb, mask = self.run_editor("", image_input=frame, edit_layers=manifest)["result"][:2]
+        self.assertEqual([1, 0, 0], rgb[0, 0, 0].tolist())
+        torch.testing.assert_close(rgb[0, 1], frame[0, 1, :, :3])
+        torch.testing.assert_close(frame, previous)
+        torch.testing.assert_close(mask, 1 - previous[..., 3])
+
+    def test_layer_image_request_is_lazy_and_previews_every_frame_without_a_base(self):
+        request = json.dumps(dict(action="layers", id="batch"))
+        self.assertEqual([], self.node.check_lazy_status("", layer_images=None))
+        self.assertEqual([], self.node.check_lazy_status("", editor_request=request))
+        self.assertEqual(["layer_images"], self.node.check_lazy_status(
+            "", editor_request=request, layer_images=None, sam_model=None, clip=None, sam_text=None))
+        frames = torch.zeros(3, 3, 7, 4)
+        for i in range(3):
+            frames[i, ..., i] = 1
+            frames[i, ..., 3] = 0.5
+        self.assertEqual([], self.node.check_lazy_status("", editor_request=request, layer_images=frames))
+        result = self.run_editor("", editor_request=request, layer_images=frames)
+        payload = result["ui"]["eagle_image_editor"][0]
+        self.assertEqual("batch", payload["request_id"])
+        self.assertNotIn("error", payload)
+        self.assertEqual(3, len(payload["layer_images"]))
+        for i, descriptor in enumerate(payload["layer_images"]):
+            with self.temp_image(descriptor) as image:
+                self.assertEqual((7, 3), image.size)
+                self.assertEqual(255, image.getpixel((0, 0))[i])
+                self.assertEqual(128, image.getpixel((0, 0))[3])
+        missing = self.run_editor("", editor_request=request)
+        self.assertIn("error", missing["ui"]["eagle_image_editor"][0])
 
     def test_manifest_for_previous_source_is_ignored(self):
         self.save_png("source.png", color=(255, 0, 0, 0))
@@ -539,12 +756,21 @@ class ImageMaskEditorTests(unittest.TestCase):
                 calls.append("load")
                 return (PointPredictor(),)
 
+        class BatchFeed(ModelFeed):
+            RETURN_TYPES = ("IMAGE", "MASK")
+
+            def load_model(self):
+                calls.append("batch")
+                return torch.ones((2, 5, 9, 3)), torch.full((2, 5, 9), 0.5)
+
         self.save_png("source.png")
         values = {name: options["default"] for name, (_, options) in self.node.INPUT_TYPES()["required"].items()}
-        values.update(image="source.png", sam_model=["1", 0])
+        values.update(image="source.png", sam_model=["1", 0], layer_images=["3", 0])
         prompt = {"1": {"class_type": "TestModelFeed", "inputs": {}},
+                  "3": {"class_type": "TestBatchFeed", "inputs": {}},
                   "2": {"class_type": "EagleImageMaskEditor", "inputs": values}}
-        registry = {**NODE_CLASS_MAPPINGS, **PACKAGE.NODE_CLASS_MAPPINGS, "TestModelFeed": ModelFeed}
+        registry = {**NODE_CLASS_MAPPINGS, **PACKAGE.NODE_CLASS_MAPPINGS, "TestModelFeed": ModelFeed,
+                    "TestBatchFeed": BatchFeed}
         run_filter = make_prompt_filter(PACKAGE.NODE_CLASS_MAPPINGS, registry)
         server = SimpleNamespace(client_id=None, last_node_id=None, sockets_metadata={}, send_sync=lambda *_: None)
         executor = PromptExecutor(server, cache_type=False, cache_args={"ram": 0.0, "ram_inactive": 0.0})
@@ -567,6 +793,17 @@ class ImageMaskEditorTests(unittest.TestCase):
             segmented = execute(self.segment_request("source.png"), "test-segment")
             self.assertIn("mask", segmented)
             self.assertEqual(["load"], calls)
+            values["image"] = ""
+            batch = execute('{"id":"batch-1","action":"layers"}', "test-batch")
+            self.assertEqual(2, len(batch["layer_images"]))
+            self.assertEqual(["load", "batch"], calls)
+            values.update(image_input=["3", 0], image_transparency=["3", 1],
+                          editor_adjustments='{"png_background":"#000000"}')
+            linked = execute('{"id":"preview-2","action":"preview"}', "test-linked-preview")
+            with self.temp_image(linked["image"]) as raw:
+                self.assertEqual((255, 255, 255, 128), raw.getpixel((0, 0)))
+            segmented = execute(self.segment_request(linked["source"]), "test-linked-segment")
+            self.assertIn("mask", segmented)
 
     def test_no_source_and_invalid_editor_requests_report_ui_errors(self):
         empty = self.run_editor("", editor_request='{"id":"preview-1","action":"preview"}')

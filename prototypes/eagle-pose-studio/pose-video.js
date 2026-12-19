@@ -1,4 +1,4 @@
-const maxFrames = 48;
+const previewFrames = 48;
 const maxShortSide = 512;
 const maxLongSide = 960;
 const mediaTimeout = 8_000;
@@ -76,11 +76,13 @@ function frameBlob(canvas, context, video, signal) {
  * Sample one local clip. Frame times are relative to its starting position;
  * detect receives the source timestamp and cancellation signal as context.
  */
-export async function sampleVideoPose(file, { fps = 4, start = 0, duration, signal, detect, onProgress } = {}) {
+export async function sampleVideoPose(file, { fps = 4, start = 0, duration, signal, detect, onProgress, extended = false } = {}) {
   checkAbort(signal);
   if (!(file instanceof Blob) || !file.size) throw new TypeError('请选择一份本机视频。');
   if (typeof detect !== 'function') throw new TypeError('需要视频帧姿态识别函数。');
-  if (!Number.isFinite(fps) || fps < 2 || fps > 8) throw new RangeError('采样帧率必须在 2–8 FPS 之间。');
+  const maxFrames = extended ? 480 : previewFrames;
+  const maxFps = extended ? 30 : 8;
+  if (!Number.isFinite(fps) || fps < 2 || fps > maxFps) throw new RangeError('采样帧率必须在 2–' + maxFps + ' FPS 之间。');
   if (!Number.isFinite(start) || start < 0) throw new RangeError('视频起始时间必须大于或等于零。');
   if (duration !== undefined && (!Number.isFinite(duration) || duration <= 0)) {
     throw new RangeError('视频片段时长必须大于零。');
@@ -97,7 +99,11 @@ export async function sampleVideoPose(file, { fps = 4, start = 0, duration, sign
       throw new Error('无法读取视频时长或图像尺寸。');
     }
     if (start >= video.duration) throw new RangeError('视频起始时间已到达文件末尾。');
-    const span = Math.min(duration ?? video.duration, video.duration - start, maxFrames / fps);
+    const available = Math.min(duration ?? video.duration, video.duration - start);
+    if (extended && (available > 60 || available * fps > maxFrames + 1e-8)) {
+      throw new RangeError('每次最多识别 60 秒、480 帧。请缩短片段或降低采样帧率。');
+    }
+    const span = Math.min(available, maxFrames / fps);
     const total = Math.min(maxFrames, Math.max(1, Math.ceil(span * fps - 1e-9)));
     const canvas = document.createElement('canvas');
     const width = video.videoWidth;
@@ -132,4 +138,39 @@ export async function sampleVideoPose(file, { fps = 4, start = 0, duration, sign
     video.load();
     URL.revokeObjectURL(url);
   }
+}
+
+
+/** IMAGE batches have no intrinsic time base. Use the upstream rate or the editor override. */
+export async function sampleImageBatch(images, { sourceFps, fps, start, duration, detect, signal, onProgress }) {
+  if (!Array.isArray(images) || !images.length || images.length > 480 ||
+      !images.every(image => image instanceof Blob && image.size && image.type.startsWith('image/'))) {
+    throw new TypeError('图像序列无效，每次最多 480 帧。');
+  }
+  if (![sourceFps, fps, start, duration].every(Number.isFinite) ||
+      sourceFps < 1 || sourceFps > 240 || fps < 2 || fps > 30 || start < 0 || duration <= 0 || duration > 60) {
+    throw new RangeError('请检查序列帧率、起点和时长。');
+  }
+  const first = Math.ceil(start * sourceFps - 1e-8);
+  const stop = Math.min(images.length, Math.ceil((start + duration) * sourceFps - 1e-8));
+  if (first >= stop) throw new RangeError('片段起点已超出图像序列。');
+  const stride = Math.max(1, sourceFps / fps);
+  const indexes = [];
+  for (let i = 0; first + Math.round(i * stride) < stop; ++i) indexes.push(first + Math.round(i * stride));
+  if (indexes.at(-1) !== stop - 1) indexes.push(stop - 1);
+  const frames = [], failed = [];
+  for (const [n, index] of indexes.entries()) {
+    checkAbort(signal);
+    const time = (index - first) / sourceFps;
+    try {
+      const pose = await withAbort(() => detect(images[index], { signal, time, sourceTime: index / sourceFps }), signal);
+      if (!pose) throw new Error('该帧没有返回姿态。');
+      frames.push({ time, pose });
+    } catch (error) {
+      checkAbort(signal);
+      failed.push({ time, message: error.message });
+    }
+    onProgress?.({ completed: n + 1, total: indexes.length, failed: failed.length, time });
+  }
+  return { duration: (stop - first) / sourceFps, frames, failed };
 }

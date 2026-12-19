@@ -1,5 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
+import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import { createApp, h, ref, reactive, computed, onMounted, onBeforeUnmount, watch } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 
@@ -1541,6 +1542,7 @@ app.registerExtension({
     if (nodeData.name !== "EagleDirectorSkillNode") return;
 
     var HIDDEN_WIDGETS = ["director_skill", "ui_state"];
+    installHiddenWidgetInputCleanup(nodeType, HIDDEN_WIDGETS);
 
     var inputDefs = nodeData && (nodeData.input || nodeData.inputs);
     ["required", "optional"].forEach(function (groupName) {

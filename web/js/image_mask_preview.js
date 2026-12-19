@@ -191,10 +191,11 @@ export function sampleImageColor(baseImage, paint, x, y, background = "") {
       colorContext.fillRect(0, 0, 1, 1);
     }
     colorContext.drawImage(baseImage, pixelX, pixelY, 1, 1, 0, 0, 1, 1);
-    const paintWidth = paint?.naturalWidth ?? paint?.width;
-    const paintHeight = paint?.naturalHeight ?? paint?.height;
-    if (pixelX < paintWidth && pixelY < paintHeight) {
-      colorContext.drawImage(paint, pixelX, pixelY, 1, 1, 0, 0, 1, 1);
+    const layer = paint?.image ?? paint;
+    const px = pixelX - (paint?.image ? paint.x : 0);
+    const py = pixelY - (paint?.image ? paint.y : 0);
+    if (px >= 0 && py >= 0 && px < (layer?.naturalWidth ?? layer?.width) && py < (layer?.naturalHeight ?? layer?.height)) {
+      colorContext.drawImage(layer, px, py, 1, 1, 0, 0, 1, 1);
     }
     const [r, g, b, alpha] = colorContext.getImageData(0, 0, 1, 1).data;
     return alpha ? `#${[r, g, b].map((value) => value.toString(16).padStart(2, "0")).join("")}` : null;

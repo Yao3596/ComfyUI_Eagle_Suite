@@ -265,6 +265,13 @@ def run(browser,frontend,artifacts,modern):
                 outside.send('Input.dispatchDragEvent',{'type':event,'x':1950,'y':650,'data':data})
             page.wait_for_function('window.comfyAPI.app.app.graph._nodes.length===0',timeout=3500)
         finally:outside.detach()
+        # Newer frontends open PNG workflows in another tab, keeping the
+        # original graph alive. Check cleanup when the node is actually removed.
+        page.evaluate("""() => {
+            const old = window.oldH3Node;
+            if (old.graph && old.graph !== window.comfyAPI.app.app.graph &&
+                old.graph.getNodeById(old.id) === old) old.graph.remove(old);
+        }""")
         assert page.evaluate('!window.oldH3Node._h3ReceiveReferenceDrop && !window.oldH3Node._h3ReleaseReferenceDrop')
         assert len(uploads)==10,'canvas workflow import must not become a director upload'
         assert not unexpected,unexpected

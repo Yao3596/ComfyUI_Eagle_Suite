@@ -3,8 +3,10 @@ import { api } from "../../../scripts/api.js";
 
 export const POSE_REFERENCE_INPUT = "reference_image";
 export const POSE_MODEL_INPUT = "model_mesh";
-const IMAGE_TYPES = new Set(["input", "output", "temp"]);
-const MAX_REFERENCE_BYTES = 24 * 1024 * 1024;
+const FOLDERS = new Set(["input", "output", "temp"]);
+const MAX_IMAGE_BYTES = 24 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
+const MAX_BATCH_FRAMES = 480;
 const PREVIEW_TIMEOUT = 5 * 60 * 1000;
 const POLL_INTERVAL = 750;
 
@@ -28,7 +30,7 @@ export function hasConnectedPoseModel(node) {
   return Boolean(linkedInput(node, POSE_MODEL_INPUT));
 }
 
-function selectedLoadImage(graph, link) {
+function selectedLoadMedia(graph, link) {
   const seen = new Set();
   while (link && !seen.has(link.origin_id)) {
     seen.add(link.origin_id);
@@ -36,19 +38,23 @@ function selectedLoadImage(graph, link) {
     if (!source || link.origin_slot !== 0 || source.mode === 2 || source.mode === 4) return null;
     const type = source.comfyClass || source.type;
     if (type !== "Reroute") {
-      if (type !== "LoadImage" || source.inputs?.some((input, index) => input.name === "image" && inputLink(source, index))) {
+      const widgetName = type === "LoadVideo" ? "file" : type === "LoadImage" ? "image" : null;
+      if (!widgetName || source.inputs?.some((input, index) => input.name === widgetName && inputLink(source, index))) {
         return null;
       }
-      const selected = source.widgets?.find(widget => widget.name === "image")?.value;
+      const selected = source.widgets?.find(widget => widget.name === widgetName)?.value;
       const annotation = typeof selected === "string" ? selected.match(/ \[(input|output|temp)\]$/) : null;
       const path = typeof selected === "string"
         ? (annotation ? selected.slice(0, annotation.index) : selected).replaceAll("\\", "/").split("/")
         : [];
       const filename = path.pop();
-      if (path[0] === "" || !validImagePath(filename, path.join("/"))) {
-        throw new Error("请先在加载图像节点中选择一张可用的图像。");
+      if (path[0] === "" || !validMediaPath(filename, path.join("/"))) {
+        throw new Error(type === "LoadVideo" ? "请先在加载视频节点中选择可用的视频。" : "请先在加载图像节点中选择一张可用的图像。");
       }
-      return { filename, type: annotation?.[1] ?? "input", subfolder: path.join("/") };
+      // Have ComfyUI decode animated images and transcode containers browsers rarely support.
+      if (type === "LoadImage" && /\.(?:gif|apng|tiff?)$/i.test(filename)) return null;
+      if (type === "LoadVideo" && /\.(?:avi|mkv|mov|flv|ts|wmv|mxf|mpeg|mpg)$/i.test(filename)) return null;
+      return { filename, type: annotation?.[1] ?? "input", subfolder: path.join("/"), video: type === "LoadVideo" };
     }
     if (source.inputs?.length !== 1 || source.outputs?.length !== 1) return null;
     link = inputLink(source, 0);
@@ -56,7 +62,7 @@ function selectedLoadImage(graph, link) {
   return null;
 }
 
-function validImagePath(filename, subfolder) {
+function validMediaPath(filename, subfolder) {
   if (typeof filename !== "string" || typeof subfolder !== "string") return false;
   const validPart = part => part && part !== "." && part !== ".." && !/[\\/:\x00-\x1f\x7f]/.test(part);
   if (!subfolder && /^blake3:[a-f0-9]{64}$/i.test(filename)) return true;
@@ -67,26 +73,66 @@ function validImagePath(filename, subfolder) {
 function localRequest(route, options) {
   const location = window.location;
   if (new URL(api.apiURL(route), location.href).origin !== location.origin) {
-    throw new Error("参考图必须来自同源 ComfyUI。");
+    throw new Error("参考素材必须来自同源 ComfyUI。");
   }
   return api.fetchApi(route, { ...options, redirect: "error" });
 }
 
-async function downloadImage({ filename, type, subfolder = "" }, signal) {
-  if (!IMAGE_TYPES.has(type) || !validImagePath(filename, subfolder)) {
-    throw new Error("ComfyUI 返回了无效的参考图路径。");
+async function downloadMedia({ filename, type, subfolder = "", video = false, ends, fps }, signal) {
+  if (!FOLDERS.has(type) || !validMediaPath(filename, subfolder)) {
+    throw new Error("ComfyUI 返回了无效的参考素材路径。");
   }
+  if (ends !== undefined && (!Array.isArray(ends) || ends.length < 2 || ends.length > MAX_BATCH_FRAMES ||
+      !Number.isFinite(fps) || fps <= 0 || ends.some((end, index) =>
+        !Number.isSafeInteger(end) || end <= (ends[index - 1] ?? 0) || end > MAX_MEDIA_BYTES))) {
+    throw new Error("上游图像批次的帧数、帧率或文件大小无效。");
+  }
+  const limit = video || ends ? MAX_MEDIA_BYTES : MAX_IMAGE_BYTES;
+  const oversized = "上游参考素材超过 " + (limit / 1024 / 1024) + " MiB。";
   const query = new URLSearchParams({ filename, type, subfolder });
-  const response = await localRequest("/view?" + query, { signal });
-  if (!response.ok) throw new Error(`无法读取上游参考图（HTTP ${response.status}）。`);
-  if (Number(response.headers.get("Content-Length")) > MAX_REFERENCE_BYTES) {
-    throw new Error("上游参考图超过 24 MiB。");
+  let response = await localRequest("/view?" + query, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error("无法读取上游参考素材（HTTP " + response.status + "）。");
+  const length = Number(response.headers.get("Content-Length"));
+  if (length > limit) {
+    await response.body?.cancel();
+    throw new Error(oversized);
+  }
+  if ((!length || response.headers.has("Content-Encoding")) && response.body) {
+    // A proxy may stream the file without an accurate uncompressed length.
+    let bytes = 0;
+    const capped = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength;
+        if (bytes > limit) throw new Error(oversized);
+        controller.enqueue(chunk);
+      },
+    }));
+    response = new Response(capped, { headers: response.headers });
   }
   const blob = await response.blob();
   signal?.throwIfAborted();
-  if (blob.size > MAX_REFERENCE_BYTES) throw new Error("上游参考图超过 24 MiB。");
-  if (!blob.size || !blob.type.startsWith("image/")) throw new Error("上游没有返回有效的图像。");
+  if (blob.size > limit) throw new Error(oversized);
+  if (ends) {
+    if (ends.at(-1) !== blob.size) throw new Error("上游图像序列不完整。");
+    const frames = ends.map((end, index) => blob.slice(ends[index - 1] ?? 0, end, "image/jpeg"));
+    return { frames, fps, name: "图像序列（" + frames.length + " 帧）" };
+  }
+  if (!blob.size || !blob.type.startsWith(video ? "video/" : "image/")) {
+    throw new Error(video ? "上游没有返回有效的视频。" : "上游没有返回有效的图像。");
+  }
   return { blob, name: filename };
+}
+
+async function isAnimatedImage(blob) {
+  if (blob.type === "image/webp") {
+    const head = new Uint8Array(await blob.slice(0, 21).arrayBuffer());
+    return String.fromCharCode(...head.slice(12, 16)) === "VP8X" && Boolean(head[20] & 2);
+  }
+  if (blob.type === "image/png") {
+    // The APNG control chunk precedes image data; ordinary PNGs stay on the direct path.
+    return (await blob.slice(0, 65536).text()).split("IDAT", 1)[0].includes("acTL");
+  }
+  return blob.type === "image/gif";
 }
 
 function promptNodeId(node, output, label) {
@@ -152,7 +198,7 @@ function previewMessage(value) {
   if (typeof value !== "string") return "";
   const line = value.trim().split(/[\r\n]/, 1)[0];
   // The queue retains the full diagnostic. Keep paths and image filenames out of the editor.
-  if (/\b[a-z]:[\\/]|\\\\|(?:^|[\s"'(])\/[^/\s]+\/|\.(?:avif|bmp|exr|gif|heic|heif|jpe?g|jxl|png|svg|tiff?|webp)\b/i.test(line)) {
+  if (/\b[a-z]:[\\/]|\\\\|(?:^|[\s"'(])\/[^/\s]+\/|\.(?:avif|bmp|exr|gif|heic|heif|jpe?g|jxl|png|svg|tiff?|webp|avi|m4v|mkv|mov|mp4|webm)\b/i.test(line)) {
     return "";
   }
   return line.length > 240 ? line.slice(0, 239) + "…" : line;
@@ -225,15 +271,23 @@ async function executePreview({ previewId, prompt }, label, signal) {
 export async function readConnectedPoseImage(node, signal, serializeGraph = () => app.graphToPrompt()) {
   signal?.throwIfAborted();
   const link = linkedInput(node, POSE_REFERENCE_INPUT);
-  if (!link) throw new Error("请先将图像节点连接到参考图输入。");
-  const selected = selectedLoadImage(node.graph, link);
-  if (selected) return downloadImage(selected, signal);
+  if (!link) throw new Error("请先连接参考图像或视频。");
+  const selected = selectedLoadMedia(node.graph, link);
+  if (selected) {
+    const direct = await downloadMedia(selected, signal);
+    if (selected.video || !await isAnimatedImage(direct.blob)) return direct;
+    signal?.throwIfAborted();
+  }
 
-  const preview = await upstreamPrompt(node, { input: POSE_REFERENCE_INPUT, label: "参考图", sourceType: "图像",
-    previewId: "eagle_pose_reference", classType: "PreviewImage", previewInput: "images" }, serializeGraph);
-  const image = (await executePreview(preview, "参考图", signal))?.images?.[0];
-  if (image?.type !== "temp") throw new Error("上游运行结束，但没有生成参考图。");
-  return downloadImage(image, signal);
+  const preview = await upstreamPrompt(node, { input: POSE_REFERENCE_INPUT, label: "参考素材", sourceType: "图像或视频",
+    previewId: "eagle_pose_reference", classType: "EaglePosePreviewMedia", previewInput: "media" }, serializeGraph);
+  const item = (await executePreview(preview, "参考素材", signal))?.pose_media?.[0];
+  if (item?.type !== "temp" || item.subfolder || typeof item.filename !== "string"
+      || !/^eagle_pose_[a-z0-9_-]+\.(?:png|mp4|bin)$/.test(item.filename)
+      || item.filename.endsWith(".bin") !== (item.ends !== undefined)) {
+    throw new Error("上游运行结束，但没有生成有效的参考图像或视频。");
+  }
+  return downloadMedia({ ...item, video: item.filename.endsWith(".mp4") }, signal);
 }
 
 export async function readConnectedPoseModel(node, signal, serializeGraph) {

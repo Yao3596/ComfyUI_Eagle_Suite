@@ -53,7 +53,7 @@ def prepare(page):
             return [...data].filter((_, index) => index % 4 === 3);
         }
 
-        window.testMaskSurface = {makeSurface, alphaOf, canvas, fromPoints, decode};
+        window.testMaskSurface = {ImageEditorSurface, makeSurface, alphaOf, canvas, fromPoints, decode};
     }""", CANVAS_MODULE.read_text(encoding="utf-8"))
 
 
@@ -226,11 +226,211 @@ def check_brush(page):
     assert result["erased"] == result["redoErase"]
 
 
+def check_source_alpha(page):
+    for width in (560, 4200):
+        result = page.evaluate("""width => {
+            const {ImageEditorSurface, canvas, fromPoints} = window.testMaskSurface;
+            const base = fromPoints(width, 48, [[10, 10, 70], [400, 10, 255]]);
+            const layers = () => ({mask:canvas(1, 1),paint:canvas(1, 1)});
+            const state = s => [s.automaticMask, ...[10,400,515].map(x =>
+                s.contexts.mask.getImageData(x,10,1,1).data[3])];
+            const s = new ImageEditorSurface(layers(), base, {}, false);
+            const states = [state(s)];
+            s.setSourceAlpha(true, base);
+            states.push(state(s), s.dirtyLayers.size);
+            s.setSourceAlpha(false, base);
+            s.beginStroke("mask",{size:8, shape:'round', hardness:1, flow:1}, {x:10, y:10});
+            s.endStroke();
+            s.setSourceAlpha(true, base);
+            states.push(state(s));
+            s.undo(); states.push(state(s));
+            s.redo(); states.push(state(s));
+            s.resetToSource(base, () => {}, () => {});
+            states.push(state(s));
+            s.setSourceAlpha(false, base);
+            states.push(state(s));
+            s.undo(); states.push(state(s));
+            s.redo(); states.push(state(s));
+            s.invertMask();
+            s.setSourceAlpha(true, base);
+            states.push(state(s));
+            s.undo(); states.push(state(s));
+            s.redo(); states.push(state(s));
+            s.dispose();
+            const saved = new ImageEditorSurface(layers(), base, {mask:fromPoints(width, 48, [[10,10,77]])}, false);
+            saved.setSourceAlpha(true, base);
+            states.push(state(saved));
+            saved.setSourceAlpha(false, base);
+            saved.resetToSource(base, () => {}, () => {});
+            states.push(state(saved));
+            saved.undo(); states.push(state(saved));
+            saved.redo(); states.push(state(saved));
+            saved.setSourceAlpha(true, base);
+            states.push(state(saved));
+            saved.dispose();
+            return states;
+        }""", width)
+        blank = [True, 0, 0, 0]
+        source = [True, 185, 0, 255]
+        manual = [False, 255, 0, 0]
+        filled = [False, 255, 255, 255]
+        saved = [False, 77, 0, 0]
+        assert result == [blank, source, 0, manual, source, manual, source, blank, manual, blank,
+                          filled, source, filled, saved, blank, saved, blank, source], (width, result)
+
+
+def check_large_brush(page):
+    results = page.evaluate("""() => {
+        const { ImageEditorSurface, canvas } = window.testMaskSurface;
+        const cases = [];
+        for (const size of [2048, 4096]) {
+            for (const shape of ['round', 'square']) {
+                for (const hardness of [1, .5]) {
+                    const surface = new ImageEditorSurface({mask:canvas(1,1)},
+                        {naturalWidth:14840, naturalHeight:13064}, {mask:canvas(1,1)});
+                    const mask = surface.contexts.mask;
+                    const brush = {size, shape, hardness, flow:1, erase:false};
+                    const x = 4096, y = 4096;
+                    const alpha = dx => mask.getImageData(x + dx,y,1,1).data[3];
+                    const proto = HTMLCanvasElement.prototype;
+                    const getContext = proto.getContext;
+                    let maxEdge = 0;
+                    proto.getContext = function(...args) {
+                        maxEdge = Math.max(maxEdge, this.width, this.height);
+                        return getContext.apply(this, args);
+                    };
+                    const start = performance.now();
+                    try {
+                        surface.beginStroke('mask', brush, {x,y});
+                        surface.endStroke();
+                    } finally {
+                        proto.getContext = getContext;
+                    }
+                    const duration = performance.now() - start;
+                    const corner = mask.getImageData(x + size * 3/8,y + size * 3/8,1,1).data[3];
+                    const seam = [alpha(255), alpha(256)];
+                    const edge = [alpha(size*3/8), alpha(size/2+2)];
+                    const tiles = surface.undoStack[0].tiles.size;
+                    const history = [alpha(0)];
+                    surface.beginStroke('mask', {...brush, erase:true, size:128}, {x,y});
+                    surface.endStroke();
+                    history.push(alpha(0));
+                    surface.undo(); history.push(alpha(0));
+                    surface.undo(); history.push(alpha(0));
+                    surface.redo(); history.push(alpha(0));
+                    surface.redo(); history.push(alpha(0));
+                    cases.push({size, shape, hardness, duration, corner, seam, edge, history, tiles, maxEdge});
+                    surface.dispose();
+                }
+            }
+        }
+        return cases;
+    }""")
+    for case in results:
+        print(f"{case['size']} {case['shape']} hardness {case['hardness']}: "
+              f"{case['duration']:.1f} ms, {case['tiles']} tiles, max buffer {case['maxEdge']} px")
+        assert case["history"] == [255, 0, 255, 0, 255, 0], case
+        assert case["seam"] == [255, 255] and case["edge"][1] == 0, case
+        assert (case["edge"][0] == 255 if case["hardness"] == 1 else 45 < case["edge"][0] < 85), case
+        assert (case["corner"] == 0) == (case["shape"] == "round"), case
+        assert case["maxEdge"] <= 1024, case
+        box = (case["size"] // 256) ** 2
+        assert (case["tiles"] == box if case["shape"] == "square" else case["tiles"] < box), case
+
+
+def check_tile_preview(page):
+    result = page.evaluate("""() => {
+        const { ImageEditorSurface, canvas } = window.testMaskSurface;
+        // Four source pixels per preview pixel, with one trailing column and two trailing rows.
+        const width = 8193, height = 514;
+        const layers = {mask: canvas(1, 1), paint: canvas(1, 1)};
+        const surface = new ImageEditorSurface(layers, {naturalWidth: width, naturalHeight: height},
+            {mask: canvas(width, height)});
+        const brush = {size: 1, flow: 1, hardness: 1, shape: 'square', color: '#28ad56'};
+        const checks = {};
+        for (const [layer, preview] of Object.entries(layers)) {
+            const ctx = preview.getContext('2d');
+            const line = (x, y, endX, endY) => {
+                surface.beginStroke(layer, brush, {x: x + .5, y: y + .5});
+                surface.moveStroke({x: endX + .5, y: endY + .5});
+                surface.endStroke();
+            };
+            const visible = (x, y, w, h) =>
+                ctx.getImageData(x, y, w, h).data.some((v, i) => i % 4 === 3 && v > 0);
+            line(width - 1, 300, width - 1, 430);
+            line(300, height - 1, 430, height - 1);
+            // Repainting either adjacent block must leave the last column and row intact.
+            line(8000, 331, 8060, 331);
+            line(300, 331, 430, 331);
+            const strokes = [];
+            for (const y of [256, 277, 298, 319]) {
+                line(520, y, 990, y);
+                const row = Math.floor(y * preview.height / height);
+                const shown = () => visible(140, row - 1, 100, 3);
+                const painted = shown();
+                surface.undo();
+                const undone = shown();
+                surface.redo();
+                strokes.push([surface.contexts[layer].getImageData(600, y, 1, 1).data[3],
+                    painted, undone, shown()]);
+            }
+            checks[layer] = {strokes, right: visible(preview.width - 1, 80, 1, 20),
+                bottom: visible(80, preview.height - 1, 20, 1)};
+        }
+        surface.dispose();
+        return checks;
+    }""")
+    for layer, checks in result.items():
+        assert checks["strokes"] == [[255, True, False, True]] * 4, (layer, checks)
+        assert checks["right"] and checks["bottom"], (layer, checks)
+
+
+def check_large_history(page):
+    result = page.evaluate("""() => {
+        const { ImageEditorSurface, canvas } = window.testMaskSurface;
+        const width = 6144, height = 7968;
+        const surface = new ImageEditorSurface({mask: canvas(1, 1), paint: canvas(1, 1)},
+            canvas(width, height), {});
+        const state = () => [120, 3000].map(x => surface.contexts.mask.getImageData(x, 800, 1, 1).data[3]);
+        const states = [state()];
+        surface.beginStroke("mask", {size: 24, shape: "round", flow: 1, hardness: 1, erase: true}, {x:120, y:800});
+        surface.endStroke();
+        states.push(state());
+        const start = performance.now();
+        surface.invertMask();
+        states.push(state());
+        surface.clear("mask");
+        states.push(state());
+        surface.fill("mask");
+        states.push(state());
+        const elapsed = performance.now() - start;
+        for (let i=0; i<4; i++) { surface.undo(); states.push(state()); }
+        for (let i=0; i<4; i++) { surface.redo(); states.push(state()); }
+        surface.invertMask();
+        surface.dirtyLayers.clear();
+        const base = canvas(width, height);
+        surface.resetToSource(base, () => {}, () => {});
+        const restored = [state(), [...surface.dirtyLayers]];
+        surface.undo();
+        restored.push(state());
+        surface.redo();
+        restored.push(state());
+        surface.dispose();
+        return {states, elapsed, restored};
+    }""")
+    expected = [[255, 255], [0, 255], [255, 0], [0, 0], [255, 255]]
+    print(f"Large invert, clear and fill: {result['elapsed']:.1f} ms")
+    assert result["states"] == expected + expected[-2::-1] + expected[1:], result
+    assert result["restored"] == [[255, 255], ["mask"], [0, 0], [255, 255]], result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("grow", "replace", "reset", "4k", "brush"))
+    checks = {"grow": check_grow, "replace": check_replace, "reset": check_reset, "4k": check_4k,
+              "brush": check_brush, "large-brush": check_large_brush, "source-alpha": check_source_alpha,
+              "tile-preview": check_tile_preview, "large-history": check_large_history}
+    parser.add_argument("--case", choices=checks)
     args = parser.parse_args()
-    checks = {"grow": check_grow, "replace": check_replace, "reset": check_reset, "4k": check_4k, "brush": check_brush}
     with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome", headless=True) as browser:
         page = browser.new_page()
         prepare(page)

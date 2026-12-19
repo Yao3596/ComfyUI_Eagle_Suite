@@ -48,7 +48,7 @@ def bind_live_fixture(page, ids):
     return page.evaluate("""({gateId, path}) => {
         const app = window.comfyAPI.app.app;
         const gate = app.graph.getNodeById(gateId);
-        const saver = window.LiteGraph.createNode('SaveImage');
+        const saver = window.LiteGraph.createNode('EagleSaver');
         saver.pos = [1030, 100];
         app.graph.add(saver);
         if (!gate.connect(0, saver, saver.findInputSlot('images'))) throw Error('Fixture save wire failed');

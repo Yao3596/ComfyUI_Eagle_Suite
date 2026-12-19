@@ -6,6 +6,7 @@ import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { continuationFrameRequest, sendReviewContinuation, watchLiveReviewContinuation } from "./h3_review_continuation.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
+import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import { createApp, ref, computed, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import "./eagle_vue_theme.js";
 
@@ -1381,6 +1382,7 @@ app.registerExtension({
     installCoreQuickAdd(nodeType, nodeData);
 
     if (name === "EagleH3CheckpointReviewNode") {
+      installHiddenWidgetInputCleanup(nodeType, REVIEW_HIDDEN_WIDGETS);
       const inputDefs = nodeData?.input || nodeData?.inputs;
       for (const groupName of ["required", "optional"]) {
         const group = inputDefs?.[groupName];

@@ -111,6 +111,8 @@ def center(rect):
 
 def run(page, web, size):
     mount(page, web, size)
+    # Exercise explicit alpha-to-mask mode. New nodes default to an empty mask.
+    page.get_by_label("透明区转遮罩").check()
     initial = snapshot(page)
     x, y = center(initial["stage"])
     page.mouse.move(x, y)
@@ -122,6 +124,22 @@ def run(page, web, size):
     page.mouse.up(button="middle")
     panned = snapshot(page)
     x, y = center(panned["picture"])
+    if max(size) > 4096:
+        page.wait_for_function("view.sourceResource?.bitmap", timeout=5000)
+        page.evaluate("""() => {
+            window.largeWrites = [];
+            window.decodedOnPress = false;
+            const proto = CanvasRenderingContext2D.prototype;
+            for (const method of ['drawImage', 'fillRect', 'getImageData', 'putImageData']) {
+                const original = proto[method];
+                proto[method] = function (...args) {
+                    if (method === 'drawImage' && args[0] === view.base) decodedOnPress = true;
+                    if (this.canvas.width * this.canvas.height >= view.base.naturalWidth * view.base.naturalHeight)
+                        largeWrites.push(method);
+                    return original.apply(this, args);
+                };
+            }
+        }""")
     page.mouse.click(x, y)
     painted = snapshot(page)
     timings = page.evaluate("timings")
@@ -130,6 +148,15 @@ def run(page, web, size):
     assert zoomed["viewport"][1:] != panned["viewport"][1:], "Middle-button pan did not move the image"
     assert painted["viewport"] == panned["viewport"] and painted["picture"] == panned["picture"]
     assert painted["alpha"] > 240 and painted["undo"] == 1 and painted["dirty"], painted
+    if max(size) > 4096:
+        writes = page.evaluate("window.largeWrites")
+        assert not writes, f"Single dab used a full-source-size canvas: {writes[:6]}"
+        assert not page.evaluate("window.decodedOnPress"), "First brush still draws from the undecoded image element"
+        assert page.evaluate("""() => {
+            const canvas = view.canvases.mask;
+            const ctx = canvas.getContext("2d");
+            return ctx.getImageData(canvas.width/2,canvas.height/2,1,1).data[3] > 240;
+        }"""), "Dab absent from the displayed mask"
     assert page.evaluate("""() => {
         const pixels = view.surface.contexts.mask.getImageData(0, 0, 256, 1).data;
         return Array.from({length:256}, (_, i) => pixels[4*i+3]).every((a,i) => a === 255-i);
@@ -181,6 +208,29 @@ def run(page, web, size):
     page.wait_for_function("window.readbacks === 3 && view.effectVisible && previewAlpha() > 0", timeout=3500)
     assert snapshot(page) == painted
 
+    if max(size) > 4096:
+        # Quick successive strokes must not each block input to compute a
+        # full grow/feather preview. Deliver them on distinct animation frames.
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.evaluate("""async () => {
+            const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+            const {stage, pointer} = view;
+            const {x, y} = pointer;
+            const send = (kind, dx) => stage.dispatchEvent(new PointerEvent(kind, {
+                pointerId: pointer.id, pointerType: 'mouse', bubbles: true,
+                button: 0, clientX: x + dx, clientY: y
+            }));
+            send('pointerup', 0);
+            await frame();
+            send('pointerdown', 30);
+            send('pointerup', 30);
+        }""")
+        page.mouse.up()
+        page.wait_for_function("view.effectVisible && window.readbacks > 3")
+        assert page.evaluate("window.readbacks") == 4, "Repeated strokes triggered redundant effect rendering"
+        assert page.evaluate("view.surface.undoStack.length") == 3, "Lost a stroke while batching the preview"
+
     # Discard the draft explicitly so a genuine source change is permitted.
     page.evaluate("view.exit.click()")
     closed = snapshot(page)
@@ -196,6 +246,44 @@ def run(page, web, size):
     print("Navigation, mask alpha, picker layout, same-source refresh, undo/redo and new source fit PASS")
 
 
+def check_startup(page, web):
+    # Control the cold-start delay, independent of the machine's PNG decoder.
+    page.add_init_script("""{
+        const decode = window.createImageBitmap.bind(window);
+        const ready = new Promise(resolve => { window.allowDecode = resolve; });
+        window.createImageBitmap = async (...args) => { await ready; return decode(...args); };
+    }""")
+    mount(page, web, (4200, 2300))
+    x, y = center(snapshot(page)["stage"])
+    page.mouse.click(x - 45, y)
+    page.mouse.click(x, y)
+    page.mouse.move(x + 45, y)
+    page.mouse.down()
+    page.mouse.move(x + 65, y)
+    assert page.evaluate("!!view.surface && !view.base.hidden && view.still.hidden"), "Brush waited for preview"
+    page.evaluate("allowDecode()")
+    page.wait_for_function("!view.activation && !view.still.hidden")
+    assert page.evaluate("view.surface.width === 4200 && view.still.width === 4096 && !view.sourceResource.bitmap")
+    page.mouse.up()
+    assert snapshot(page)["undo"] == 3, "Lost a rapid stroke during first image decode"
+    assert page.evaluate("""() => {
+        const {surface, picture} = view;
+        const step = surface.width / picture.getBoundingClientRect().width;
+        return [-45, -22, 0, 22, 45, 55].map(dx => surface.contexts.mask.getImageData(
+            Math.round(surface.width/2 + dx * step), surface.height/2, 1, 1).data[3] > 0);
+    }""") == [True, False, True, False, True, True], "Strokes merged or moved"
+    page.evaluate("""() => {
+        view.exit.click();
+        const policy = document.createElement('meta');
+        policy.httpEquiv = 'Content-Security-Policy';
+        policy.content = "img-src 'self'";
+        document.head.append(policy);
+        preview('b', 'other.png');
+    }""")
+    page.wait_for_function("view.ready && view.base.naturalWidth === 400", timeout=3500)
+    print("Rapid strokes during async decoding and restricted image URL fallback PASS")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--web-dir", type=Path, default=WEB)
@@ -203,6 +291,8 @@ def main():
     args = parser.parse_args()
     with sync_playwright() as playwright, playwright.chromium.launch(channel="chrome", headless=True) as browser:
         run(browser.new_page(), args.web_dir, (6144, 7968) if args.large else (512, 664))
+        if args.large:
+            check_startup(browser.new_page(), args.web_dir)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ const ROOT_SELECTOR = [
   ".h3c-root",
   ".eagle-moss-node-root",
   ".eagle-pose-node-root",
+  ".eagle-pack-node-root",
+  ".eagle-pack-editor",
   ".eagle-director-skill-root",
   ".eagle-prompt-presets-root",
   ".lg-root",
@@ -82,7 +84,7 @@ const GALLERY_PALETTE = {
 };
 
 const THEME_CSS = `
-.eagle-pose-node-root {
+.eagle-pose-node-root, .eagle-pack-node-root, .eagle-pack-editor {
   ${Object.entries(GALLERY_PALETTE).map(([token, value]) => `--eagle-gallery-${token}:${value};`).join('')}
 }
 .eagle-vue-default-blue{

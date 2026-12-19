@@ -1,6 +1,7 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
-import { ImageEditorSurface } from "./image_mask_canvas.js";
+import { ImageEditorSurface, useLayerTiles } from "./image_mask_canvas.js";
+import { createOverlayPanel } from "./image_mask_layers.js";
 import { frameGeometry, orientedPoint, orientedSize, outputSize, renderMaskPreview, sampleImageColor, sourcePoint } from "./image_mask_preview.js";
 import { createWorkspaceDialog } from "./image_mask_workspace.js";
 import { createUpscaleDialog, readUpscaleSettings, upscaleOutputSize } from "./image_mask_upscale.js";
@@ -26,7 +27,7 @@ const DEFAULT_ADJUSTMENTS = {
   zoom: 1, x: 0.5, y: 0.5, fill: "#ffffff", mask_fill: true,
   rotation: 0, flip_x: false, flip_y: false,
 };
-const EDITOR_LINKS = ["image_input", "sam_model", "clip", "sam_text"];
+const EDITOR_LINKS = ["image_input", "sam_model", "clip", "sam_text", "layer_images", "image_transparency"];
 const editorViews = new WeakMap();
 let maskFilterId = 0;
 let activeWorkspaceView = null;
@@ -152,6 +153,15 @@ function installStyles() {
     .eime-cursor-layer[data-layer="paint"]{border-color:#85bdff99;background:#122338ed;color:#b8dcff}
     .eime-empty{position:absolute;inset:0;display:grid;place-items:center;margin:0;padding:12px;color:#aab9cf;text-align:center;pointer-events:none}
     .eime-status{margin:0;min-height:1.5em;flex-shrink:0;color:#a9c7f3;overflow-wrap:anywhere}
+    .eime-viewport{min-width:0;min-height:0;display:flex;flex-direction:column;gap:4px;position:relative;container-type:inline-size}
+    .eime-viewport .eime-stage{flex:1}
+    .eime-viewbar{display:flex;align-items:center;gap:4px;min-height:30px;color:#adbed6;font-size:11px}
+    .eime-viewbar button{padding:2px 5px;min-height:24px;font:inherit}
+    .eime-viewbar button.eime-icon{display:grid;place-items:center;width:24px;padding:0}
+    .eime-viewbar output{min-width:34px;text-align:center;font-variant-numeric:tabular-nums}
+    .eime-viewbar .eime-key-hint{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-right:auto}
+    .eime-key-list{position:absolute;bottom:34px;left:0;z-index:4;max-height:90%;overflow:auto;padding:10px;border:1px solid #47566c;border-radius:7px;background:#141b28;box-shadow:0 6px 18px #06090f66;line-height:1.85;white-space:pre-line}
+    @container (max-width:400px){.eime-key-hint{visibility:hidden;width:0}}
     @container (max-width:370px){
       .eime-workspace{grid-template-columns:39px minmax(0,1fr);grid-template-rows:minmax(150px,1fr) auto;flex-basis:365px}
       .eime-properties{grid-column:1 / -1}
@@ -180,9 +190,11 @@ function layerPaths(raw, source) {
   try {
     const record = JSON.parse(raw);
     if (record?.source !== source) return {};
-    return Object.fromEntries(["mask", "paint"].filter((layer) =>
+    const paths = Object.fromEntries(["mask", "paint"].filter((layer) =>
       typeof record[layer] === "string" && record[layer].startsWith(`${LAYER_FOLDER}/`)
     ).map((layer) => [layer, record[layer]]));
+    if (Array.isArray(record.overlays) && record.overlays.length) paths.overlays = record.overlays;
+    return paths;
   } catch {
     return {};
   }
@@ -195,6 +207,85 @@ function setImage(element, path) {
   } else {
     element.removeAttribute("src");
   }
+}
+
+function releaseSource(view) {
+  const resource = view.sourceResource;
+  view.sourceResource = null;
+  if (!resource) return;
+  clearTimeout(resource.releaseTimer);
+  resource.controller.abort();
+  if (resource.objectURL) URL.revokeObjectURL(resource.objectURL);
+  resource.bitmap?.close();
+  resource.preview?.close();
+}
+
+// createImageBitmap(HTMLImageElement) can synchronously decode a 50 MP
+// image on the UI thread. Keep the encoded bytes from the one /view request
+// so Chrome can decode a Blob asynchronously when the user enters the stage.
+function loadSource(view, path) {
+  const url = path && previewUrl(path);
+  if (url && view.sourceResource?.url === url) return;
+  releaseSource(view);
+  const image = view.base;
+  image.removeAttribute("src");
+  image.removeAttribute("srcset");
+  if (!url || !globalThis.createImageBitmap || !/\.(?:png|jpe?g)(?: \[\w+\])?$/i.test(path)) {
+    setImage(image, path);
+    return;
+  }
+  const resource = { url, controller: new AbortController() };
+  view.sourceResource = resource;
+  fetch(url, { signal: resource.controller.signal }).then(response => {
+    if (!response.ok) throw new Error("Image unavailable");
+    return response.blob();
+  }).then(blob => {
+    if (view.sourceResource !== resource) return;
+    resource.blob = blob;
+    resource.objectURL = URL.createObjectURL(blob);
+    image.srcset = resource.objectURL;
+    image.src = url;
+  }).catch(() => {
+    if (view.sourceResource === resource) setImage(image, path);
+  });
+}
+
+function releaseIdleBitmap(view) {
+  const resource = view.sourceResource;
+  if (!resource?.decode || view.surface) return;
+  clearTimeout(resource.releaseTimer);
+  resource.releaseTimer = setTimeout(() => {
+    if (view.sourceResource !== resource || view.surface) return;
+    if (view.busy) return releaseIdleBitmap(view);
+    resource.bitmap?.close();
+    resource.preview?.close();
+    resource.bitmap = resource.preview = resource.decode = null;
+  }, 10000);
+}
+
+function prepareBrushSource(view) {
+  const resource = view.sourceResource;
+  const { naturalWidth: w, naturalHeight: h } = view.base;
+  if (!resource?.blob || !view.ready || view.surface || !useLayerTiles(w, h)) return;
+  clearTimeout(resource.releaseTimer);
+  // A solid background does not need full-resolution alpha for every tile.
+  // Retain a smaller bitmap for the still preview, never for sampling or output.
+  const scale = view.useSourceAlpha ? 1 : Math.min(1, 4096 / Math.max(w, h));
+  const preview = scale < 1;
+  if (resource.decode && preview !== resource.reduced) {
+    resource.bitmap?.close();
+    resource.preview?.close();
+    resource.bitmap = resource.preview = resource.decode = null;
+  }
+  resource.reduced = preview;
+  const width = Math.max(1, Math.round(w * scale)), height = Math.max(1, Math.round(h * scale));
+  const options = preview ? { resizeWidth: width, resizeHeight: height, resizeQuality: "medium" } : {};
+  const decode = resource.decode ??= createImageBitmap(resource.blob, options).then(bitmap => {
+    if (resource.decode !== decode || view.sourceResource !== resource || bitmap.width !== width || bitmap.height !== height) bitmap.close();
+    else if (preview) resource.preview = bitmap;
+    else resource.bitmap = bitmap;
+  }).catch(() => {}); // The decoded <img> remains usable as a fallback.
+  return resource.decode;
 }
 
 async function uploadImage(blob, filename, subfolder = "") {
@@ -316,6 +407,7 @@ function readAdjustments(value) {
     .map(([name, fallback]) => [name, typeof saved?.[name] === typeof fallback ? saved[name] : fallback]));
   if (![0, 90, 180, 270].includes(values.rotation)) values.rotation = 0;
   values.sam = readSamOptions(saved?.sam);
+  values.png_background = /^#[0-9a-f]{6}$/i.test(saved?.png_background) ? saved.png_background : "alpha";
   values.upscale = readUpscaleSettings(saved?.upscale);
   return values;
 }
@@ -369,7 +461,7 @@ function setAutomaticMask(view, path = "") {
 
 function showMaskLayers(view) {
   const visible = view.showMask.checked;
-  const effect = visible && view.effectVisible && !view.pointer;
+  const effect = visible && view.effectVisible && !view.pointer?.editingMask;
   const automatic = visible && automaticMaskReady(view);
   view.effectMask.hidden = !effect;
   view.automaticMask.hidden = !automatic || effect;
@@ -380,6 +472,8 @@ function showMaskLayers(view) {
 function queueMaskPreview(view) {
   const { grow, expand, feather } = view.adjustments;
   if (!view.ready || !view.showMask.checked || !(grow && expand > 0 || feather > 0)) {
+    clearTimeout(view.effectsTimer);
+    view.effectsTimer = 0;
     if (view.effectsFrame) cancelAnimationFrame(view.effectsFrame);
     view.effectsFrame = 0;
     view.effectVisible = false;
@@ -387,7 +481,7 @@ function queueMaskPreview(view) {
     showMaskLayers(view);
     return;
   }
-  if (view.effectsFrame || view.pointer) return;
+  if (view.effectsFrame || view.effectsTimer || view.pointer) return;
   view.effectsFrame = requestAnimationFrame(() => {
     view.effectsFrame = 0;
     if (!view.ready || view.pointer) return;
@@ -407,21 +501,29 @@ function queueMaskPreview(view) {
 }
 
 function selectEditorTool(view, tool) {
+  if (view.overlays?.active && tool !== "pan") {
+    if (["brush", "erase"].includes(tool)) {
+      view.overlays.mode(tool === "brush" ? "hide" : "reveal");
+      return;
+    }
+    view.overlays.close();
+  }
   view.tool = tool;
   transformPicture(view);
   updateControls(view);
 }
 
 function selectEditorLayer(view, layer) {
+  view.overlays?.close();
   view.layer = layer;
   updateControls(view);
 }
 
 function sampleColor(view, position) {
   const paint = view.pickSource.value === "paint"
-    ? (view.surface ? view.canvases.paint : view.paths.paint && view.saved.paint.complete && view.saved.paint.naturalWidth ? view.saved.paint : null)
+    ? (view.surface ? view.surface.paintSample(position.x, position.y) : view.paths.paint && view.saved.paint.complete && view.saved.paint.naturalWidth ? view.saved.paint : null)
     : null;
-  const color = sampleImageColor(view.base, paint, position.x, position.y, view.whiteBackground);
+  const color = sampleImageColor(view.sourceResource?.bitmap ?? view.base, paint, position.x, position.y, view.whiteBackground);
   view.sample.hidden = !color;
   if (color) {
     view.sampleSwatch.style.backgroundColor = color;
@@ -493,18 +595,19 @@ function updateControls(view) {
   view.exit.ariaLabel = view.exit.title = view.surface?.dirtyLayers.size ? "放弃编辑" : "退出编辑";
   view.recover.hidden = !view.failedLayers.length;
   view.recover.disabled = view.busy;
-  pressed(view.maskLayer, view.layer === "mask");
-  pressed(view.paintLayer, view.layer === "paint");
+  pressed(view.maskLayer, !view.overlays?.active && view.layer === "mask");
+  pressed(view.paintLayer, !view.overlays?.active && view.layer === "paint");
   for (const [tool, control] of Object.entries(view.toolButtons)) pressed(control, view.tool === tool);
   for (const [shape, control] of Object.entries(view.shapeButtons)) pressed(control, view.shape === shape);
   view.cursor.classList.toggle("eime-square", view.shape === "square");
   view.colorLabel.hidden = view.layer === "mask";
   view.canvases.paint.hidden = !editing;
-  view.base.hidden = editing;
-  view.still.hidden = !editing;
+  view.base.hidden = editing && !!view.still.width;
+  view.still.hidden = !view.base.hidden;
   view.saved.paint.hidden = editing || !view.paths.paint;
   showMaskLayers(view);
   queueMaskPreview(view);
+  view.overlays?.update(busy);
   view.refreshCursor?.();
 }
 
@@ -528,8 +631,30 @@ function showDimensions(view, width, height) {
     ? "尺寸已计入缩放、像素对齐和模型放大" : "尺寸已计入缩放设置和像素对齐";
 }
 
+function viewCoordinates(view, x, y) {
+  return sourcePoint(x, y, { rotation: view.turn });
+}
+
+function sourceLocation(view, clientX, clientY, rect = view.picture.getBoundingClientRect()) {
+  const [u, v] = viewCoordinates(view, (clientX - rect.left) / rect.width, (clientY - rect.top) / rect.height);
+  const [x, y] = sourcePoint(u, v, view.adjustments);
+  return { x: x * view.base.naturalWidth, y: y * view.base.naturalHeight };
+}
+
+function turnView(view, delta) {
+  if (!view.ready || locked(view) || view.pointer || view.overlays?.dragging) return;
+  view.turn = (view.turn + delta + 360) % 360;
+  [view.panX, view.panY] = delta > 0 ? [-view.panY, view.panX] : [view.panY, -view.panX];
+  transformPicture(view);
+  view.stage.focus({ preventScroll: true });
+}
+
 function transformPicture(view) {
   const composing = view.tool === "frame";
+  const [availableWidth, availableHeight] = orientedSize(view.stage.clientWidth, view.stage.clientHeight, view.turn);
+  const turn = ` rotate(${view.turn}deg)`;
+  view.zoomLabel.textContent = `${Math.round((composing ? view.adjustments.zoom : view.zoom) * 100)}%`;
+  view.turnButton.textContent = view.turn ? `R · ${view.turn}°` : "R ↻";
   const framed = view.adjustments.ratio !== "original" || view.adjustments.zoom !== 1;
   const [width, height] = orientedSize(view.base.naturalWidth, view.base.naturalHeight, view.adjustments.rotation);
   if (view.ready && (composing || framed)) {
@@ -538,22 +663,23 @@ function transformPicture(view) {
     catch (error) { view.frameNote.textContent = error.message; }
     if (geometry) {
       const { width, height, drawWidth, drawHeight, left, top } = geometry;
-      const fit = Math.min(view.stage.clientWidth / width, view.stage.clientHeight / height);
+      const fit = Math.min(availableWidth / width, availableHeight / height);
       const scale = fit * (composing ? 1 : view.zoom);
       if (view.picture.parentNode !== view.frame) view.frame.append(view.picture);
       view.frame.hidden = false;
       view.frame.style.width = `${width * scale}px`;
       view.frame.style.height = `${height * scale}px`;
       view.frame.style.backgroundColor = view.adjustments.fill;
-      view.frame.style.transform = composing
+      view.frame.style.transform = (composing
         ? "translate(-50%,-50%)"
-        : `translate(-50%,-50%) translate(${view.panX}px,${view.panY}px)`;
+        : `translate(-50%,-50%) translate(${view.panX}px,${view.panY}px)`) + turn;
       sizePicture(view, drawWidth * scale, drawHeight * scale);
       view.picture.style.left = `${left * scale}px`;
       view.picture.style.top = `${top * scale}px`;
       view.picture.style.transform = "none";
       view.frameNote.textContent = `画幅 ${width} × ${height} · 拖动画面调整位置`;
       showDimensions(view, width, height);
+      view.overlays?.refresh();
       view.refreshCursor?.();
       return;
     }
@@ -564,9 +690,10 @@ function transformPicture(view) {
   view.picture.style.removeProperty("top");
   if (!view.ready) return;
   showDimensions(view, width, height);
-  const scale = Math.min(view.stage.clientWidth / width, view.stage.clientHeight / height) * view.zoom;
+  const scale = Math.min(availableWidth / width, availableHeight / height) * view.zoom;
   sizePicture(view, width * scale, height * scale);
-  view.picture.style.transform = `translate(-50%,-50%) translate(${view.panX}px,${view.panY}px)`;
+  view.picture.style.transform = `translate(-50%,-50%) translate(${view.panX}px,${view.panY}px)` + turn;
+  view.overlays?.refresh();
   view.refreshCursor?.();
 }
 
@@ -581,6 +708,7 @@ function sizePicture(view, width, height) {
 }
 
 function fitPicture(view) {
+  view.turn = 0;
   view.zoom = 1;
   view.panX = view.panY = 0;
   transformPicture(view);
@@ -616,8 +744,9 @@ function zoomEditor(view, ratio, anchor) {
     view.frameNote.textContent = error.message;
     return;
   }
-  const x = anchor && rect.width ? (anchor.x - rect.left) / rect.width * next.width : next.width / 2;
-  const y = anchor && rect.height ? (anchor.y - rect.top) / rect.height * next.height : next.height / 2;
+  const [u, v] = anchor && rect.width && rect.height
+    ? viewCoordinates(view, (anchor.x - rect.left) / rect.width, (anchor.y - rect.top) / rect.height) : [.5, .5];
+  const x = u * next.width, y = v * next.height;
   const offset = (focus, edge, oldLength, newLength, free, current) =>
     free ? Math.max(0, Math.min(1, (focus - (focus - edge) * newLength / oldLength) / free)) : current;
   setAdjustments(view, {
@@ -629,6 +758,8 @@ function zoomEditor(view, ratio, anchor) {
 
 function closeEditing(view) {
   view.maskPreviewKey = null;
+  clearTimeout(view.effectsTimer);
+  view.effectsTimer = 0;
   if (view.effectsFrame) cancelAnimationFrame(view.effectsFrame);
   if (view.pointer?.paintFrame) cancelAnimationFrame(view.pointer.paintFrame);
   view.effectsFrame = 0;
@@ -637,6 +768,7 @@ function closeEditing(view) {
   else for (const canvas of Object.values(view.canvases)) canvas.width = canvas.height = 0;
   view.still.width = view.still.height = 0;
   view.surface = null;
+  releaseIdleBitmap(view);
   view.pointer = null;
   view.space = false;
   transformPicture(view);
@@ -645,8 +777,15 @@ function closeEditing(view) {
 
 function showSourceImage(view) {
   if (!view.filename || !view.base.complete) return;
+  if (view.sourceResource && !view.base.hasAttribute("src")) return;
   const { naturalWidth: width, naturalHeight: height } = view.base;
   view.ready = width > 0;
+  if (view.ready) {
+    const edge = Math.max(width, height);
+    view.size.input.max = edge >= 12000 ? 4096 : edge >= 6000 ? 2048 : edge > 2048 ? 1024 : 512;
+    view.size.set(view.size.input.value);
+  }
+  if (view.stage.matches(":hover")) prepareBrushSource(view);
   view.picture.hidden = !view.ready;
   view.empty.hidden = view.ready;
   view.empty.textContent = view.ready ? "" : "无法预览所选图像";
@@ -661,10 +800,24 @@ function markFailedLayer(view, name) {
   updateControls(view);
 }
 
+function syncBackground(view) {
+  const color = view.adjustments.png_background;
+  const linked = !!view.filename?.startsWith("linked:");
+  view.hasPngBase = linked || PNG_SOURCE.test(view.filename ?? "");
+  view.useSourceAlpha = !view.hasPngBase || color === "alpha";
+  view.whiteBackground = view.useSourceAlpha ? (!linked && view.hasPngBase ? "#ffffff" : "") : color;
+  view.planes.style.backgroundColor = view.whiteBackground;
+  if (view.surface && view.surface.useSourceAlpha !== view.useSourceAlpha) {
+    view.surface.setSourceAlpha(view.useSourceAlpha, view.sourceResource?.bitmap ?? view.base);
+  }
+}
+
 function syncSource(view) {
   const link = view.node.inputs?.find((input) => input.name === "image_input")?.link ?? null;
-  if (link !== view.imageLink) {
+  const transparency = view.node.inputs?.find(input => input.name === "image_transparency")?.link ?? null;
+  if (link !== view.imageLink || transparency !== view.transparencyLink) {
     view.imageLink = link;
+    view.transparencyLink = transparency;
     view.linked = null;
   }
   const linked = link != null;
@@ -676,7 +829,8 @@ function syncSource(view) {
   // Linked sources are content hashes. A new temporary URL or a differently
   // serialized layer manifest need not discard the active stroke and history.
   if (sameSource && (path === view.sourcePath || (linked && view.ready && path)) &&
-      paths.mask === view.paths.mask && paths.paint === view.paths.paint) {
+      paths.mask === view.paths.mask && paths.paint === view.paths.paint &&
+      (paths.overlays === view.paths.overlays || JSON.stringify(paths.overlays) === JSON.stringify(view.paths.overlays))) {
     view.sourcePath = path;
     view.layerValue = raw;
     updateControls(view);
@@ -693,6 +847,7 @@ function syncSource(view) {
   view.version++;
   if (filename !== view.filename || path !== view.sourcePath) setAutomaticMask(view);
   if (!sameSource) {
+    view.turn = 0;
     view.zoom = 1;
     view.panX = view.panY = 0;
     view.status.textContent = "";
@@ -700,24 +855,24 @@ function syncSource(view) {
   }
   view.filename = filename;
   view.sourcePath = path;
-  view.whiteBackground = !linked && PNG_SOURCE.test(filename) ? "#ffffff" : "";
-  view.planes.style.backgroundColor = view.whiteBackground;
   view.layerValue = raw;
   view.paths = paths;
   view.failedLayers = [];
   view.ready = false;
   closeEditing(view);
+  syncBackground(view);
   view.empty.hidden = false;
   view.empty.textContent = path ? "正在加载图像…" :
     linked ? "点击上方按钮读取连线图像" : "拖入图像，或选中节点后按 Ctrl+V";
   view.dimensions.textContent = "";
   view.picture.hidden = true;
-  setImage(view.base, path);
+  loadSource(view, path);
+  view.overlays?.load(paths.overlays);
   for (const [name, image] of Object.entries(view.saved)) setImage(image, view.paths[name]);
   showSourceImage(view);
 }
 
-function loadFile(view, asset) {
+function loadFile(view, asset, extra = []) {
   if (!asset) return;
   if (locked(view) || view.importing || view.pointer) {
     view.fileInput.value = "";
@@ -736,6 +891,22 @@ function loadFile(view, asset) {
       setWidget(view.node, view.sourceWidget, path);
       syncSource(view);
       view.status.textContent = connected(view, "image_input") ? "图片已导入。断开图像输入即可切换到本地图。" : "";
+      if (extra.length && !connected(view, "image_input")) {
+        if (!view.ready) await new Promise((resolve, reject) => {
+          const controller = new AbortController();
+          const done = () => {
+            controller.abort();
+            if (view.ready) resolve();
+            else reject(new Error("无法加载底图"));
+          };
+          view.base.addEventListener("load", done, { signal: controller.signal });
+          view.base.addEventListener("error", () => {
+            if (view.base.complete && !view.base.naturalWidth) done();
+          }, { signal: controller.signal });
+        });
+        view.busy = false;
+        await view.overlays.add(extra);
+      }
     }
   })().catch((error) => {
     view.status.textContent = `导入失败：${error.message}`;
@@ -752,9 +923,11 @@ async function startEditing(view) {
   const version = view.version;
   view.busy = true;
   view.status.textContent = "";
-  view.failedLayers = [];
+  view.failedLayers = view.failedLayers.filter(name => name === "overlays");
   updateControls(view);
   try {
+    if (view.overlays.loading) await view.overlays.loading;
+    if (view.version !== version) return;
     const savedLayers = {};
     for (const [name, image] of Object.entries(view.saved)) {
       if (!view.paths[name]) continue;
@@ -771,15 +944,38 @@ async function startEditing(view) {
       if (view.version !== version) return;
       savedLayers[name] = image;
     }
-    if (view.failedLayers.length) return;
+    if (view.failedLayers.length) return markFailedLayer(view, view.failedLayers[0]);
+    const decoding = prepareBrushSource(view);
+    // On a solid background, brush tiles only require the source dimensions.
+    // Leave the already visible image in place until its preview is ready.
+    const deferPreview = decoding && view.sourceResource?.reduced;
+    if (decoding && !deferPreview) await decoding;
+    if (view.version !== version) return;
+    const source = view.sourceResource?.bitmap ?? view.base;
     // Canvas draws the default frame of an animated image. Use the same frame
     // for the visible editing background and the mask prepared by the surface.
     const { naturalWidth: width, naturalHeight: height } = view.base;
     const scale = Math.min(1, 4096 / Math.max(width, height));
-    view.still.width = Math.max(1, Math.round(width * scale));
-    view.still.height = Math.max(1, Math.round(height * scale));
-    view.still.getContext("2d").drawImage(view.base, 0, 0, view.still.width, view.still.height);
-    view.surface = new ImageEditorSurface(view.canvases, view.base, savedLayers);
+    const surface = new ImageEditorSurface(view.canvases, source, savedLayers, view.useSourceAlpha);
+    view.surface = surface;
+    const showStill = () => {
+      if (view.version !== version || view.surface !== surface) return;
+      const resource = view.sourceResource;
+      view.still.width = Math.max(1, Math.round(width * scale));
+      view.still.height = Math.max(1, Math.round(height * scale));
+      view.still.getContext("2d", { willReadFrequently: true }).drawImage(
+        resource?.preview ?? source, 0, 0, view.still.width, view.still.height);
+      if (resource?.preview) {
+        resource.preview.close();
+        resource.preview = resource.decode = null;
+      }
+      view.base.hidden = true;
+      view.still.hidden = false;
+    };
+    if (deferPreview) decoding.then(showStill).catch(() => {
+      if (view.surface === surface) view.still.width = view.still.height = 0;
+    });
+    else showStill();
   } catch (error) {
     view.status.textContent = `打开编辑失败：${error.message}`;
     closeEditing(view);
@@ -801,7 +997,13 @@ function withSurface(view, action) {
 
 function removeFailedLayers(view) {
   const paths = { ...view.paths };
-  for (const name of view.failedLayers) delete paths[name];
+  for (const name of view.failedLayers) {
+    if (name === "overlays") {
+      const kept = paths.overlays?.filter((_, i) => !view.overlays.failed.has(i));
+      if (kept?.length) { paths.overlays = kept; continue; }
+    }
+    delete paths[name];
+  }
   const value = Object.keys(paths).length ? JSON.stringify({ ...paths, source: view.filename }) : "";
   setWidget(view.node, view.layersWidget, value);
   syncSource(view);
@@ -811,6 +1013,7 @@ function removeFailedLayers(view) {
 function saveEdits(view) {
   if (view.saving) return view.saving;
   if (view.activation) return view.activation.then(() => saveEdits(view));
+  if (view.overlays?.dragging) return Promise.reject(new Error("请先完成图层变换，再保存或运行"));
   const { surface, version, filename } = view;
   if (view.pointer) view.finishPaintPointer(view.pointer);
   if (!surface?.dirtyLayers.size) return Promise.resolve(view.layersWidget.value);
@@ -820,19 +1023,38 @@ function saveEdits(view) {
   view.saving = (async () => {
     try {
       const revision = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const saved = await Promise.all([...surface.dirtyLayers].map(async (name) => [
-        name, await uploadImage(await canvasBlob(view.canvases[name]), `${name}-${revision}.png`, LAYER_FOLDER),
-      ]));
+      const saveLayer = async (name) => {
+        if (name === "overlays") return [name, await view.overlays.serialize(revision)];
+        if (name === "mask" && surface.automaticMask) return [name, null];
+        const canvas = surface.exportLayer(name);
+        let blob;
+        try {
+          blob = await canvasBlob(canvas);
+        } finally {
+          if (surface.tiled) canvas.width = canvas.height = 0;
+        }
+        return [name, await uploadImage(blob, `${name}-${revision}.png`, LAYER_FOLDER)];
+      };
+      // Only one full-size scratch buffer at a time for large originals.
+      const saved = [];
+      if (surface.tiled) {
+        for (const name of surface.dirtyLayers) saved.push(await saveLayer(name));
+      } else {
+        saved.push(...await Promise.all([...surface.dirtyLayers].map(saveLayer)));
+      }
       if (view.version !== version || view.filename !== filename) {
         throw new Error("源图已切换，请再次运行工作流");
       }
       view.paths = { ...view.paths, ...Object.fromEntries(saved) };
+      if (!view.paths.overlays?.length) delete view.paths.overlays;
+      if (!view.paths.mask) delete view.paths.mask;
       const value = JSON.stringify({ ...view.paths, source: filename });
       view.layerValue = value;
       // Publishing the invisible file references must not submit another run.
       view.layersWidget.value = value;
       surface.dirtyLayers.clear();
-      for (const [name, image] of Object.entries(view.saved)) setImage(image, view.paths[name]);
+      // Keep the decoded background of untouched tiles stable until exit.
+      if (!surface.tiled) for (const [name, image] of Object.entries(view.saved)) setImage(image, view.paths[name]);
       view.status.textContent = "已保存编辑";
       return value;
     } catch (error) {
@@ -923,12 +1145,13 @@ function resetEditor(view, surface) {
   const size = view.node.widgets?.filter((widget) => [...SIZE_WIDGETS, "legacy_resize"].includes(widget.name)) || [];
   const originalSizes = { "尺寸模式": "原图", "最长边": 2048, "百万像素": 1, "对齐倍数": 8, legacy_resize: "" };
   const changes = size.map((widget) => [widget, originalSizes[widget.name]]);
-  for (const [widget, value] of [[view.adjustmentsWidget, ""], [view.promptWidget, ""], [view.autoWidget, false]]) {
+  for (const [widget, value] of [[view.adjustmentsWidget, '{"png_background":"#ffffff"}'], [view.promptWidget, ""], [view.autoWidget, false]]) {
     if (widget) changes.push([widget, value]);
   }
   const previousWidgets = changes.map(([widget]) => [widget, widget.value]);
   const previous = {
     points: view.points, tool: view.tool, layer: view.layer, shape: view.shape,
+    overlays: view.overlays.snapshot(), turn: view.turn,
     zoom: view.zoom, panX: view.panX, panY: view.panY, showMask: view.showMask.checked,
     brushSize: view.size.input.value, hardness: view.hardness.input.value, flow: view.flow.input.value,
     brushColor: view.color.value, maskColor: view.node.properties?.eagleMaskColor,
@@ -938,6 +1161,7 @@ function resetEditor(view, surface) {
   };
   const original = {
     points: [], tool: "brush", layer: "mask", shape: "round", zoom: 1, panX: 0, panY: 0,
+    overlays: [], turn: 0,
     showMask: true, brushSize: 52, hardness: 85, flow: 100, brushColor: DEFAULT_BRUSH_COLOR,
     maskColor: undefined, samMode: "points", pointSize: undefined, displayedSamMode: "points", opacity: 48, polarity: "1",
   };
@@ -951,9 +1175,12 @@ function resetEditor(view, surface) {
       else properties[name] = value;
     }
     view.restoreSettings();
+    syncBackground(view);
     view.restoreMaskColor();
     const { points, tool, layer, shape, zoom, panX, panY } = state;
     Object.assign(view, { points, tool, layer, shape, zoom, panX, panY });
+    view.turn = state.turn;
+    view.overlays.restore(state.overlays);
     renderPoints(view);
     view.samMode.value = state.displayedSamMode;
     view.pointPolarity.value = state.polarity;
@@ -967,7 +1194,7 @@ function resetEditor(view, surface) {
     transformPicture(view);
     view.node.setDirtyCanvas?.(true, true);
   };
-  const restored = surface.resetToSource(view.base, () => {
+  const restored = surface.resetToSource(view.sourceResource?.bitmap ?? view.base, () => {
     apply(previousWidgets, previous);
     view.status.textContent = "";
   }, () => {
@@ -996,7 +1223,8 @@ async function submitEditorRequest(view, action) {
   const request = { ...data, links: linkSignature(view) };
   view.request = request;
   view.requestSubmitting = true;
-  view.status.textContent = action === "segment" ? "正在生成 SAM 遮罩…" : "正在读取连线输入…";
+  view.status.textContent = action === "segment" ? "正在生成 SAM 遮罩…" :
+    action === "layers" ? "正在读取上游图层…" : "正在读取连线输入…";
   updateControls(view);
   let queued = false;
   const acknowledge = () => { queued = true; };
@@ -1038,6 +1266,11 @@ async function receiveEditorResult(view, payload) {
     return;
   }
   try {
+    if (matches && request.action === "layers") {
+      if (payload.error) view.status.textContent = payload.error;
+      else view.overlays.candidates((payload.layer_images ?? []).map(resultImagePath).filter(Boolean));
+      return;
+    }
     const path = resultImagePath(payload.image);
     if (path && typeof payload.source === "string" && connected(view, "image_input")) {
       syncSource(view);
@@ -1087,11 +1320,11 @@ function installPainting(view) {
   let cursorLocation = null;
   function point(clientX, clientY, rect = imageBounds()) {
     const { naturalWidth: width, naturalHeight: height } = base;
-    const [x, y] = sourcePoint((clientX - rect.left) / rect.width, (clientY - rect.top) / rect.height, view.adjustments);
+    const {x, y} = sourceLocation(view, clientX, clientY, rect);
     const bound = Number(view.size.input.value);
     return {
-      x: Math.max(-bound, Math.min(width + bound, x * width)),
-      y: Math.max(-bound, Math.min(height + bound, y * height)),
+      x: Math.max(-bound, Math.min(width + bound, x)),
+      y: Math.max(-bound, Math.min(height + bound, y)),
     };
   }
   function inside({ x, y }) {
@@ -1122,8 +1355,11 @@ function installPainting(view) {
       return;
     }
     const scale = rect.width / stage.offsetWidth || 1;
-    const [width] = orientedSize(base.naturalWidth, base.naturalHeight, view.adjustments.rotation);
-    const size = Number(view.size.input.value) * bounds.width / (width * scale);
+    const [width] = orientedSize(base.naturalWidth, base.naturalHeight, view.adjustments.rotation + view.turn);
+    const brush = Number(view.size.input.value);
+    const tip = view.overlays?.brushTip(brush);
+    const unit = bounds.width / (width * scale);
+    const size = Math.max(tip?.width ?? brush, tip?.height ?? brush) * unit;
     const cursorX = (x - rect.left) / scale - stage.clientLeft;
     const cursorY = (y - rect.top) / scale - stage.clientTop;
 
@@ -1141,13 +1377,17 @@ function installPainting(view) {
 
     cursor.style.left = `${cursorX}px`;
     cursor.style.top = `${cursorY}px`;
-    cursor.style.width = cursor.style.height = `${Math.max(3, size)}px`;
-    if (label.dataset.layer !== view.layer) {
-      label.dataset.layer = view.layer;
-      label.textContent = view.layer === "mask" ? "遮罩" : "绘画";
+    cursor.style.width = `${Math.max(3, tip ? tip.width * unit : size)}px`;
+    cursor.style.height = `${Math.max(3, tip ? tip.height * unit : size)}px`;
+    const angle = tip?.angle ?? 0;
+    cursor.style.transform = angle ? `translate(-50%,-50%) rotate(${angle}deg)` : "";
+    const layer = view.overlays?.brushLabel || view.layer;
+    if (label.dataset.layer !== layer) {
+      label.dataset.layer = layer;
+      label.textContent = layer === "mask" ? "遮罩" : layer === "paint" ? "绘画" : layer;
     }
     label.hidden = right < left || bottom < top || coversTip;
-    label.style.transform = `scale(${1 / scale}) translate(${labelX - x}px,${labelY - y}px)`;
+    label.style.transform = `rotate(${-angle}deg) scale(${1 / scale}) translate(${labelX - x}px,${labelY - y}px)`;
     cursor.hidden = false;
   }
   view.refreshCursor = () => {
@@ -1156,7 +1396,9 @@ function installPainting(view) {
   function flushPaint(pointer, updateCursor = false, rect = imageBounds()) {
     if (pointer.paintFrame) cancelAnimationFrame(pointer.paintFrame);
     pointer.paintFrame = 0;
-    for (const [x, y] of pointer.points) view.surface?.moveStroke(point(x, y, rect));
+    const target = pointer.strokeTarget ?? view.surface;
+    for (const [x, y] of pointer.points) target?.moveStroke(point(x, y, rect));
+    target?.flushStroke();
     pointer.points.length = 0;
     if (updateCursor && pointer.cursorEvent) showCursor(pointer.cursorEvent, rect);
     pointer.cursorEvent = null;
@@ -1175,13 +1417,27 @@ function installPainting(view) {
   function finishStroke(pointer) {
     if (!pointer.starting && !pointer.pan && !pointer.frame) flushPaint(pointer);
     view.pointer = null;
-    view.surface?.endStroke();
+    (pointer.strokeTarget ?? view.surface)?.endStroke();
+    if (pointer.editingMask && view.surface?.tiled && view.showMask.checked &&
+        (view.adjustments.grow || view.adjustments.feather > 0)) {
+      // Commit each stroke immediately. Debounce only the costly visual effect.
+      view.effectVisible = false;
+      if (view.effectsFrame) cancelAnimationFrame(view.effectsFrame);
+      view.effectsFrame = 0;
+      clearTimeout(view.effectsTimer);
+      view.effectsTimer = setTimeout(() => {
+        view.effectsTimer = 0;
+        queueMaskPreview(view);
+      }, 100);
+    }
     if (stage.hasPointerCapture(pointer.id)) stage.releasePointerCapture(pointer.id);
     updateControls(view);
   }
   view.finishPaintPointer = finishStroke;
   stage.addEventListener("pointerdown", (event) => {
-    if (locked(view) || !view.ready || view.pointer || ![0, 1].includes(event.button)) return;
+    const waiting = view.pointer?.starting && view.pointer.ended && event.button === 0 &&
+      !view.space && ["brush", "erase"].includes(view.tool);
+    if (!view.ready || ![0, 1].includes(event.button) || (!waiting && (locked(view) || view.pointer))) return;
     const pan = view.space || view.tool === "pan" || event.button === 1;
     const location = point(event.clientX, event.clientY);
     const framing = view.tool === "frame" && !view.frame.hidden;
@@ -1195,8 +1451,8 @@ function installPainting(view) {
       stage.setPointerCapture(event.pointerId);
       view.pointer = { id: event.pointerId, frame: true, x: event.clientX, y: event.clientY,
         panX: view.adjustments.x, panY: view.adjustments.y,
-        sizeX: (geometry.width - geometry.drawWidth) * view.frame.getBoundingClientRect().width / geometry.width,
-        sizeY: (geometry.height - geometry.drawHeight) * view.frame.getBoundingClientRect().height / geometry.height,
+        sizeX: (geometry.width - geometry.drawWidth) * (view.turn % 180 ? view.frame.getBoundingClientRect().height : view.frame.getBoundingClientRect().width) / geometry.width,
+        sizeY: (geometry.height - geometry.drawHeight) * (view.turn % 180 ? view.frame.getBoundingClientRect().width : view.frame.getBoundingClientRect().height) / geometry.height,
       };
       return;
     }
@@ -1219,6 +1475,16 @@ function installPainting(view) {
       return;
     }
     stage.setPointerCapture(event.pointerId);
+    if (waiting) {
+      // Tool and layer controls are locked while opening the surface. Retain
+      // separate paths so rapid taps never turn into a connecting line.
+      const pointer = view.pointer;
+      pointer.completed ??= [];
+      pointer.completed.push({ x: pointer.x, y: pointer.y, points: pointer.points });
+      Object.assign(pointer, { id: event.pointerId, x: event.clientX, y: event.clientY,
+        points: [], ended: false, cursorEvent: event });
+      return;
+    }
     if (pan) {
       view.pointer = { id: event.pointerId, pan: true, x: event.clientX, y: event.clientY };
       cursor.hidden = true;
@@ -1228,8 +1494,18 @@ function installPainting(view) {
       size: Number(view.size.input.value), hardness: Number(view.hardness.input.value) / 100,
       flow: Number(view.flow.input.value) / 100, shape: view.shape, color: view.color.value, erase: view.tool === "erase",
     };
+    if (view.overlays.active) {
+      const strokeTarget = view.overlays.begin(settings, location);
+      if (!strokeTarget) {
+        stage.releasePointerCapture(event.pointerId);
+        return;
+      }
+      view.pointer = { id: event.pointerId, points: [], strokeTarget, paintFrame: 0, cursorEvent: event };
+      flushPaint(view.pointer, true);
+      return;
+    }
     const pointer = { id: event.pointerId, pan, x: event.clientX, y: event.clientY, points: [],
-      starting: true, paintFrame: 0, cursorEvent: event };
+      starting: true, paintFrame: 0, cursorEvent: event, editingMask: view.layer === "mask" };
     view.pointer = pointer;
     if (view.layer === "mask") setAutomaticMask(view);
     showMaskLayers(view);
@@ -1241,6 +1517,12 @@ function installPainting(view) {
         return;
       }
       const rect = imageBounds();
+      for (const path of pointer.completed ?? []) {
+        surface.beginStroke(view.layer, settings, point(path.x, path.y, rect));
+        flushPaint(path, false, rect);
+        surface.endStroke();
+      }
+      pointer.completed = null;
       surface.beginStroke(view.layer, settings, point(pointer.x, pointer.y, rect));
       flushPaint(pointer, !pointer.ended, rect);
       if (pointer.ended) finishStroke(pointer);
@@ -1286,9 +1568,10 @@ function installPainting(view) {
     const { clientX, clientY } = event;
     if (pointer.frame) {
       const position = (start, distance, length) => length ? Math.max(0, Math.min(1, start + distance / length)) : start;
+      const [u, v] = viewCoordinates(view, clientX - pointer.x + .5, clientY - pointer.y + .5);
       setAdjustments(view, {
-        x: position(pointer.panX, clientX - pointer.x, pointer.sizeX),
-        y: position(pointer.panY, clientY - pointer.y, pointer.sizeY),
+        x: position(pointer.panX, u - .5, pointer.sizeX),
+        y: position(pointer.panY, v - .5, pointer.sizeY),
       });
       return;
     }
@@ -1299,10 +1582,12 @@ function installPainting(view) {
     if (pointer.pan) movePan(pointer, clientX, clientY);
   });
   stage.addEventListener("pointerenter", (event) => {
+    prepareBrushSource(view);
     cursorLocation = event;
     showCursor(event);
   });
   stage.addEventListener("pointerleave", () => {
+    releaseIdleBitmap(view);
     cursorLocation = null;
     cursor.hidden = true;
     if (view.pointer) view.pointer.cursorEvent = null;
@@ -1314,7 +1599,7 @@ function installPainting(view) {
     const pointer = view.pointer;
     if (pointer?.id !== event.pointerId || pointer.ended) return;
     if (event.type === "pointerup" && !pointer.pan && !pointer.frame) recordPaintPoints(pointer, event);
-    if (pointer.starting && event.type === "pointerup") {
+    if (pointer.starting && (event.type === "pointerup" || pointer.completed?.length)) {
       pointer.ended = true;
       return;
     }
@@ -1322,19 +1607,24 @@ function installPainting(view) {
   };
   for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, finish);
   view.onShortcut = (event) => {
-    if (!view.ready || locked(view) || view.pointer) return;
+    if (!view.ready || locked(view) || view.pointer || view.overlays?.dragging || event.altKey || event.isComposing) return;
     const key = event.key.toLowerCase();
     const modified = event.ctrlKey || event.metaKey;
     if (modified && (key === "z" || key === "y")) {
       if (key === "y" || event.shiftKey) view.surface?.redo();
       else view.surface?.undo();
     } else if (!modified && key === " ") view.space = true;
+    else if (!modified && key === "r") {
+      if (!event.repeat) turnView(view, event.shiftKey ? -90 : 90);
+    }
+    else if (!modified && key === "v" && view.overlays.active) view.overlays.mode("select");
     else if (!modified && ["b", "e", "h", "i", "c"].includes(key)) {
       selectEditorTool(view, { b: "brush", e: "erase", h: "pan", i: "pick", c: "frame" }[key]);
     }
     else if (!modified && (key === "[" || key === "]")) {
-      if (key === "[") view.size.input.stepDown(8);
-      else view.size.input.stepUp(8);
+      const step = Number(view.size.input.value) > 512 ? 64 : 8;
+      if (key === "[") view.size.input.stepDown(step);
+      else view.size.input.stepUp(step);
       view.size.input.dispatchEvent(new Event("input"));
     } else if (!modified && (key === "+" || key === "=" || key === "-")) {
       zoomEditor(view, key === "-" ? 1 / 1.25 : 1.25);
@@ -1365,10 +1655,11 @@ function isImageFile(file) {
   return !!file && (file.type.startsWith("image/") || IMAGE_EXT.test(file.name));
 }
 
-function imageFile(transfer) {
-  return Array.from(transfer?.files || []).find(isImageFile) ||
+function imageFiles(transfer) {
+  const files = Array.from(transfer?.files || []).filter(isImageFile);
+  return files.length ? files :
     Array.from(transfer?.items || []).filter((item) => item.kind === "file")
-      .map((item) => item.getAsFile()).find(isImageFile);
+      .map((item) => item.getAsFile()).filter(isImageFile);
 }
 
 function draggingImage(transfer) {
@@ -1378,8 +1669,6 @@ function draggingImage(transfer) {
 
 function droppedImage(transfer) {
   if (!transfer) return null;
-  const file = imageFile(transfer);
-  if (file) return file;
   let info;
   try { info = JSON.parse(transfer.getData(ASSET_DROP)); } catch { /* optional metadata */ }
   if (info?.media_kind && info.media_kind !== "image") return null;
@@ -1418,15 +1707,30 @@ async function fetchDroppedImage(asset) {
   return new File([data], name, { type: data.type });
 }
 
+function importAssets(view, assets, asLayers = view.overlays.active) {
+  if (!assets.length || locked(view) || view.importing || view.pointer || view.overlays.dragging) return;
+  if (view.ready && (asLayers || assets.length > 1)) {
+    view.importing = view.overlays.add(assets).catch(error => {
+      view.status.textContent = `添加图层失败：${error.message}`;
+    }).finally(() => { view.importing = null; updateControls(view); });
+  } else if (!view.ready && connected(view, "image_input") && (asLayers || assets.length > 1)) {
+    view.status.textContent = "请先读取连线底图，再添加图层";
+  } else loadFile(view, assets[0], assets.slice(1));
+}
+
 function acceptImageDrop(view, event, capture = false) {
   if (!view) return false;
   view.stage.classList.remove("eime-drop-target");
-  const asset = droppedImage(event.dataTransfer);
-  if (!asset) return false;
+  const assets = imageFiles(event.dataTransfer);
+  if (!assets.length) {
+    const asset = droppedImage(event.dataTransfer);
+    if (!asset) return false;
+    assets.push(asset);
+  }
   event.preventDefault();
   if (capture) event.stopImmediatePropagation();
   else event.stopPropagation();
-  loadFile(view, asset);
+  importAssets(view, assets, view.overlays.active || !!event.target?.closest?.(".eime-layer-panel"));
   return true;
 }
 
@@ -1460,15 +1764,23 @@ function captureEditorWheel(event) {
   event.preventDefault();
   event.stopImmediatePropagation();
   // Avoid zooming the underlying graph while a stroke is in progress.
-  if (locked(view) || view.pointer) return;
+  if (locked(view) || view.pointer || view.overlays.dragging) return;
   const anchor = { x: event.clientX, y: event.clientY };
   zoomEditor(view, event.deltaY < 0 ? 1.18 : 1 / 1.18, anchor);
 }
 
 function captureWorkspaceKeys(event) {
   const view = activeWorkspaceView;
-  if (event.type === "keydown" && (event.key === "[" || event.key === "]") && !event.defaultPrevented &&
-      !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+  const editor = view?.workspace.active ? view : viewFromEvent(event);
+  if (editor?.overlays.dragging) {
+    if (event.key === "Escape") editor.overlays.cancel();
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  const rotate = event.key.toLowerCase() === "r";
+  if (event.type === "keydown" && (event.key === "[" || event.key === "]" || rotate) && !event.defaultPrevented &&
+      !event.isComposing && !event.altKey && !event.ctrlKey && !event.metaKey && (!event.shiftKey || rotate) &&
       !event.composedPath()[0]?.closest?.("input,textarea,select,[contenteditable],button")) {
     // Route brush sizing by pointer position without taking keyboard focus from other controls.
     const hovered = editorViews.get(document.querySelector(".eime-stage:hover"));
@@ -1578,11 +1890,11 @@ function pasteImageIntoSelectedEditor(event) {
     view = node?._eagleImageMaskEditor;
   }
   if (!view) return;
-  const file = imageFile(event.clipboardData);
-  if (!file) return;
+  const files = imageFiles(event.clipboardData);
+  if (!files.length) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  void loadFile(view, file);
+  importAssets(view, files);
 }
 
 function editorSuppliesInput(node) {
@@ -1599,7 +1911,7 @@ function prepareEditorInputs(graph) {
     for (const node of current?.nodes || current?._nodes || []) {
       const view = node._eagleImageMaskEditor;
       if (!view || !editorSuppliesInput(node)) continue;
-      if (view.importing) pending.push(view.importing);
+      if (view.importing) pending.push(view.importing.then(() => saveEdits(view)));
       else if (view.saving || view.activation || view.pointer || view.surface?.dirtyLayers.size) {
         pending.push(saveEdits(view));
       }
@@ -1615,7 +1927,7 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
   const stage = element("div", "eime-stage");
   stage.tabIndex = 0;
   stage.setAttribute("role", "group");
-  stage.setAttribute("aria-keyshortcuts", "X [ ]");
+  stage.setAttribute("aria-keyshortcuts", "B E H C I X V R Shift+R [ ] 0");
   stage.ariaLabel = "图像编辑画布";
   const picture = element("div", "eime-picture");
   const planes = element("div", "eime-planes");
@@ -1647,6 +1959,7 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
   stage.append(picture, frame, empty, cursor);
   const fileInput = document.createElement("input");
   fileInput.type = "file";
+  fileInput.multiple = true;
   fileInput.accept = "image/*";
   fileInput.hidden = true;
   const dimensions = element("span", "eime-dimensions");
@@ -1807,7 +2120,7 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
     version: 0, paths: {}, failedLayers: [], ready: false, busy: false, saving: null, activation: null, importing: null,
     request: null, requestSubmitting: false, imageLink: null, linked: null, points: [],
     pointsOverlay, pointPolarity, restoreMaskColor,
-    surface: null, pointer: null, space: false, layer: "mask", tool: "brush", shape: "round", zoom: 1, panX: 0, panY: 0,
+    surface: null, pointer: null, space: false, layer: "mask", tool: "brush", shape: "round", turn: 0, zoom: 1, panX: 0, panY: 0,
     size: range("笔刷大小", 1, 512, 52), hardness: range("硬度", 0, 100, 85), flow: range("画笔流量", 1, 100, 100),
   };
   view.refreshAdjustments = () => {
@@ -1897,7 +2210,7 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
       update();
     });
   };
-  view.upload = button("上传图像", () => fileInput.click());
+  view.upload = button("上传图像", () => { view.addingLayers = false; fileInput.click(); }, "单张更换底图，多张添加为图层");
   view.reset = button("还原原图", editAction((surface) => resetEditor(view, surface)), "清除编辑并恢复原图尺寸，支持撤销");
   view.openWorkspace = button("打开大画布", () => {
     try {
@@ -1990,7 +2303,9 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
   view.size.row.title = "鼠标移入画布后，按 [ 缩小，按 ] 放大";
   maskSettings.append(maskLegend, maskVisibility, maskColorLabel, maskOpacity.row);
   properties.append(brushSettings, maskSettings, pickSettings, effectsSettings, frameSettings, samSettings);
-  workspace.append(tools, stage, properties);
+  const viewport = element("div", "eime-viewport");
+  viewport.append(stage);
+  workspace.append(tools, viewport);
   const orientation = element("div", "eime-bar");
   orientation.role = "group";
   orientation.ariaLabel = "图像方向";
@@ -2028,19 +2343,42 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
       surface.invertMask();
     }), null, "invert"));
   history.append(view.undo, view.redo);
-  const actions = element("div", "eime-tool-group");
+  const actions = element("div", "eime-viewbar");
   view.exit = button("退出编辑", () => {
     closeEditing(view);
+    view.overlays.load(view.paths.overlays);
+    for (const [name, image] of Object.entries(view.saved)) setImage(image, view.paths[name]);
     syncSource(view);
     view.status.textContent = "";
   }, null, "close");
-  actions.append(button("放大", () => zoomEditor(view, 1.25), "+", "in"),
+  const keyList = element("div", "eime-key-list");
+  keyList.hidden = true;
+  keyList.textContent = [
+    "B 画笔 · E 橡皮 · [ ] 调整笔径", "X 遮罩 / 绘画 · I 吸管 · C 裁切",
+    "图层内 V 选择 · B 隐藏 · E 恢复", "R 旋转视图 · Shift+R 反向旋转",
+    "H / 中键 / 空格拖动平移", "滚轮 / + − 缩放 · 0 适合窗口", "Ctrl+Z 撤销 · Ctrl+Y 重做",
+  ].join("\n");
+  const help = button("快捷键", () => {
+    keyList.hidden = !keyList.hidden;
+    help.setAttribute("aria-expanded", String(!keyList.hidden));
+    stage.focus({ preventScroll: true });
+  });
+  const hint = element("span", "eime-key-hint");
+  hint.textContent = "[ ] 笔径 · X 切层";
+  stage.addEventListener("pointerdown", () => { keyList.hidden = true; help.setAttribute("aria-expanded", "false"); }, true);
+  view.turnButton = button("R ↻", () => turnView(view, 90), "R 顺时针旋转视图，Shift+R 反向旋转。输出方向不变");
+  view.turnButton.ariaLabel = "旋转视图";
+  view.zoomLabel = document.createElement("output");
+  view.zoomLabel.textContent = "100%";
+  actions.append(help, hint, view.turnButton,
     button("缩小", () => zoomEditor(view, 1 / 1.25), "−", "out"),
-    button("适合窗口", editAction(() => fitPicture(view)), "0", "fit"));
+    button("适合窗口", editAction(() => fitPicture(view)), "0", "fit"),
+    button("放大", () => zoomEditor(view, 1.25), "+", "in"), view.zoomLabel);
+  viewport.append(keyList, actions);
   const edits = element("div", "eime-tool-group");
   edits.append(view.save, view.exit);
-  view.imageActions = [...layers.children, ...commands.children, ...actions.children, ...orientation.children];
-  tools.append(layers, commands, history, actions, edits);
+  view.imageActions = [...layers.children, ...commands.children, ...actions.querySelectorAll("button:not(:first-child)"), ...orientation.children];
+  tools.append(layers, commands, history, edits);
   panel.append(defs, toolbar, status, workspace);
   root.append(panel);
   view.workspace = createWorkspaceDialog(view, panel, () => {
@@ -2053,7 +2391,14 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
   view.resize = new ResizeObserver(() => transformPicture(view));
   view.resize.observe(stage);
   base.addEventListener("load", () => showSourceImage(view));
-  base.addEventListener("error", () => showSourceImage(view));
+  base.addEventListener("error", () => {
+    // Some hosts allow /view images but disallow blob: in their CSP.
+    if (base.srcset && base.srcset === view.sourceResource?.objectURL) {
+      base.removeAttribute("srcset");
+      return;
+    }
+    showSourceImage(view);
+  });
   automaticMask.addEventListener("load", () => {
     view.effectVisible = false;
     updateControls(view);
@@ -2070,7 +2415,12 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
     }
     event.stopPropagation();
   });
-  fileInput.addEventListener("change", () => { void loadFile(view, fileInput.files?.[0]); });
+  fileInput.addEventListener("change", () => {
+    const files = Array.from(fileInput.files ?? []).filter(isImageFile);
+    fileInput.value = "";
+    importAssets(view, files, view.addingLayers);
+    view.addingLayers = false;
+  });
   showMask.addEventListener("change", update);
   maskOpacity.input.addEventListener("input", () => panel.style.setProperty("--eime-mask-opacity", Number(maskOpacity.input.value) / 100));
   panel.addEventListener("dragleave", (event) => {
@@ -2086,6 +2436,28 @@ function createEditor(node, sourceWidget, layersWidget, requestWidget, promptWid
   stage.addEventListener("focus", selectEditedNode);
   stage.addEventListener("pointerdown", selectEditedNode);
   installPainting(view);
+  view.overlays = createOverlayPanel(view, {
+    workspace, brushSettings, maskSettings, commands, button, previewUrl,
+    fetchDroppedImage, upload: (blob, name) => uploadImage(blob, name, LAYER_FOLDER),
+    ensure: async () => {
+      if (view.activation) await view.activation;
+      if (!view.surface) {
+        withSurface(view, () => {});
+        await view.activation;
+      }
+      return view.surface;
+    },
+    update, locked: () => locked(view), transform: () => transformPicture(view),
+    failed: () => markFailedLayer(view, "overlays"),
+    point: e => sourceLocation(view, e.clientX, e.clientY),
+    read: () => submitEditorRequest(view, "layers"),
+    importAssets: assets => importAssets(view, assets, true),
+    background: color => {
+      setAdjustments(view, { png_background: color });
+      syncBackground(view);
+      update();
+    },
+  });
   editorViews.set(root, view);
   editorViews.set(panel, view);
   editorViews.set(stage, view);
@@ -2148,6 +2520,9 @@ app.registerExtension({
     const configure = nodeType.prototype.configure;
     nodeType.prototype.configure = function (info, ...rest) {
       const saved = migrateEditorWidgets(info);
+      // Earlier workflows may have no adjustments slot. Reserve white for new nodes.
+      const settings = this._eagleImageMaskEditor?.adjustmentsWidget;
+      if (settings && (saved?.widgets_values || saved?.widgets_values_named)) settings.value = "";
       const result = configure.call(this, saved, ...rest);
       const view = this._eagleImageMaskEditor;
       if (view) {
@@ -2155,6 +2530,7 @@ app.registerExtension({
         view.restoreMaskColor();
         view.restoreSettings(saved?.widgets_values_named);
         syncSource(view);
+        syncBackground(view);
         restoreSamPoints(view, view.filename);
         updateControls(view);
         transformPicture(view);
@@ -2180,6 +2556,7 @@ app.registerExtension({
       // Comfy uses widget.serialize for workflow JSON and options.serialize
       // for API prompts. The request is valid only for the current submission.
       if (request) request.serialize = false;
+      if (adjustments && !adjustments.value) adjustments.value = '{"png_background":"#ffffff"}';
       this.setSize([520, 580]);
       createEditor(this, source, layers, request, prompt, automatic, adjustments);
       return result;
@@ -2213,7 +2590,7 @@ app.registerExtension({
           if (this._eagleImageMaskEditor !== view) return;
           const changed = view.request && view.request.links !== linkSignature(view);
           if (changed) finishEditorRequest(view, view.request);
-          if (this.inputs[index]?.name !== "image_input") setAutomaticMask(view);
+          if (["sam_model", "clip", "sam_text"].includes(this.inputs[index]?.name)) setAutomaticMask(view);
           if (connected(view, "sam_text") && !view.adjustments.sam.mode) {
             view.samMode.value = "text";
             setSamOptions(view, { mode: "text" });
@@ -2227,7 +2604,11 @@ app.registerExtension({
     const executed = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (output) {
       const result = executed?.apply(this, arguments);
-      const payload = output?.eagle_image_editor?.[0];
+      const messages = output?.eagle_image_editor;
+      const first = messages?.[0];
+      const payload = first?.layer_images && messages.length > 1
+        ? { ...first, layer_images: messages.filter(m => m.request_id === first.request_id).flatMap(m => m.layer_images ?? []) }
+        : first;
       const view = this._eagleImageMaskEditor;
       if (view && payload) void receiveEditorResult(view, payload);
       return result;
@@ -2241,10 +2622,12 @@ app.registerExtension({
         view.resize.disconnect();
         view.upscale.dispose();
         view.workspace.dispose();
+        view.overlays.dispose();
         if (activeWorkspaceView === view) activeWorkspaceView = null;
         editorViews.delete(view.root);
         editorViews.delete(view.panel);
         closeEditing(view);
+        releaseSource(view);
         if (view.effectsFrame) cancelAnimationFrame(view.effectsFrame);
         this._eagleImageMaskEditor = null;
       }

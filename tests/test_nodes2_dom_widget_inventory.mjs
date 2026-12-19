@@ -24,6 +24,7 @@ const full = [
   "lora_gallery.js",
   "media_timeline_editor.js",
   "moss_layout_director.js",
+  "packaging_studio.js",
   "pose_studio.js",
   "prompt_presets.js",
   "review_gate.js",
@@ -59,6 +60,7 @@ for (const name of full) {
 }
 
 const nativeSlotSurfaces = [
+  "packaging_studio.js",
   "h3_director.js", "h3_review_workspace_svelte.js", "image_mask_editor.js", "review_gate.js", "svelte_character_interaction.js", "moss_layout_director.js", "pose_studio.js",
 ];
 for (const name of nativeSlotSurfaces) {
@@ -157,7 +159,8 @@ const definitionHiddenInventory = new Map([
   ["danbooru_search_vue.js", ["selection_data"]],
   ["director_skill_node.js", ["director_skill", "ui_state"]],
   ["eagle_gallery.js", ["trigger", "selection_data"]],
-  ["h3_director.js", ["h3_state", "scene_index", "LLM_HINT", "skill_request"]],
+  // LLM_HINT is a public connection. check_h3_director_ports.py also covers restored links.
+  ["h3_director.js", ["h3_state", "scene_index", "skill_request"]],
   ["h3_pipeline.js", ["review_decision", "retry_prompt", "retry_seed", "retry_length", "resume_scene", "assemble_partial_on_stop", "auto_continue_timeout_minutes", "unload_models_while_waiting"]],
   ["h3_review_workspace_svelte.js", ["workspace_state", "review_decision", "retry_prompt", "retry_seed", "retry_length", "resume_scene", "assemble_partial_on_stop", "auto_continue_timeout_minutes", "unload_models_while_waiting"]],
   ["image_mask_editor.js", ["edit_layers", "legacy_resize", "editor_request", "sam_prompt", "sam_auto", "editor_adjustments"]],

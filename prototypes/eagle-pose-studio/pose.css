@@ -711,3 +711,32 @@ html.is-focus-view .motion-controls { margin-inline: 5px; }
 #joint-curl-row { margin-top: 6px; padding-inline: 6px; background: var(--teal-surface); border-radius: 5px; color: var(--text); }
 #modular-body-shape > .chest-articulation { margin-top: 10px; }
 .action-card.is-featured .action-card-caption strong::after { content: '新'; display: inline-block; vertical-align: 1px; margin-left: 6px; padding: 1px 4px; border-radius: 3px; color: #a8d5ff; background: #233d60; font-size: 10px; }
+
+
+
+.motion-dialog { width: min(520px, calc(100% - 22px)); font-size: 13px; }
+.motion-dialog .dialog-heading, .motion-dialog .dialog-footer { position: sticky; z-index: 1; background: var(--panel); }
+.motion-dialog .dialog-heading { top: 0; }
+.motion-dialog .dialog-footer { bottom: 0; }
+.motion-body, #motion-options, #motion-sampling { display: grid; gap: 12px; margin: 0; min-width: 0; }
+.motion-body { padding: 16px; overflow-wrap: anywhere; }
+#motion-options { border: none; padding: 0; }
+.motion-body .field { display: grid; min-width: 0; gap: 6px; }
+.motion-body :is(input[type=number],select,input[type=range],progress) { width: 100%; min-width: 0; }
+.motion-body progress { height: 6px; accent-color: var(--teal); }
+.motion-body input[type=checkbox] { vertical-align: middle; margin: 0; accent-color: var(--teal); }
+.motion-source { padding: 12px; display: flex; align-items: center; gap: 12px; border: 1px dashed var(--line); border-radius: 8px; background: var(--toolbar); }
+.motion-source .button { flex: none; }
+#motion-name { color: var(--muted); font-size: 12px; }
+.motion-dialog .motion-video-fields { grid-template-columns: repeat(auto-fit,minmax(88px,1fr)); gap: 8px; }
+.motion-params { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: center; gap: 12px; }
+#motion-options .motion-params { border-block: 1px solid var(--line); padding-block: 14px; }
+.motion-body .panel-note { margin: 0; line-height: 1.55; }
+.motion-body .panel-note:empty { display: none; }
+#motion-inventory summary { cursor: pointer; }
+#motion-files { max-height: 190px; overflow-y: auto; user-select: text; }
+#motion-files h4 { margin: 8px 0 4px; }
+#motion-files p { padding-block: 6px; margin: 0; font-size: 12px; }
+#motion-files code { display: block; color: var(--muted); font-size: 11px; }
+#motion-status, #sequence-status, #motion-smooth-value { color: var(--teal); }
+.motion-timeline output { overflow: hidden; text-overflow: ellipsis; max-width: min(48%, 220px); }

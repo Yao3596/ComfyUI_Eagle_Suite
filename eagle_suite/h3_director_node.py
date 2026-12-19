@@ -2776,19 +2776,29 @@ def _build_story_plan(project, request, kind, transport, temperature, director_s
         "按动作复杂度、台词及切镜节奏估算，只有剧情确实需要时才使用相同场长。"
     )
     visual_language, _ = _skill_languages(project, request)
-    foundation = _short_director_text(project.get("foundation"), 8000)
-    outline = _short_director_text(project.get("storyOutline"), 4000)
+    fresh = request.get("freshStory") is True
+    foundation = _short_director_text(
+        (project.get("_linkedFoundation") or project.get("storyWorld")) if fresh else project.get("foundation"), 8000,
+    )
+    direction = _short_director_text(project.get("storyDirection"), 4000) if fresh else ""
+    outline = "" if fresh else _short_director_text(project.get("storyOutline"), 4000)
+    direction_context = (
+        f"【本次剧情方向】{direction or '从素材构思一个新故事'}\n"
+        "为本次方向设计独立的事件、人物目标和结果。保留素材的身份与外观，剧情以本次方向为准。\n"
+        if fresh else ""
+    )
     pacing = "\n".join(f"- {key}：{start}–{end} 秒，{note}" for key, (start, end, note) in _SCENE_PACING.items())
     ref_context = _skill_reference_context(project, {})
     user = (
         f"【项目类型】{project.get('workflowType', 'ai_drama')}\n"
         f"【已有的世界观和角色设定】{foundation or '待拟定'}\n"
         f"【已有的剧情大纲】{outline or '待拟定'}\n"
+        f"{direction_context}"
         f"【素材】\n{ref_context}\n"
         f"{visual_context}"
         f"【创意要求】{_short_director_text(request.get('hint'), 4000) or '自行构思一个可拍摄的开头'}\n"
         "先确定世界规则、人物身份和关系、关键道具、视觉风格及连续性约束，写入 foundation。"
-        "已有的世界观和剧情不得改写。storyOutline 概括开端、变化和待解决的线索。\n"
+        "尊重用户明确给出的世界设定和剧情方向。storyOutline 概括开端、变化和结局。\n"
         f"由你根据叙事节拍决定场数，在 {minimum} 到 {limit} 场内用足够的场景讲清故事，无需凑满上限。"
         "首场必须无依赖地建立人物、地点和动作目标，"
         "默认开场围绕主角与触发事件展开，只安排当前动作需要的角色。"
@@ -2796,7 +2806,7 @@ def _build_story_plan(project, request, kind, transport, temperature, director_s
         "每场用 castTags 列出实际登场的角色图标签，可用空数组表示本场没有角色图。"
         "仅能选角色参考，不得把道具、环境或整个素材池写入 castTags。"
         "首次登场时在 storyBeat 写清楚角色如何入画及其动作。\n"
-        "结尾用一个可拍摄的未完成动作或清晰的画面状态交棒。后续场从上一场末态进入。"
+        "中间场景用可拍摄的动作或清晰的画面状态交棒，末场给本篇事件一个结果。"
         "地点变化时先设计动作匹配、视线匹配或声音先行，场内按叙事需要切镜。\n"
         f"{timing}\n场景类型与参考节奏：\n{pacing}\n"
         f"场景标题 title、剧情动作 storyBeat、交棒画面 endState 使用 {visual_language}。\n"
@@ -3196,6 +3206,10 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
                 schema += ',"dialogues":[{"role":"","text":"","time":"00:00.000"}]'
             schema += ',"music":""'
         schema += "}"
+        speech_rule = (
+            "5. 本场生成无对白台本，保留可听见的环境声和动作声；\n" if request.get("_noDialogue") else
+            f"5. 发声者按首次发声顺序稳定编号，例：角色名 (S1) says: <d>[{dialogue_language}] 简洁台词</d>；\n"
+        )
         user = (
             common_ctx + "\n" + format_rules + "\n"
             "【场景标题】" + title + "\n"
@@ -3211,13 +3225,12 @@ def _build_skill_prompts(task, project, scene, hint, director_skill="", request=
             "最后一镜出点必须等于场景总预算；\n"
             f"4. 每个镜头写{visual_language}描述（主体 / 动作 / 运镜 / 氛围）且自包含，"
             "不得出现“如前所述”“同上”等承接语；\n"
-            f"5. 发声者按首次发声顺序稳定编号，例：角色名 (S1) says: "
-            f"<d>[{dialogue_language}] 简洁台词</d>；\n"
+            f"{speech_rule}"
             f"6. 输出 ONLY JSON：{schema}\n"
         )
         if ip_tasks:
             user += ("preamble 和 shots 应描述同一套动作、画面与时间。"
-                     "如有 shots，第一条 content 自包含并明确首帧锚点，"
+                     "如有 shots，第一条 content 自包含并明确开场构图，"
                      "每条填写起点和时长，连续覆盖交付时长。"
                      "music 单独填写配乐方向，无配乐时留空。\n")
             if "dialogue" not in ip_tasks:
@@ -3313,8 +3326,14 @@ def _author_ip_two_stage(
     seconds = _scene_duration_budget(scene)[0]
     bounds = request.get("_scheduleBounds")
     duration = f"{bounds[0]:g}–{bounds[1]:g} 秒" if bounds else f"{seconds:g} 秒"
-    anchor_rule = (
+    opening = (
         f"{anchor} 是开场场景图，第一镜从它的环境、光线和构图开始，第一镜引用该标签。"
+        if anchor else
+        "本场没有指定首帧。根据剧情、环境参考和上一场结尾设计开场空间、光线与构图。"
+        "按剧情选择出场角色，在角色首次出现的分镜中写明对应的原生图片标签，避免让全部角色同时入画。"
+    )
+    anchor_rule = (
+        opening +
         "角色主体图只确定身份、脸、发型、服装、标志性配件和配色。"
         "角色三视图的背景、陈列版式、多视角和站姿不得进入视频画面。"
         "不得从三视图切换或变形到场景图。"
@@ -3326,6 +3345,10 @@ def _author_ip_two_stage(
         request.get("_visualReferenceContext"),
         anchor_rule,
         "世界观：" + _short_director_text(project.get("foundation"), 3000),
+        "剧情大纲：" + _short_director_text(project.get("storyOutline"), 2000),
+        request.get("_authoringContext"),
+        request.get("_chainContext"),
+        "场景标题：" + _short_director_text(scene.get("title"), 120),
         "本场意图：" + _short_director_text(scene.get("storyBeat"), 2000),
         "用户要求：" + _short_director_text(hint, 3000),
         f"交付时长 {duration}。用 {language} 填写内容。",
@@ -3355,7 +3378,10 @@ def _author_ip_two_stage(
         **request,
         "_fillSceneTitle": not str(scene.get("title") or "").strip(),
         "_ipTasks": tasks,
-        "_authoringContext": anchor_rule + "\n【阶段 1 动态简报】\n" + json.dumps(brief, ensure_ascii=False),
+        "_authoringContext": "\n".join(filter(None, (
+            request.get("_authoringContext"), anchor_rule,
+            "【阶段 1 动态简报】", json.dumps(brief, ensure_ascii=False),
+        ))),
     }
     system, prompt = _build_skill_prompts("script", project, scene, hint, director_skill, context)
     allowed_tags = {tag for tag, _ in _skill_media_refs(project, scene)}
@@ -3397,8 +3423,14 @@ def _author_ip_two_stage(
                 continue
         first_shot = shots[0]["content"] if "shots" in tasks else draft["preamble"].split("[Shot 2]", 1)[0]
         tokens = {match.group(0) for value in authored for match in _MEDIA_TAG_RE.finditer(value)}
-        if tokens - allowed_tags or anchor not in first_shot:
-            issue = "只能引用启用中的原生标签，且第一镜必须引用首帧锚点 " + anchor
+        if tokens - allowed_tags:
+            issue = "只能引用本场启用的原生标签：" + "、".join(sorted(allowed_tags))
+            continue
+        if anchor and anchor not in first_shot:
+            issue = "第一镜必须引用首帧锚点 " + anchor
+            continue
+        if not anchor and not any(tag.startswith("<Picture ") for tag in tokens):
+            issue = "请在台本和分镜中引用本场实际使用的图片标签"
             continue
         result = {
             "preamble": draft["preamble"],
@@ -3427,6 +3459,17 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
     try:
         requested_tasks = set(request.get("tasks") or [])
         operation = out["operation"]
+        draft = request.get("plannedStory") if operation == "generate_scene" else None
+        if draft is not None:
+            if not isinstance(draft, dict) or not isinstance(draft.get("scenes"), list) or not 1 <= len(draft["scenes"]) <= 12:
+                raise ValueError("待生成的场景规划无效。")
+            project = {
+                **project,
+                "foundation": _short_director_text(draft.get("foundation"), 8000),
+                "storyOutline": _short_director_text(draft.get("storyOutline"), 4000),
+                "generationHistory": [],
+            }
+            scenes = draft["scenes"]
         continuing = operation == "continue_scene"
         generation_mode = str(request.get("generationMode") or "").strip().lower()
         ip_two_stage = operation == "generate_scene" and generation_mode == "ip_two_stage"
@@ -3482,11 +3525,22 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
             settings.get("readReferenceImages") is True and operation in {"plan_story", "generate_scene", "continue_scene"}
         ) else []
         if ip_two_stage:
-            if settings.get("readReferenceImages") is not True:
-                raise ValueError("IP 双阶段需要开启「AI 读取参考图」。")
             anchors = [tag for tag, item in visual_refs if item.get("role") == "first_frame"]
-            if project.get("mode") != "r2v" or len(anchors) != 1:
-                raise ValueError("请选择 Ref2VA，并在本场启用一张「首帧锚点」场景图。")
+            if project.get("mode") != "r2v":
+                out["error"] = "IP 双阶段需要将任务设为「Ref2VA · 全能参考」。"
+            elif settings.get("readReferenceImages") is not True:
+                out["error"] = "IP 双阶段需要开启「AI 读取参考图」。"
+            elif len(anchors) > 1:
+                out["error"] = "本场启用了多张「首帧锚点」，请只保留一张，其余可设为场景参考。"
+            elif not anchors and any(
+                item["type"] == "image" and item["role"] == "first_frame" for item in _project_media(project)
+            ):
+                out["error"] = "本场已禁用指定的「首帧锚点」。请在台本中启用该图，或在参考页修改图片用途。"
+            elif not visual_refs:
+                out["error"] = "IP 双阶段需要本场至少启用一张参考图。可直接使用角色图。"
+            if out["error"]:
+                out["errorCode"] = "ip_reference_setup"
+                return out
         require_vision = continuing or bool(visual_refs)
         kind, transport = (_select_transport(api_config, local_model, pref, require_vision=True)
                            if require_vision else _select_transport(api_config, local_model, pref))
@@ -3602,11 +3656,15 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
         request_context["_memoryContext"] = "" if continuing else _generation_memory_context(project, scenes, scene_index)
         request_context["_authoringContext"] = authoring_context
         request_context["_visualReferenceContext"] = visual_context
+        if draft and "dialogue" not in tasks:
+            request_context["_noDialogue"] = True
+        if draft and (direction := _short_director_text(project.get("storyDirection"), 4000)):
+            request_context["_authoringContext"] += "\n【本次剧情方向】" + direction
         if ip_two_stage:
             request_context["_scheduleBounds"] = bounds
             out.update(_author_ip_two_stage(
                 project, cur, tasks, hint, director_skill, request_context, kind, transport,
-                temperature, sheet, anchors[0],
+                temperature, sheet, anchors[0] if anchors else None,
             ))
             out["memoryRecord"] = _scene_memory_record({
                 **cur, **{key: out[key] for key in ("preamble", "shots", "dialogues") if out[key] is not None},
@@ -3635,6 +3693,8 @@ def run_director_skill(project, scenes, request, api_config=None, local_model=No
             if not isinstance(parsed, dict) or not parsed:
                 out["error"] = (out.get("error") or "") + f" [{task}] 模型未返回有效 JSON。"
                 continue
+            if draft and task == "dialogue" and not isinstance(parsed.get("dialogues"), list):
+                raise ValueError("模型未返回台词数组，无对白时应返回空数组。")
             if first_task and bounds:
                 default = _scene_duration_budget(cur)[0]
                 proposed = _generated_seconds(parsed, bounds, default)
@@ -4082,6 +4142,8 @@ class EagleH3DirectorNode:
                 req = parsed
                 if not req.get("run"):
                     raise ValueError("skill_request 缺少运行指令")
+                if foundation_input and foundation_input.strip():
+                    project["_linkedFoundation"] = foundation_input.strip()
                 result = run_director_skill(
                     project, scenes, req, api_config=api_config, local_model=local_model,
                     director_skill=connected_skill,

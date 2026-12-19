@@ -231,18 +231,20 @@ def _scope_card_render(prompt, director, prompt_id, requested, node_class):
     return scoped_prompt, targets, set(ends)
 
 
-def _has_editor_request(entry):
+def _editor_request_action(entry):
     if entry.get("class_type") != "EagleImageMaskEditor":
-        return False
+        return None
     value = entry.get("inputs", {}).get("editor_request")
     if not isinstance(value, str) or not value:
-        return False
+        return None
     try:
         request = json.loads(value)
     except (ValueError, RecursionError):
-        return False
-    return (isinstance(request, dict) and isinstance(request.get("id"), str)
-            and bool(request["id"].strip()) and request.get("action") in ("preview", "segment"))
+        return None
+    if (isinstance(request, dict) and isinstance(request.get("id"), str)
+            and request["id"].strip() and request.get("action") in ("preview", "segment", "layers")):
+        return request["action"]
+    return None
 
 
 def _has_review_edit_request(entry):
@@ -335,8 +337,30 @@ def make_prompt_filter(eagle_nodes, all_nodes=None, *, reserve_card_id=None):
                 inputs = {name: value for name, value in original_inputs.items()
                           if name == "编辑请求" or (name == "upscale_model" and keep_model)}
                 prompt[key] = {**entry, "class_type": "EagleReviewGateEdit", "inputs": inputs}
-        editor_ids = [key for key, entry in prompt.items() if _has_editor_request(entry)] \
-            if "EagleImageMaskEditor" in eagle_nodes else []
+        editor_ids = []
+        pruned_editor_inputs = False
+        if "EagleImageMaskEditor" in eagle_nodes:
+            for key, entry in prompt.items():
+                if entry.get("class_type") != "EagleImageMaskEditor":
+                    continue
+                action = _editor_request_action(entry)
+                if action:
+                    editor_ids.append(key)
+                inputs = entry.get("inputs", {})
+                # Imported layers persist as files. Only the explicit batch picker
+                # needs that wire, and the picker itself needs no base or SAM run.
+                if action == "layers":
+                    drop = {"image_input", "image_transparency", "sam_model", "clip", "sam_text"}
+                else:
+                    drop = {"layer_images"}
+                    if not _link(inputs.get("image_input")):
+                        drop.add("image_transparency")
+                if drop.intersection(inputs):
+                    if not pruned_editor_inputs:
+                        prompt = dict(prompt)
+                        pruned_editor_inputs = True
+                    kept = {name: value for name, value in inputs.items() if name not in drop}
+                    prompt[key] = {**entry, "inputs": kept}
         director_ids = [
             key for key, entry in prompt.items()
             if entry.get("class_type") == "EagleH3DirectorNode"
@@ -545,7 +569,7 @@ def make_prompt_filter(eagle_nodes, all_nodes=None, *, reserve_card_id=None):
                 adapted_skill = True
 
         if not (card_id or skipped or anchor_count or eager_gate_count or resume_ids or tool_ids
-                or pruned_review_inputs or adapted_skill):
+                or pruned_review_inputs or pruned_editor_inputs or adapted_skill):
             return payload
         result = {**payload, "prompt": remaining}
         if card_id:

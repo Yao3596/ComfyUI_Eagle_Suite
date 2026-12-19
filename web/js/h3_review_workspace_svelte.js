@@ -2,6 +2,7 @@ import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { sendReviewContinuation, watchLiveReviewContinuation } from "./h3_review_continuation.js";
 import { pauseReviewAutoQueue, queueNodeTask } from "./review_gate_flow.js";
+import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import {
   assertResolvedDecision,
   isValidRetryLength,
@@ -261,6 +262,7 @@ app.registerExtension({
   name: "EagleSuite.H3ReviewWorkspace.Svelte",
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
+    installHiddenWidgetInputCleanup(nodeType, HIDDEN_WIDGETS);
 
     const inputDefs = nodeData?.input || nodeData?.inputs;
     for (const groupName of ["required", "optional"]) {

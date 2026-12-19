@@ -243,6 +243,42 @@ class ResumeScopeTests(unittest.TestCase):
                          filtered["prompt"][anchor])
         self.assertIn("save", data["prompt"])
 
+    def test_layer_image_tool_reads_only_the_batch_and_normal_runs_ignore_it(self):
+        policy = load_policy()
+        eagle, all_nodes = mappings()
+        eagle["EagleImageMaskEditor"] = InputNode
+        run_filter = policy.make_prompt_filter(eagle, all_nodes)
+        inputs = {
+            "image": "", "image_input": ["base", 0], "sam_model": ["model", 0],
+            "image_transparency": ["transparency", 0],
+            "clip": ["model", 1], "sam_text": ["tags", 0], "layer_images": ["batch", 0],
+        }
+        data = {"prompt": {
+            "editor": {"class_type": "EagleImageMaskEditor", "inputs": inputs},
+            "base": {"class_type": "Sampler", "inputs": {}},
+            "batch": {"class_type": "LayerFeed", "inputs": {}},
+            "transparency": {"class_type": "MaskFeed", "inputs": {}},
+            "model": {"class_type": "ModelLoader", "inputs": {}},
+            "tags": {"class_type": "TextInput", "inputs": {}},
+            "save": {"class_type": "EagleSaver", "inputs": {"images": ["editor", 0]}},
+            "other": {"class_type": "ForeignOutput", "inputs": {}},
+        }}
+        submitted = run_filter(data)
+        self.assertNotIn("layer_images", submitted["prompt"]["editor"]["inputs"])
+        self.assertIn("image_input", submitted["prompt"]["editor"]["inputs"])
+        self.assertIn("image_transparency", submitted["prompt"]["editor"]["inputs"])
+        local = {**inputs, "image": "local.png"}
+        del local["image_input"]
+        filtered = run_filter({"prompt": {**data["prompt"], "editor": {**data["prompt"]["editor"], "inputs": local}}})
+        self.assertNotIn("image_transparency", filtered["prompt"]["editor"]["inputs"])
+        inputs["editor_request"] = '{"id":"tool-1","action":"layers"}'
+        submitted = run_filter(data)
+        [anchor] = submitted["partial_execution_targets"]
+        self.assertEqual({"batch", "editor", anchor}, set(submitted["prompt"]))
+        self.assertEqual(["batch", 0], submitted["prompt"]["editor"]["inputs"]["layer_images"])
+        self.assertIn("image_input", inputs)
+        self.assertIn("save", data["prompt"])
+
     def test_a_later_hook_can_repeat_filtering_without_widening_scope(self):
         run_filter = load_policy().make_prompt_filter(*mappings())
         once = run_filter({"prompt": prompt()})

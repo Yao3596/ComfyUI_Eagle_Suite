@@ -37,6 +37,8 @@ def node_info(input_images=()):
         "sam_auto": ["BOOLEAN", {"default": False}],
         "editor_adjustments": ["STRING", {"default": ""}],
         "editor_request": ["STRING", {"default": ""}],
+        "layer_images": ["IMAGE", {"lazy": True}],
+        "image_transparency": ["MASK", {"lazy": True}],
     })
     return {NODE: {
         "name": NODE, "display_name": "图像与遮罩编辑", "description": "",
@@ -49,7 +51,7 @@ def node_info(input_images=()):
         "name": name, "display_name": name, "category": "test", "python_module": "nodes",
         "input": {"required": {}}, "input_order": {"required": []},
         "output": outputs, "output_is_list": [False] * len(outputs), "output_node": False,
-    } for name, outputs in (("FixtureImageSource", ["IMAGE"]), ("FixtureSAM3Loader", ["MODEL", "CLIP"]),
+    } for name, outputs in (("FixtureImageSource", ["IMAGE", "MASK"]), ("FixtureSAM3Loader", ["MODEL", "CLIP"]),
                            ("FixtureTextSource", ["STRING"]))}, "FixtureImageSink": {
         "name": "FixtureImageSink", "display_name": "FixtureImageSink", "category": "test", "python_module": "nodes",
         "input": {"required": {"image": ["IMAGE", {}]}}, "input_order": {"required": ["image"]},
@@ -377,6 +379,8 @@ def run(browser, frontend, web, modern):
             const app = window.comfyAPI.app.app;
             const workflow = app.graph.serialize();
             const node = workflow.nodes.find(node => node.type === 'EagleImageMaskEditor');
+            const settings = app.graph.getNodeById(node.id).widgets.find(w => w.name === 'editor_adjustments');
+            if (JSON.parse(settings.value).png_background !== '#ffffff') throw new Error("Missing white background");
             delete node.widgets_values_named;
             node.widgets_values = ['legacy.png', '指定尺寸', 2800, 77, 758, 0, '居中扩展', 16, ''];
             await app.loadGraphData(workflow);
@@ -387,6 +391,7 @@ def run(browser, frontend, web, modern):
             return (await app.graphToPrompt()).output[node.id].inputs;
         }""")
         assert persisted["image"] == "legacy.png" and persisted["最长边"] == 2800 and persisted["对齐倍数"] == 16
+        assert not json.loads(persisted.get("editor_adjustments") or "{}").get("png_background")
         assert json.loads(persisted["legacy_resize"]) == {
             "mode": "指定尺寸", "percent": 77, "width": 758, "height": 0, "alignment": "居中扩展",
         }
@@ -707,6 +712,7 @@ def run(browser, frontend, web, modern):
             graph.add(source);
             graph.add(sam);
             source.connect(0, editor, editor.inputs.findIndex(input => input.name === 'image_input'));
+            source.connect(1, editor, editor.inputs.findIndex(input => input.name === 'image_transparency'));
             sam.connect(0, editor, editor.inputs.findIndex(input => input.name === 'sam_model'));
             sam.connect(1, editor, editor.inputs.findIndex(input => input.name === 'clip'));
             const queuePrompt = window.comfyAPI.app.app.queuePrompt;
@@ -721,6 +727,7 @@ def run(browser, frontend, web, modern):
         assert preview_submission["partial_execution_targets"] == [ids["editor"]]
         preview_inputs = preview_submission["prompt"][ids["editor"]]["inputs"]
         assert list(map(str, preview_inputs["image_input"])) == [ids["source"], "0"]
+        assert list(map(str, preview_inputs["image_transparency"])) == [ids["source"], "1"]
         assert list(map(str, preview_inputs["sam_model"])) == [ids["model"], "0"]
         request = json.loads(preview_inputs["editor_request"])
         assert request["action"] == "preview"
@@ -934,7 +941,43 @@ def run(browser, frontend, web, modern):
         editor.get_by_label("SAM 模式").select_option("points")
         editor.get_by_role("button", name="SAM 分割", exact=True).click()
         assert points.count() == 2
-        print(f"Nodes {2 if modern else 1}.0: white PNG, model upscale popup, saved SAM points and active mode PASS")
+        page.evaluate("""() => {
+            const graph = window.comfyAPI.app.app.graph;
+            const node = graph._nodes.find(n => n.type === 'EagleImageMaskEditor');
+            const port = name => node.inputs.findIndex(i => i.name === name);
+            node.getInputNode(port("image_input")).connect(0, node, port("layer_images"));
+        }""")
+        editor.get_by_role("button", name="图层", exact=True).click()
+        with page.expect_request(lambda req: req.method == "POST" and urlparse(req.url).path.endswith("/prompt"), timeout=5000):
+            editor.get_by_role("button", name="读取上游", exact=True).click(timeout=4000)
+        inputs = prompts[-1]["prompt"][ids["editor"]]["inputs"]
+        request = json.loads(inputs["editor_request"])
+        assert request["action"] == "layers" and inputs["layer_images"] == inputs["image_input"]
+        editor_result(page, {"request_id": request["id"], "layer_images": [linked_preview, automatic_candidate, candidate]})
+        editor.get_by_label("选择上游图像 2").check(timeout=4000)
+        editor.get_by_label("选择上游图像 3").check(timeout=4000)
+        editor.get_by_role("button", name="加入所选 (2)").click(timeout=4000)
+        rows = editor.locator(".eime-layer-row")
+        rows.nth(1).wait_for(timeout=5000)
+        editor.locator(".eime-layer-list").scroll_into_view_if_needed()
+        assert rows.first.locator("span").inner_text() == "上游图像-3.png"
+        a, b = rows.first.bounding_box(), rows.last.bounding_box()
+        page.mouse.move(a["x"] + 20, a["y"] + 10)
+        page.mouse.down()
+        page.mouse.move(b["x"] + 20, b["y"] + b["height"] - 3, steps=4)
+        page.mouse.up()
+        assert rows.first.locator("span").inner_text() == "上游图像-2.png"
+        prepared = page.evaluate("""async id => (await window.comfyAPI.app.app.graphToPrompt()).output[id].inputs""", ids["editor"])
+        overlays = json.loads(prepared["edit_layers"])["overlays"]
+        assert [item["name"] for item in overlays] == ["上游图像-3.png", "上游图像-2.png"], overlays
+        page.evaluate("""async () => {
+            const app = window.comfyAPI.app.app;
+            await app.loadGraphData(app.graph.serialize());
+        }""")
+        editor_result(page, {"source": linked_source, "image": linked_preview})
+        editor.locator(".eime-overlays canvas").nth(1).wait_for(state="visible", timeout=5000)
+        assert rows.first.locator("span").inner_text() == "上游图像-2.png"
+        print(f"Nodes {2 if modern else 1}.0: PNG inputs, legacy settings, upscale, SAM, layer import and drag order PASS")
 
 
 def main():

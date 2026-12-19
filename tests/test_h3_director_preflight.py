@@ -95,7 +95,48 @@ class IpTwoStageTests(unittest.TestCase):
             result = run_director_skill(self.project, [scene], self.request)
 
         self.assertIn("首帧锚点", result["error"])
+        self.assertEqual("ip_reference_setup", result["errorCode"])
         llm.assert_not_called()
+
+    def test_character_sheets_without_opening_image_keep_two_stages_and_original_tags(self):
+        project = {**self.project, "mediaRefs": [
+            {"type": "image", "filename": f"cast-{i}.png", "role": "subject_person"}
+            for i in range(1, 7)
+        ]}
+        scene = {**self.scene, "castTags": ["<Picture 2>", "<Picture 5>"], "disabledTokens": ["<Picture 5>"]}
+        sheet = object()
+        wrong_cast = {**self.draft, "preamble": "Wrong character <Picture 5>."}
+        with (
+            patch(self.module + "._select_transport", return_value=("api", {})),
+            patch(self.module + "._skill_reference_sheet", return_value=(sheet, "Cast sheet.")) as compose,
+            patch(self.module + "._call_llm", side_effect=list(map(json.dumps, (self.brief, wrong_cast, self.draft)))) as llm,
+        ):
+            result = run_director_skill(project, [scene], self.request)
+
+        self.assertIsNone(result["error"], result)
+        self.assertEqual(result["shots"], self.draft["shots"])
+        self.assertEqual(result["motionBrief"]["beats"], self.brief["beats"])
+        self.assertEqual(["<Picture 2>"], [tag for tag, _ in compose.call_args.args[0]])
+        self.assertEqual(llm.call_count, 3)
+        for call in llm.call_args_list:
+            self.assertIs(sheet, call.kwargs["image"])
+            self.assertIn("本场没有指定首帧", call.args[3])
+            self.assertNotIn("明确首帧锚点", call.args[3])
+        self.assertIn("上次输出校验失败", llm.call_args.args[3])
+
+    def test_ip_reference_setup_reports_the_actual_problem_before_calling_the_model(self):
+        opening = self.project["mediaRefs"][1]
+        for settings, message in (
+            ({"mode": "t2v"}, "Ref2VA · 全能参考"),
+            ({"skill": {"readReferenceImages": False}}, "AI 读取参考图"),
+            ({"mediaRefs": []}, "至少启用一张参考图"),
+            ({"mediaRefs": [opening, {**opening, "filename": "other.png"}]}, "多张"),
+        ):
+            with self.subTest(message=message), patch(self.module + "._call_llm") as llm:
+                result = run_director_skill({**self.project, **settings}, [self.scene], self.request)
+                self.assertEqual("ip_reference_setup", result["errorCode"])
+                self.assertIn(message, result["error"])
+                llm.assert_not_called()
 
 
 class DirectorPreflightTests(unittest.TestCase):
@@ -194,6 +235,57 @@ class DirectorPreflightTests(unittest.TestCase):
         self.assertEqual("用户设定：深夜档案馆", plan["foundation"])
         self.assertEqual(["发现钥匙", "试开铁门"], [scene["title"] for scene in plan["scenes"]])
         self.assertEqual([5.0, 10.0], [scene["defaultSeconds"] for scene in plan["scenes"]])
+
+    def test_fresh_plan_uses_the_new_world_and_direction_instead_of_last_story(self):
+        self.project.update({
+            "foundation": "旧剧情的冷库", "storyOutline": "旧剧情的芯片",
+            "storyWorld": "海边小镇", "storyDirection": "两人修好熄灭的灯塔",
+            "skill": {"scheduleMode": "model", "scheduleMinSeconds": 3, "scheduleMaxSeconds": 9},
+        })
+        response = {
+            "foundation": "海边小镇", "storyOutline": "找到故障并让灯亮起",
+            "scenes": [
+                {"title": "熄灭", "storyBeat": "检查灯塔电路", "scheduledSeconds": 4},
+                {"title": "点亮", "storyBeat": "换上备用灯泡", "scheduledSeconds": 8},
+            ],
+        }
+        module = EagleH3DirectorNode.__module__
+        with patch(module + "._select_transport", return_value=("api", {})), patch(
+            module + "._call_llm", return_value=json.dumps(response)
+        ) as llm:
+            result = run_director_skill(self.project, [], {"operation": "plan_story", "sceneLimit": 3, "freshStory": True})
+        self.assertIsNone(result["error"], result)
+        prompt = llm.call_args.args[3]
+        self.assertIn("海边小镇", prompt)
+        self.assertIn("两人修好熄灭的灯塔", prompt)
+        self.assertNotIn("旧剧情", prompt)
+        self.assertEqual(result["storyPlan"]["storyOutline"], response["storyOutline"])
+        self.assertEqual([4.0, 8.0], [scene["defaultSeconds"] for scene in result["storyPlan"]["scenes"]])
+
+    def test_planned_scene_authors_at_its_planned_duration_from_new_context(self):
+        project = {**self.project, "foundation": "旧场景", "generationHistory": [{"actions": ["旧动作"]}],
+                   "storyDirection": "修好灯塔", "skill": {"scheduleMode": "model"}}
+        request = {"sceneId": 22, "tasks": ["script", "shots", "dialogue"], "plannedStory": {
+            "foundation": "海边小镇", "storyOutline": "修灯",
+            "scenes": [{"id": 22, "title": "点亮", "defaultSeconds": 8, "lockTiming": True, "storyBeat": "替换灯泡"}],
+        }}
+        responses = [{"preamble": "Replace the lamp.", "scheduledSeconds": 15},
+                     {"shots": [{"content": "The lamp lights up.", "estSeconds": 8}]},
+                     {"dialogues": [{"role": "Nana", "text": "亮了。", "time": "00:06.000"}]}]
+        module = EagleH3DirectorNode.__module__
+        with patch(module + "._select_transport", return_value=("api", {})), patch(
+            module + "._call_llm", side_effect=list(map(json.dumps, responses))
+        ) as llm:
+            result = run_director_skill(project, [{"id": 1, "title": "旧场景"}], request)
+        self.assertIsNone(result["error"], result)
+        for call in llm.call_args_list:
+            self.assertIn("海边小镇", call.args[3])
+            self.assertIn("修好灯塔", call.args[3])
+            self.assertNotIn("旧场景", call.args[3])
+            self.assertNotIn("旧动作", call.args[3])
+        self.assertNotIn("scheduledSeconds", result)
+        self.assertEqual(result["shots"], responses[1]["shots"])
+        self.assertEqual(result["dialogues"], responses[2]["dialogues"])
 
     def test_named_reference_identity_reaches_planning_and_video_prompt(self):
         from eagle_suite_test_package.eagle_suite.h3_director_node import compile_scene_prompt
