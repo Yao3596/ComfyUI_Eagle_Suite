@@ -20,7 +20,9 @@ def build():
     script = subprocess.check_output(
         [esbuild, "main.js", "--bundle", "--minify", "--target=es2020"], cwd=root
     ).decode("utf-8").replace("\r\n", "\n")
-    page = text("shell.html").replace("/*STYLE*/", text("studio.css") + text("motion.css"))
+    page = text("shell.html").replace("/*STYLE*/", "\n".join(
+        text(name) for name in ("studio.css", "motion.css", "splitters.css", "previews.css", "controls.css")
+    ))
     page = page.replace("/*JS*/", script.replace("</script", "<\\/script"))
     page = page.replace("THREE_LICENSE", text(vendor / "LICENSE.three"))
     out.parent.mkdir(parents=True, exist_ok=True)

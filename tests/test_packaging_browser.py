@@ -104,16 +104,16 @@ with Workbench(0) as server:
             package = ModuleType("_eagle_packaging_browser")
             package.__path__ = [str(ROOT / "eagle_suite")]
             monkeypatch.setitem(sys.modules, package.__name__, package)
-            module = importlib.import_module(f"{package.__name__}.packaging_studio")
+            module = importlib.import_module(f"{package.__name__}.packaging_channels")
             routes = importlib.import_module(f"{package.__name__}.route_registry")
-            yield module.EaglePackagingStudio(), routes._route_handlers, port
+            yield module.EaglePackagingWorkbench(), module.EaglePackagingChannels(), routes._route_handlers, port
         finally:
             process.terminate()
 
 
 def make_app(node, routes):
     app = web.Application(client_max_size=322 * 1024 * 1024)
-    definition = {"name": "EaglePackagingStudio", "output_name": node.RETURN_NAMES, "output": node.RETURN_TYPES}
+    definition = {"name": type(node).__name__, "output_name": node.RETURN_NAMES, "output": node.RETURN_TYPES}
 
     def serve(path, text, mime="text/javascript"):
         async def handler(request):
@@ -131,7 +131,7 @@ def make_app(node, routes):
     return app
 
 
-async def exercise(node, routes, port):
+async def exercise(node, channels, routes, port):
     async with browser_api.async_playwright() as runtime:
         candidates = [
             Path(runtime.chromium.executable_path),
@@ -176,6 +176,56 @@ async def exercise(node, routes, port):
             async def tab(name):
                 await editor.locator(f"#tabs [data-tab={name}]").click()
 
+            async def adjust_panel(side, dx):
+                panel = editor.locator(f"aside.{side}")
+                rail = editor.locator(f"[data-splitter={side}]")
+                grip = rail.get_by_role("separator")
+                toggle = rail.locator(".split-toggle")
+                await browser_api.expect(grip).to_be_visible()
+                before = int(await grip.get_attribute("aria-valuenow"))
+                rect = await grip.bounding_box()
+                x, y = rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 4
+                await page.mouse.move(x, y)
+                await page.mouse.down()
+                await page.mouse.move(x + dx, y, steps=5)
+                await page.mouse.up()
+                expected = str(before + abs(dx))
+                await browser_api.expect(grip).to_have_attribute("aria-valuenow", expected)
+                await browser_api.expect(panel).to_have_css("width", expected + "px")
+                await toggle.click()
+                await browser_api.expect(panel).to_be_hidden()
+                await browser_api.expect(toggle).to_have_attribute("aria-expanded", "false")
+                await toggle.click()
+                await browser_api.expect(panel).to_be_visible()
+                await browser_api.expect(panel).to_have_css("width", expected + "px")
+                return expected
+
+            async def test_locked_connection():
+                # Environment credentials must stay on the server. This form
+                # is in the host page, outside the sandboxed scene editor.
+                async with page.expect_response(base + "settings") as opening:
+                    await editor.locator("header [data-act=settings]").click()
+                settings = await opening.value
+                assert settings.ok and settings.request.method == "GET"
+                assert os.environ["YQC_WORKBENCH_KEY"] not in await settings.text()
+                dialog = page.locator(".eagle-pack-settings dialog")
+                await browser_api.expect(dialog.locator("#port")).to_have_value(str(port))
+                await browser_api.expect(dialog.locator("#key")).to_have_value("")
+                for selector in ("#port", "#key", "#save"):
+                    await browser_api.expect(dialog.locator(selector)).to_be_disabled()
+                async with page.expect_response(base + "settings") as testing:
+                    await dialog.locator("#test").click()
+                response = await testing.value
+                assert response.ok and response.request.method == "POST"
+                assert response.request.post_data_json == {"port": port, "key": "", "save": False}
+                assert os.environ["YQC_WORKBENCH_KEY"] not in await response.text()
+                result = await response.json()
+                assert result["locked"] and not result["saved"]
+                await browser_api.expect(dialog.locator("#status")).to_contain_text("测试成功")
+                await dialog.locator("#close").click()
+                await browser_api.expect(dialog).to_be_hidden()
+                await check_workbench_unchanged()
+
             async def apply_shot(previous):
                 await browser_api.expect(apply).to_contain_text("应用到节点")
                 async with page.expect_response(base + "local", timeout=120000) as request:
@@ -185,10 +235,13 @@ async def exercise(node, routes, port):
                 await page.wait_for_function("old => window.shot() && window.shot() !== old", arg=previous)
                 shot_id = await page.evaluate("window.shot()")
                 assert re.fullmatch("[0-9a-f]{32}", shot_id)
-                assert ("POST", base + "project/" + shot_id, 200) in calls
+                assert ("POST", base + "project?id=" + shot_id, 200) in calls
                 await check_workbench_unchanged()
                 return shot_id
 
+            await test_locked_connection()
+            left = await adjust_panel("left", 36)
+            right = await adjust_panel("right", -48)
             await tab("cam")
             await number(editor.locator("[data-pixel=width]"), 864)
             await number(editor.locator("[data-pixel=height]"), 648)
@@ -210,13 +263,15 @@ async def exercise(node, routes, port):
             # Reload with the earlier shot ID. Its editable scene must come from
             # Eagle's local cache even though the second shot is newer.
             await page.add_init_script(f"window.initialShot = {json.dumps(first)}")
-            async with page.expect_response(base + "project/" + first) as saved:
+            async with page.expect_response(base + "project?id=" + first) as saved:
                 await page.reload()
             restored = await saved.value
             assert restored.request.method == "GET" and restored.ok
             await browser_api.expect(width).to_have_value("85")
             assert await page.evaluate("window.shot()") == first
-            assert await page.evaluate("window.packNode.outputs.length") == 11
+            assert await page.evaluate("window.packNode.outputs.map(o => o.type)") == ["EAGLE_PACKAGING"]
+            await browser_api.expect(editor.locator("aside.left")).to_have_css("width", left + "px")
+            await browser_api.expect(editor.locator("aside.right")).to_have_css("width", right + "px")
             await tab("cam")
             for key, expected in (("width", "864"), ("height", "648")):
                 await browser_api.expect(editor.locator(f"[data-pixel={key}]")).to_have_value(expected)
@@ -252,13 +307,19 @@ async def exercise(node, routes, port):
             await browser.close()
 
     # Execute both snapshots after the browser and ComfyUI server have closed.
-    old = node.read(shot_id=first)
-    new = node.read(shot_id=second)
+    def unpack(shot_id):
+        package, = node.read(shot_id=shot_id)
+        return channels.unpack(package)
+
+    old = unpack(first)
+    new = unpack(second)
     for result, shot_id, focal, length in ((old, first, 55, 85), (new, second, 60, 110)):
-        assert len(result) == 11
+        assert len(result) == len(channels.RETURN_TYPES)
         assert result[9] == shot_id
         assert result[7] is True
-        for index in (0, 4, 5, 6, 10):
+        assert result[29] is True
+        assert len(json.loads(result[27])) > 0
+        for index in (0, 4, 5, 6, 10, 26):
             assert result[index].shape == (1, 648, 864, 3)
         for index in (1, 2, 3):
             assert result[index].shape == (1, 648, 864)
@@ -267,6 +328,11 @@ async def exercise(node, routes, port):
         assert scene["camera"]["focalLength"] == pytest.approx(focal)
         assert scene["products"][0]["design"]["length"] == pytest.approx(length)
         assert scene["files"]["stage"] == "stage.png"
+        assert result[11:14] == (864, 648, len(scene["products"]))
+        assert result[14] == pytest.approx(length)
+        assert result[17] == pytest.approx(focal)
+        assert json.loads(result[23]) == scene["camera"]
+        assert json.loads(result[25]) == scene["products"]
     assert not old[0].equal(new[0])
 
 

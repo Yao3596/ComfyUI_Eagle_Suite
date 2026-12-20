@@ -1,0 +1,38 @@
+/* Leave the size and export controls usable when thumbnail rendering is paused. */
+main.foldPreview:not(.full) article {
+  grid-template-rows:46px 37px minmax(0,1fr) 30px 34px;
+}
+@media (max-height:760px) {
+  main.foldPreview:not(.full) article {
+    grid-template-rows:41px 34px minmax(0,1fr) 26px 34px;
+  }
+}
+main.foldPreview .passes { grid-template-rows:1fr; gap:0; padding-bottom:0 }
+main.foldPreview #strip, #strip[hidden] { display:none }
+#preview-tools { gap:6px }
+#preview-tools button { gap:5px; flex:none }
+#preview-tools [data-act=foldPreview] {
+  padding-inline:3px 6px;
+  font-size:13px;
+  font-weight:600;
+  color:var(--ink);
+}
+#preview-tools [data-act=foldPreview] .ic { color:var(--blue2); stroke-width:2.25 }
+main.foldPreview [data-act=foldPreview] .ic { transform:rotate(180deg) }
+.preview-paused { display:none; color:var(--muted); font-size:11px }
+main.foldPreview .preview-paused { display:inline }
+#preview-tools [data-act=resize] { color:#c9d2e0; padding-inline:6px }
+#preview-tools [data-act=customSize] { color:#b6d8ff; border-color:#364961 }
+#preview-tools [data-act=customSize]:hover { color:white; background:var(--sel); border-color:var(--blue) }
+#preview-tools [data-act=customSize] .ic { width:14px; height:14px }
+@container (max-width:410px) {
+  #preview-tools { gap:3px }
+  #preview-tools button { padding-inline:5px; gap:3px }
+  #preview-tools button.icon { width:26px; padding:0 }
+  #preview-tools [data-act=foldPreview] { padding-inline:1px 3px; font-size:12px }
+  #preview-tools [data-act=customSize] .ic { display:none }
+}
+@container (max-width:342px) {
+  main.foldPreview .preview-paused { display:none }
+  #preview-tools [data-act=resize] { padding-inline:3px }
+}

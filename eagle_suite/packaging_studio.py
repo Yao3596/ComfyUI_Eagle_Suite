@@ -159,9 +159,22 @@ async def connect(request):
     return await asyncio.to_thread(status, connect=True)
 
 
+@local("GET", "/values", require_header=True)
+async def values(request):
+    from .packaging_channels import brief_values
+    return await asyncio.to_thread(brief_values, request.query.get("id", ""))
+
+
+def _param(request, name):
+    return request.match_info.get(name, request.query.get(name, ""))
+
+
+# Some host extensions intercept parameterized paths. Keep the old paths and
+# expose the same locally guarded handlers through fixed routes with a query.
+@route("POST", _PREFIX + "/pin")
 @local("POST", "/pin/{id}")
 async def pin(request):
-    return {"shot": await asyncio.to_thread(api.pin, request.match_info["id"], _validate)}
+    return {"shot": await asyncio.to_thread(api.pin, _param(request, "id"), _validate)}
 
 
 def _validate(info, role, data):
@@ -172,7 +185,8 @@ def _validate(info, role, data):
 async def _upload(request, stream, mime, limit):
     if (request.content_type != mime or not request.content_length or request.content_length > limit
             or request.headers.get("Content-Encoding", "identity").lower() != "identity"):
-        raise api.WorkbenchError(f"请使用不超过 {limit // api.MIB} MiB 的 {mime} 文件。")
+        maximum = f"{limit // api.MIB} MiB" if limit >= api.MIB else f"{limit} 字节"
+        raise api.WorkbenchError(f"请使用不超过 {maximum} 的 {mime} 数据。")
     total = 0
     async for chunk in request.content.iter_chunked(api.MIB):
         total += len(chunk)
@@ -181,6 +195,22 @@ async def _upload(request, stream, mime, limit):
         await asyncio.to_thread(stream.write, chunk)
     if total != request.content_length:
         raise api.WorkbenchError("文件传输不完整。")
+
+
+@local("GET", "/settings", require_header=True)
+async def get_settings(request):
+    return await asyncio.to_thread(api.connection_settings)
+
+
+@local("POST", "/settings")
+async def post_settings(request):
+    with BytesIO() as stream:
+        await _upload(request, stream, "application/json", 1024)
+        try:
+            payload = api.parse(stream.getvalue())
+        except api.WorkbenchError:
+            raise api.WorkbenchError("连接设置需要有效的 JSON 对象。") from None
+    return await asyncio.to_thread(api.test_connection, payload)
 
 
 @local("POST", "/local")
@@ -192,18 +222,20 @@ async def local_shot(request):
             return {"shot": await asyncio.to_thread(storage.import_shot, stream, _validate)}
 
 
+@route("POST", _PREFIX + "/project")
 @local("POST", "/project/{id}")
 async def save_project(request):
-    target = api.shot_id(request.match_info["id"])
+    target = api.shot_id(_param(request, "id"))
     with BytesIO() as stream:
         await _upload(request, stream, "application/json", storage.MAX_PROJECT)
         await asyncio.to_thread(storage.save_project, target, stream.getvalue())
     return {"ok": True}
 
 
+@route("GET", _PREFIX + "/project")
 @local("GET", "/project/{id}")
 async def read_project(request):
-    data = await asyncio.to_thread(storage.read_project, request.match_info["id"])
+    data = await asyncio.to_thread(storage.read_project, _param(request, "id"))
     return web.Response(body=data, content_type="application/json", charset="utf-8")
 
 
@@ -212,28 +244,31 @@ async def library(request):
     return {"items": await asyncio.to_thread(storage.library)}
 
 
+@route("GET", _PREFIX + "/library-entry")
 @local("GET", "/library/{id}", require_header=True)
 async def library_entry(request):
-    data = await asyncio.to_thread(storage.read_library, request.match_info["id"])
+    data = await asyncio.to_thread(storage.read_library, _param(request, "id"))
     return web.Response(body=data, content_type="application/octet-stream")
 
 
+@route("GET", _PREFIX + "/file")
 @local("GET", "/file/{id}/{role}")
 async def original_file(request):
-    role = request.match_info["role"]
+    role = _param(request, "role")
 
     def read(info, client):
         if role not in info["files"]:
             raise api.MissingShot("该机位没有这份素材。")
         return api.read_file(info, role, client)
 
-    data = await asyncio.to_thread(api.batch, api.shot_id(request.match_info["id"]), read)
+    data = await asyncio.to_thread(api.batch, api.shot_id(_param(request, "id")), read)
     return web.Response(body=data, content_type="application/json" if role == "scene" else "image/png")
 
 
+@route("GET", _PREFIX + "/preview")
 @local("GET", "/preview/{id}/{role}")
 async def preview(request):
-    role = request.match_info["role"]
+    role = _param(request, "role")
 
     def render(info, client):
         if role not in info["files"] or role == "scene":
@@ -244,5 +279,5 @@ async def preview(request):
         image.save(buf, format="PNG")
         return buf.getvalue()
 
-    data = await asyncio.to_thread(api.batch, api.shot_id(request.match_info["id"]), render)
+    data = await asyncio.to_thread(api.batch, api.shot_id(_param(request, "id")), render)
     return web.Response(body=data, content_type="image/png")

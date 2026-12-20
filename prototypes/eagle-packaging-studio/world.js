@@ -5,6 +5,10 @@ import {primitiveNames} from './primitives.js';
 import {printFinish} from './finishes.js';
 import {buildModel} from './import3d.js';
 import {texture} from './textures.js';
+import {buildPackage} from './packages.js';
+import {lightVector,makeLightGizmo} from './light-gizmo.js';
+import {makeLens,renderIDs} from './optics.js';
+import {drapeGeometry} from './physics.js';
 const rad=T.MathUtils.degToRad, v=(...args)=>new T.Vector3(...args);
 const mesh=(parent,geo,mat,x=0,y=0,z=0)=>{
   const m=new T.Mesh(geo,mat);m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;parent.add(m);return m;
@@ -70,56 +74,8 @@ function makeModel(o,invalidate){
     const m=mesh(root,new T.CylinderGeometry(width/2*rTop,width/2,height,96),mat,0,y,0);
     m.scale.z=depth/width;return m;
   }
-  if(['box','sleeve','lid'].includes(shape)){
-    const lid=shape==='lid',sleeve=shape==='sleeve',card=.65;
-    const front=art('front',w,h),side=art('side',d,h),back=art('back',w,h),top=art('top',w,d);
-    const f=lid?o.open/100:0, shift=sleeve?o.open/100*w*.75:0;
-    if(lid||sleeve){
-      box(w-2,h-1,d-2,base,shift,h/2,0);
-      if(lid)box(w-1,h*.1,d-1,trim,0,h*.05,0);
-      if(sleeve)box(1,h-1,d-1,trim,shift+w/2-.8,h/2,0);
-      const H=lid?h*.9:h;
-      box(w,H,d,[side,side,top,base,front,back],0,h-H/2+f*h*.85,0);
-    }else{
-      const inside=solid('#ddc6a1');
-      box(w-1,card,d-1,inside,0,card/2,0);
-      box(w, h-card,card,[base,base,base,base,front,inside],0,(h-card)/2,d/2-card/2);
-      box(w, h-card,card,[base,base,base,base,inside,back],0,(h-card)/2,-d/2+card/2);
-      for(const dir of [-1,1]){
-        box(card,h-card,d-2*card,[side,side,base,base,base,base],dir*(w/2-card/2),(h-card)/2,0);
-        const flap=new T.Group();flap.position.set(dir*(w/2-card),h-card*2,0);
-        flap.rotation.z=rad(-dir*o.open*.77);root.add(flap);
-        mesh(flap,new T.BoxGeometry(w*.37,card,d-2),base,-dir*w*.185,0,0);
-      }
-      let flap=new T.Group();flap.position.set(0,h-card/2,-d/2);flap.rotation.x=rad(-o.open*1.07);root.add(flap);
-      mesh(flap,new T.BoxGeometry(w,card,d),[base,base,top,inside,base,base],0,0,d/2);
-      mesh(flap,new T.BoxGeometry(w*.94,Math.min(17,d*.4),card),base,0,-Math.min(8.5,d*.2),d-1.2);
-    }
-  }else if(shape==='cylinder'||shape==='bottle'){
-    const bottle=shape==='bottle',H=h*(bottle?.67:.89),r=w/2;
-    const metal=solid(o.ink,{roughness:.33,metalness:.21});
-    cyl(w,d,H,H/2,bottle?trim:base);
-    const label=art('front',w*1.2,H);
-    const belt=mesh(root,new T.CylinderGeometry(r+.16,r+.16,H*.98,96,1,true,-.99,1.98),label,0,H/2,0);
-    belt.scale.z=d/w;
-    if(bottle){
-      cyl(w,d,h*.15,H+h*.075,trim,.47);
-      cyl(w*.47,d*.47,h*.13,h*.851,trim);
-      cyl(w*.5,d*.5,h*.13,h*.935,metal);
-    }else{
-      cyl(w+.3,d+.3,h*.026,h*.012,metal);
-      cyl(w+1,d+1,h*.11,h*(.945+o.open*.004),metal);
-      cyl(w+1.3,d+1.3,h*.01,h*(.895+o.open*.004),solid('#dfab61'));
-    }
-  }else if(shape==='pouch'){
-    const g=new T.BoxGeometry(w,h,d,28,32,2),p=g.attributes.position;
-    for(let i=0;i<p.count;i++){
-      const a=p.getX(i)*2/w,t=p.getY(i)/h+.5;
-      p.setZ(i,p.getZ(i)*(.11+.89*(1-Math.abs(a)**3))*(.09+.91*Math.min(1,(1-t)*3.1))*(1+.035*Math.cos(16*a)));
-      p.setX(i,p.getX(i)*(1-.072*Math.sin(Math.PI*t)));
-    }
-    g.computeVertexNormals();mesh(root,g,[base,base,base,base,art('front',w,h),art('back',w,h)],0,h/2,0);
-    box(w*.98,.75,d*.115,trim,0,h*.951,0);
+  if(['box','sleeve','lid','cylinder','bottle','pouch'].includes(shape)){
+    buildPackage(root,o,{mesh,base,trim,art});
   }else if(shape==='sphere'){
     const s=mesh(root,new T.SphereGeometry(1,64,40),base,0,h/2,0);s.scale.set(w/2,h/2,d/2);
   }else if(shape==='orange')fruit(root,o);
@@ -147,7 +103,7 @@ function makeModel(o,invalidate){
   }
   else if(Object.hasOwn(primitiveNames,shape)||shape==='block'){
     base.side=T.DoubleSide;
-    mesh(root,geometry(o),base);
+    mesh(root,o.shape==='plane'&&o.drape?.length===289?drapeGeometry(o):geometry(o),base);
   }else box(w,h,d,base,0,h/2,0);
   if(!h)return root;
   const shadow=mesh(root,new T.PlaneGeometry(w*1.56,d*1.56),new T.MeshBasicMaterial({map:shade,opacity:.66,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1}),0,.17,0);
@@ -168,9 +124,61 @@ function dispose(obj){
     m.dispose();
   }
 }
-export function makeWorld(canvas,notify){
+function extraLighting(scene){
+  const slots=new Map();
+  function create(type){
+    const group=new T.Group(),aim=new T.Object3D(),lights=[];
+    group.add(aim);
+    for(let i=0;i<(type==='area'?4:1);i++){
+      const lamp=type==='directional'?new T.DirectionalLight():type==='point'?new T.PointLight():new T.SpotLight();
+      if(!lamp.isPointLight)lamp.target=aim;
+      group.add(lamp);lights.push(lamp);
+    }
+    scene.add(group);
+    return {type,group,aim,lights};
+  }
+  return function syncExtras(extras=[]){
+    for(const [id,slot] of slots){
+      if(extras.some(o=>o.id===id&&o.type===slot.type))continue;
+      scene.remove(slot.group);
+      for(const lamp of slot.lights)lamp.dispose?.();
+      slots.delete(id);
+    }
+    for(const o of extras){
+      if(!slots.has(o.id))slots.set(o.id,create(o.type));
+      const {group,aim,lights}=slots.get(o.id);
+      group.visible=o.enabled!==false;
+      if(!group.visible)continue;
+      group.position.set(o.x,o.y,o.z);
+      aim.position.set(o.tx,o.ty,o.tz).sub(group.position);
+      if(aim.position.lengthSq()<1e-8)aim.position.set(0,-1,0);
+      // Match the key light at 300 mm. Only the key casts a shadow.
+      const power=o.power*.022*(o.type==='directional'?1:300**2)/lights.length;
+      let right,up;
+      if(o.type==='area'){
+        // No LTC textures in the editor bundle. Approximate the emitter with
+        // four broad lobes sampled across a rectangle perpendicular to aim.
+        const normal=aim.position.clone().normalize();
+        right=normal.clone().cross(Math.abs(normal.y)>.999?v(0,0,-1):v(0,1,0)).normalize();
+        up=right.clone().cross(normal);
+        right.multiplyScalar(o.width/Math.sqrt(12));up.multiplyScalar(o.height/Math.sqrt(12));
+      }
+      lights.forEach((lamp,i)=>{
+        lamp.color.set(o.color);lamp.intensity=power;
+        if(o.type==='area'){
+          lamp.position.copy(right).multiplyScalar(i&1?1:-1).addScaledVector(up,i&2?1:-1);
+          lamp.angle=rad(89);lamp.penumbra=1;
+        }else if(o.type==='spot'){
+          lamp.angle=rad(T.MathUtils.clamp(o.angle,1,89));lamp.penumbra=.32;
+        }
+      });
+    }
+  };
+}
+export function makeWorld(canvas,notify,onLightChange){
   const scene=new T.Scene(),camera=new T.PerspectiveCamera(30,1,1,6000);
   const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:true,preserveDrawingBuffer:true});
+  let lens;
   renderer.shadowMap.enabled=true;renderer.shadowMap.type=T.PCFSoftShadowMap;
   const floor=mesh(scene,new T.PlaneGeometry(18000,18000),solid('#e8cfb9'),0,-.1,0);
   floor.rotation.x=-Math.PI/2;floor.castShadow=false;
@@ -178,12 +186,26 @@ export function makeWorld(canvas,notify){
   const hemi=new T.HemisphereLight(0xfff7ed,0xffdfcc,1.52),sun=new T.DirectionalLight(0xfff6e7,2.2);
   const fill=new T.DirectionalLight(0xe5efff,1.2),rim=new T.DirectionalLight(0xffe5c8,1.7);
   const target=new T.Object3D();scene.add(hemi,sun,fill,rim,target);
+  const syncExtras=extraLighting(scene);
   sun.target=fill.target=rim.target=target;
   sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);
   Object.assign(sun.shadow.camera,{left:-350,right:350,top:350,bottom:-350,near:1,far:1900});
   sun.shadow.bias=-.00018;sun.shadow.normalBias=.25;
   const models=new Map(),ray=new T.Raycaster(),cursor=new T.Vector2();
   const gizmo=new TransformControls(camera,canvas),helper=gizmo.getHelper();scene.add(helper);gizmo.setSize(.76);
+  const lamp=onLightChange?makeLightGizmo(canvas,onLightChange):null;
+  let lightMode=false,lightId='';
+  function setLightMode(enabled,id=''){
+    if(!lamp||lightMode===enabled&&lightId===id)return;
+    if(lightMode)lamp.show(false);
+    lightMode=enabled;lightId=id;
+    gizmo.enabled=!enabled;
+    if(enabled){
+      if(gizmo.object)gizmo.detach();
+      gizmo.axis=null;
+    }
+    if(enabled)lamp.show(true);
+  }
   gizmo.addEventListener('change',()=>notify('paint'));
   gizmo.addEventListener('mouseDown',()=>notify('start'));
   gizmo.addEventListener('objectChange',()=>notify('move',gizmo.object));
@@ -230,7 +252,7 @@ export function makeWorld(canvas,notify){
     }
     for(const o of s.objects){
       let model=models.get(o.id);
-      const key=[o.shape,o.w,o.h,o.d,o.paper,o.ink,o.brand,o.subtitle,o.open,o.finish,o.image,o.accent,o.craft,o.cover,o.power,o.craftMask,o.vertices,o.source,o.faces];
+      const key=[o.shape,o.w,o.h,o.d,o.paper,o.ink,o.brand,o.subtitle,o.open,o.finish,o.image,o.accent,o.craft,o.cover,o.power,o.craftMask,o.vertices,o.source,o.faces,o.drape];
       if(!model||key.some((k,i)=>k!==model.userData.key[i])){
         if(model){if(gizmo.object===model)gizmo.detach();scene.remove(model);dispose(model)}
         model=makeModel(o,()=>notify('loaded'));model.userData.key=key;scene.add(model);models.set(o.id,model);
@@ -241,7 +263,7 @@ export function makeWorld(canvas,notify){
       }
     }
     const selected=models.get(aid);
-    if(selected?.visible&&['move','rotate'].includes(mode)){
+    if(!lightMode&&selected?.visible&&['move','rotate'].includes(mode)){
       const next=mode==='move'?'translate':'rotate';
       if(gizmo.mode!==next)gizmo.setMode(next);
       if(gizmo.object!==selected)gizmo.attach(selected);
@@ -250,15 +272,16 @@ export function makeWorld(canvas,notify){
     }else if(gizmo.object)gizmo.detach();
     const c=s.cam,a=rad(c.yaw),b=rad(c.pitch),l=s.light;
     camera.fov=T.MathUtils.radToDeg(2*Math.atan(12/c.focal));camera.zoom=c.zoom/100;
-    camera.position.set(Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)).multiplyScalar(688).add(v(c.x,c.y,c.z));
+    camera.position.set(Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)).multiplyScalar(c.distance||688).add(v(c.x,c.y,c.z));
     camera.lookAt(c.x,c.y,c.z);camera.updateProjectionMatrix();camera.updateMatrixWorld();
     target.position.set(l.x,l.y,l.z);
-    const az=rad(l.az),el=rad(l.el);
-    sun.position.set(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)).multiplyScalar(740).add(target.position);
+    const direction=lightVector(l);
+    sun.position.set(direction.x,direction.y,direction.z).multiplyScalar(740/100).add(target.position);
     fill.position.set(-sun.position.x,230,460).add(target.position);
     rim.position.set(255,500,-440).add(target.position);
     sun.color.set(l.tint);sun.intensity=l.key*.022;fill.intensity=l.fill*.015;rim.intensity=l.rim*.021;
     hemi.intensity=l.ambient*.018;sun.castShadow=l.shadows;
+    syncExtras(l.extras);
     floor.material.color.set(l.background).multiplyScalar(.76);
     backdrop.set(l.background).multiplyScalar(.84);mist.color.copy(backdrop);
     scene.updateMatrixWorld();
@@ -279,21 +302,32 @@ export function makeWorld(canvas,notify){
     if(canvas.width!==w||canvas.height!==h)renderer.setSize(w,h,false);
     camera.aspect=w/h;camera.updateProjectionMatrix();camera.updateMatrixWorld();
     const stage=pass==='stage'||pass==='edit';
-    if(editLayer)editLayer.visible=pass==='edit';
+    if(editLayer)editLayer.visible=pass==='edit'&&!lightMode;
     scene.fog=stage?mist:null;
     scene.background=stage?backdrop:(pass==='product'?null:new T.Color(0));
     renderer.setClearColor(0,0);
     scene.overrideMaterial=({depth,mask:white,clay})[pass]||null;
     floor.visible=stage;grid.visible=pass==='edit'&&showGrid;helper.visible=pass==='edit'&&!!gizmo.object;
     for(const o of state.objects){
-      const m=models.get(o.id);m.visible=o.visible&&(stage||o.product);
+      const m=models.get(o.id);m.visible=o.visible&&(stage||o.product||pass==='ids');
       for(const ch of m.children)if(ch.userData.ao)ch.visible=stage&&state.light.shadows;
       for(const ch of m.children)if(ch.userData.cutout)ch.material=cutoutMaterial(ch,pass);
     }
     if(pass==='depth'){
       const r=range();depth.uniforms.lo.value=r.near;depth.uniforms.hi.value=r.far;
     }
-    renderer.render(scene,camera);
+    if(pass==='ids')renderIDs(renderer,scene,camera,models,state.objects);
+    else if(stage&&state.cam.dof)(lens||=makeLens(renderer))(scene,camera,state.cam,w,h);
+    else renderer.render(scene,camera);
+    if(pass==='edit'&&lightMode){
+      const o=lightId&&state.light.extras?.find(item=>item.id===lightId);
+      const matrix=camera.matrixWorldInverse;
+      if(o){
+        const point=v(o.x,o.y,o.z),distance=-point.clone().applyMatrix4(matrix).z;
+        const mmPerPixel=2*Math.max(100,distance)/(camera.projectionMatrix.elements[5]*canvas.clientHeight);
+        lamp.draw(o,matrix.elements,project(v(o.tx,o.ty,o.tz)),{source:project(point),mmPerPixel});
+      }else lamp.draw(state.light,matrix.elements,project(target.position));
+    }
   }
   function pick(u,t){
     cursor.set(u*2-1,1-t*2);ray.setFromCamera(cursor,camera);
@@ -310,7 +344,9 @@ export function makeWorld(canvas,notify){
   }
   function bounds(o){
     const m=models.get(o.id),pts=[];
-    if(o.vertices){
+    if(o.drape){
+      for(const p of o.drape)pts.push(project(v(...p).applyMatrix4(m.matrixWorld)));
+    }else if(o.vertices){
       for(const [x,y,z] of o.vertices)pts.push(project(v(x*o.w,y*(o.h||1),z*o.d).applyMatrix4(m.matrixWorld)));
     }else for(const x of [-1,1])for(const y of [0,1])for(const z of [-1,1])
       pts.push(project(v(x*o.w/2,y*o.h,z*o.d/2).applyMatrix4(m.matrixWorld)));
@@ -323,6 +359,7 @@ export function makeWorld(canvas,notify){
     // P9 exchanges one view. The full timeline stays in the editable project.
     delete params.motion;
     for(const o of params.objects){
+      delete o.drape;
       if(o.image||o.faces){delete o.image;delete o.faces;o.externalLabel=true}
       if(o.source){delete o.source;o.externalMesh=true}
       if(o.craftMask){delete o.craftMask;o.externalMask=true}
@@ -334,5 +371,5 @@ export function makeWorld(canvas,notify){
       products:state.objects.filter(o=>o.product&&o.visible).map((o,index)=>({index,type:o.shape,design:{length:o.w,width:o.d,height:o.h},position:[o.x,o.y,o.z],rotation:[o.rx||0,o.ry,o.rz||0],scale:1,fold:1-o.open/100})),
       files:{product:'product.png',mask:'mask.png',depth:'depth.png',clay:'clay.png',stage:'stage.png'},eagle:params};
   }
-  return {sync,paintPass,canvas,bounds,camera,gizmo,pick,manifest,project,components,model:id=>models.get(id)};
+  return {sync,paintPass,setLightMode,canvas,bounds,camera,gizmo,pick,manifest,project,components,model:id=>models.get(id)};
 }

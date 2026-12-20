@@ -3,6 +3,8 @@ import { api } from "../../../scripts/api.js";
 import { createApp, h, ref, onMounted, onBeforeUnmount } from "../lib/vue.esm-browser.js";
 import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import "./eagle_vue_theme.js";
+import { openConnection, layoutPreference } from "../packaging/connection.js";
+import { connectChannels, migratePackaging } from "../packaging/graph.js";
 
 const ROOT = "/eagle_packaging";
 const hidden = { hidden: true, vueNode: "never", hideInPanel: true };
@@ -16,7 +18,8 @@ async function request(path, body=null, raw=false) {
   if(body)headers["Content-Type"]=path==="/local"?"application/zip":"application/json";
   const response=await api.fetchApi(ROOT+path,{method:body?"POST":"GET",body,headers,cache:"no-store"});
   if(response.ok)return raw?response.blob():response.json();
-  if(path.startsWith("/project/")&&!body&&response.status===404)return null;
+  if(path==="/settings"&&response.status===404)throw Error("请重启 ComfyUI 并刷新网页以加载新版 API 设置。");
+  if(path.startsWith("/project?")&&!body&&response.status===404)return null;
   const error=await response.json().catch(()=>({}));
   throw Error(error.error||"请通过本机地址打开 ComfyUI，检查节点版本及工作台连接。");
 }
@@ -52,6 +55,7 @@ function panel(node){
     if(current()!==id){
       node.graph?.beforeChange?.();
       widget().value=id;
+      window.dispatchEvent(new CustomEvent("eagle-packaging-shot-change",{detail:{node}}));
       node.graph?.afterChange?.();
       node.setDirtyCanvas?.(true,true);
     }
@@ -59,8 +63,12 @@ function panel(node){
   }
   // The sandbox can request only these operations. It never sees credentials,
   // filesystem paths, ComfyUI globals or arbitrary host URLs.
-  async function dispatch({op,id,role,zip,project}){
+  async function dispatch({op,id,role,zip,project,layout}){
+    if(op==="layout")return {layout:layoutPreference(layout),channels:node.type==="EaglePackagingWorkbench"};
+    if(op==="settings")return openConnection(request);
+    if(op==="channels")return connectChannels(node,window.LiteGraph,app.canvas);
     if(op==="status")return request("/status");
+    if(op==="values"&&(id===""||valid(id)))return request("/values?id="+id);
     if(op==="connect")return request("/connect",new Blob([]));
     if(op==="follow")return pin("");
     if(op==="library")return request("/library");
@@ -71,16 +79,20 @@ function panel(node){
       try {
         const {shot}=await request("/local",zip);
         if(!valid(shot.id))throw Error("服务未返回有效机位。");
-        await request("/project/"+shot.id,project);
+        await request("/project?id="+shot.id,project);
         return pin(shot.id);
       }finally{applying=false}
     }
     if(!valid(id))throw Error("机位 ID 无效。");
-    if(op==="libraryFile")return request("/library/"+id,null,true);
+    if(op==="libraryFile")return request("/library-entry?id="+id,null,true);
     if(op==="file"&&["stage","product","mask","depth","clay","scene"].includes(role))
-      return request("/file/"+id+"/"+role,null,role!=="scene");
-    if(op==="project"&&id===current())return request("/project/"+id);
-    if(op==="pin")return pin((await request("/pin/"+id,new Blob([]))).shot.id);
+      return request("/file?id="+id+"&role="+role,null,role!=="scene");
+    if(op==="project"&&id===current()){
+      const saved=await request("/project?id="+id);
+      if(saved)delete saved.idMap;
+      return saved;
+    }
+    if(op==="pin")return pin((await request("/pin?id="+id,new Blob([]))).shot.id);
     throw Error("不支持的节点操作。");
   }
   function receive(e){
@@ -116,10 +128,18 @@ function panel(node){
   return {view,sync};
 }
 
+let channelDef,hasWorkbench=false;
 app.registerExtension({
   name: "Eagle.PackagingStudio",
+  beforeConfigureGraph(workflow) {
+    if(hasWorkbench)migratePackaging(workflow,channelDef);
+  },
   beforeRegisterNodeDef(nodeType, data) {
-    if (data.name !== "EaglePackagingStudio") return;
+    if(data.name==="EaglePackagingChannels"){channelDef=data;return}
+    const compact=data.name==="EaglePackagingWorkbench";
+    if(!compact && data.name!=="EaglePackagingStudio")return;
+    if(compact)hasWorkbench=true;
+    const height=compact?880:1070;
     const input = (data.input || data.inputs)?.required?.shot_id;
     if (input) input[1] = { ...input[1], ...hidden };
     installHiddenWidgetInputCleanup(nodeType, ["shot_id"]);
@@ -145,7 +165,7 @@ app.registerExtension({
         serialize: false, hideInPanel: true, getMinHeight: () => 560, getMaxHeight: () => 4096,
       });
       widget.width = undefined;
-      this.setSize?.([1210, 1070]);
+      this.setSize?.([1210, height]);
       const session = {};
       session.vue = createApp({ setup: () => {
         const { view, sync } = panel(this);
@@ -159,8 +179,8 @@ app.registerExtension({
     proto.onConfigure = function (...args) {
       const result = configure?.apply(this, args);
       hide(this);
-      if (this.size?.[0] < 650) this.setSize?.([1210, 1070]);
-      if (this.title === "包装预览台") this.title = "包装工作台";
+      if (this.size?.[0] < 650) this.setSize?.([1210, height]);
+      if (["包装预览台","包装工作台"].includes(this.title)) this.title = "🦅 包装工作台";
       sessions.get(this)?.sync();
       return result;
     };

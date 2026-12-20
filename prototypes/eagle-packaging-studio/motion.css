@@ -10,8 +10,17 @@
 .motion-numbers small{font-size:11px;color:var(--muted)}
 #motion-panel .motion-keyrow label{min-width:auto}
 #motion-panel .motion-keyrow select{font-size:12px}
+.motion-orbit{grid-template-columns:minmax(0,1fr)}
+.motion-orbit button{font-size:12px}
+.motion-orbit [data-motion=orbit] span:last-child{font-size:11px;opacity:.82}
+.orbit-options{display:grid;grid-template-columns:minmax(86px,1fr) minmax(104px,1.1fr);align-items:center;gap:10px}
+.orbit-options label{display:flex;align-items:center;white-space:nowrap;gap:7px;font-size:12px;color:#abb3c2}
+.orbit-options input[type=number]{width:100%;padding-inline:3px;text-align:center;font-size:13px;color:var(--ink)}
+.orbit-options .segments button{padding-inline:4px}
+.motion-orbit .orbit-warning,#motion-panel .orbit-warning{color:var(--orange);font-size:11.5px}
 .motion-actions button:first-child{flex:1;background:var(--sel);color:#b8d9ff;border-color:#31527e}
 .motion-actions button:first-child .ic{width:14px;height:14px;color:var(--blue2)}
+.motion-actions kbd{font-family:inherit;font-size:11px;line-height:16px;padding:0 4px;border:1px solid #46658b;border-radius:4px}
 #timeline:not([hidden]){position:absolute;left:10px;right:10px;bottom:10px;z-index:2;display:flex;align-items:center;gap:2px;padding:4px 8px 4px 5px;max-width:680px;margin:auto;color:white;background:#131926ed;border:1px solid #ffffff1c;border-radius:8px;box-shadow:0 3px 14px #0002;backdrop-filter:blur(12px)}
 #canvas-area:has(#timeline:not([hidden])) #zoom{bottom:59px}
 #timeline button.icon{width:26px;height:26px;min-height:26px;color:#dae3f1}

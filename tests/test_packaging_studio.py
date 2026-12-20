@@ -284,7 +284,125 @@ def test_platform_credentials_fall_back_only_for_auth_rejection(tmp_path, monkey
     assert client.health() is None
     assert seen == keys + [keys[1]]
     monkeypatch.setenv("YQC_WORKBENCH_PORT", "50000")
-    assert api.config()[1] == keys[1]  # default credential stays on its port
+    with pytest.raises(api.WorkbenchError):
+        api.config()  # A port override cannot rebind either saved credential.
+
+
+def test_settings_http_local_probe_and_atomic_save(tmp_path, monkeypatch):
+    monkeypatch.delenv("YQC_WORKBENCH_KEY")
+    monkeypatch.delenv("YQC_WORKBENCH_PORT")
+    monkeypatch.setattr(api, "platform_key", lambda: None)
+    key = "DemoKey_1234-" * 3
+    old = {"root": str(tmp_path / "p9"), "other": {"preserved": True}}
+    config = tmp_path / "config.json"
+    original = json.dumps(old).encode()
+    config.write_bytes(original)
+
+    async def health(request):
+        if request.headers.get("Authorization") != "Bearer " + key:
+            raise web.HTTPUnauthorized()
+        return web.json_response({"schema":"yqc.workbench.v1", "ok":True, "latest":FIRST})
+
+    async def run():
+        path = "/eagle_packaging/settings"
+        token = {"X-Eagle-Packaging": "1"}
+        workbench = web.Application()
+        workbench.router.add_get("/v1/health", health)
+        service = web.Application()
+        service.router.add_get(path, studio.get_settings)
+        service.router.add_post(path, studio.post_settings)
+        async with TestServer(workbench, host="127.0.0.1") as upstream, \
+                TestClient(TestServer(service, host="127.0.0.1")) as client:
+            assert (await client.get(path)).status == 403
+            assert (await client.post(path, json={})).status == 403
+            assert (await client.post(path, headers={**token, "Origin":"http://invalid.local"},
+                                      json={})).status == 403
+            blank = await client.get(path, headers=token)
+            assert await blank.json() == {"port":47827, "hasKey":False, "source":"none", "locked":False}
+            assert blank.headers["Cache-Control"] == "no-store"
+            assert (await client.post(path, headers=token, data=b"{}")).status == 400
+            assert (await client.post(path, headers=token, json={"key":"X"*2048})).status == 400
+            proposal = {"port":upstream.port, "key":key, "save":False}
+            result = {"port":upstream.port, "hasKey":True, "source":"saved", "locked":False}
+            trial = await client.post(path, headers=token, json=proposal)
+            assert await trial.json() == {**result, "latest":FIRST, "saved":False}
+            assert config.read_bytes() == original
+            invalid = {**proposal, "save":True, "key":"Z"*32}
+            rejected = await client.post(path, headers=token, json=invalid)
+            assert rejected.status == 400 and invalid["key"] not in await rejected.text()
+            assert config.read_bytes() == original
+            saved = await client.post(path, headers=token, json={**proposal, "save":True})
+            assert await saved.json() == {**result, "latest":FIRST, "saved":True}
+            assert await (await client.get(path, headers=token)).json() == result
+            assert api.config() == (upstream.port, key, old["root"])
+            assert json.loads(config.read_bytes())["other"] == old["other"]
+            if api.os.name == "nt":
+                assert key.encode() not in config.read_bytes()
+                assert "key_dpapi" in json.loads(config.read_bytes())
+            else:
+                assert not config.stat().st_mode & 0o077
+            retry = await client.post(path, headers=token, json={**proposal, "key":""})
+            assert await retry.json() == {**result, "latest":FIRST, "saved":False}
+            assert await asyncio.to_thread(api.Client().health) == FIRST
+
+    asyncio.run(run())
+
+
+def test_settings_lock_and_blank_key_port_binding(tmp_path, monkeypatch):
+    probes = []
+    monkeypatch.setattr(api, "platform_key", lambda: "P"*32)
+    monkeypatch.setattr(api.Client, "health", lambda self: probes.append((self.port, self._key)))
+    origin = {"port":47827, "key":"", "save":False}
+    assert api.connection_settings() == {"port":47827, "hasKey":True, "source":"environment", "locked":True}
+    assert api.test_connection(origin)["latest"] is None
+    assert probes == [(47827, "A"*32)]
+    for patch in ({"port":50001}, {"key":"K"*32}, {"save":True}):
+        with pytest.raises(api.WorkbenchError, match="启动环境"):
+            api.test_connection({**origin, **patch})
+    monkeypatch.delenv("YQC_WORKBENCH_KEY")
+    monkeypatch.delenv("YQC_WORKBENCH_PORT")
+    assert api.test_connection({**origin, "save":True})["source"] == "platform"
+    data = (tmp_path/"config.json").read_bytes()
+    assert b"P"*32 not in data and "key_dpapi" not in json.loads(data)
+    assert probes[-1] == (47827, "P"*32)
+    with pytest.raises(api.WorkbenchError, match="端口"):
+        api.test_connection({**origin, "port":50001, "save":True})
+    assert len(probes) == 2 and data == (tmp_path/"config.json").read_bytes()
+
+
+def test_manual_key_persists_on_default_port_and_failed_update_leaves_it_intact(tmp_path, monkeypatch):
+    monkeypatch.delenv("YQC_WORKBENCH_KEY")
+    monkeypatch.delenv("YQC_WORKBENCH_PORT")
+    monkeypatch.setattr(api, "platform_key", lambda: "P"*32)
+    monkeypatch.setattr(api.Client, "health", lambda self: None)
+    payload = {"port":47827, "key":"M"*32, "save":True}
+    api.test_connection(payload)
+    assert api.connection_settings()["source"] == "saved"
+    assert api.config()[1] == payload["key"]
+    file = tmp_path / "config.json"
+    before = file.read_bytes()
+    monkeypatch.setattr(Path, "replace", lambda *args: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(OSError):
+        api.test_connection({**payload, "key":"Z"*32})
+    assert file.read_bytes() == before
+    file.write_bytes(b"{invalid")
+    with pytest.raises(api.WorkbenchError):
+        api.test_connection(payload)
+    assert file.read_bytes() == b"{invalid"
+
+
+@pytest.mark.parametrize("patch", [
+    {"port":1023}, {"port":65536}, {"port":"47827"}, {"port":True}, {"key":42},
+    {"key":"short"}, {"key":"123456789012345678901234\nbad"}, {"save":"false"},
+    {"host":"127.0.0.2"}, {"root":"arbitrary"},
+])
+def test_settings_reject_invalid_proposal_before_probe(patch, tmp_path, monkeypatch):
+    monkeypatch.delenv("YQC_WORKBENCH_KEY")
+    monkeypatch.delenv("YQC_WORKBENCH_PORT")
+    monkeypatch.setattr(api.Client, "health", lambda self: pytest.fail("Unexpected connection"))
+    with pytest.raises(api.WorkbenchError):
+        api.test_connection({"port":47827, "key":"M"*32, "save":True, **patch})
+    assert not (tmp_path / "config.json").exists()
 
 
 def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_path, monkeypatch):
@@ -305,6 +423,8 @@ def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_pat
         async with TestClient(TestServer(app, host="127.0.0.1")) as client:
             for path in ("/library", "/library/invalid"):
                 assert (await client.get(root+path)).status == 403
+            assert (await client.get(root+"/values")).status == 403
+            assert (await client.post(root+"/project?id="+FIRST)).status == 403
             assert (await client.post(root+"/local")).status == 403
             listed = await (await client.get(root+"/library", headers=token)).json()
             entry = listed["items"][0]["id"]
@@ -323,6 +443,9 @@ def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_pat
             assert (await (await client.get(root+"/status?id="+target)).json())["shot"] == shot
             assert (await (await client.get(root+"/status")).json())["shot"]["id"] == FIRST
             assert node.read()[9] == FIRST
+            brief = await client.get(root+"/values?id="+target, headers=token)
+            assert (await brief.json())["9"] == target
+            assert (await client.get(root+"/file?id="+target+"&role=product")).status == 200
             for role in shot["files"]:
                 data = await client.get(f"{root}/file/{target}/{role}")
                 assert data.status == 200 and await data.read() == file_data(FIRST, role)

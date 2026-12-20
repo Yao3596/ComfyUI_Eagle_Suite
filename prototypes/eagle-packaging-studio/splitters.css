@@ -1,0 +1,111 @@
+main.split-layout {
+  position:relative;
+  grid-template-columns:var(--split-left) minmax(0,1fr) var(--split-right);
+}
+main.split-layout.full { grid-template-columns:0 minmax(0,1fr) 0 }
+main.split-layout.full [data-splitter], #toolbar [hidden] { display:none }
+[data-splitter] {
+  position:absolute;
+  inset-block:0;
+  width:10px;
+  touch-action:none;
+  cursor:col-resize;
+  z-index:3;
+}
+[data-splitter=left] { left:calc(var(--split-left) - 2px) }
+[data-splitter=right] { right:calc(var(--split-right) - 2px) }
+.split-grip { position:absolute; inset:0 }
+.split-grip::before {
+  content:"";
+  position:absolute;
+  inset-block:0;
+  width:3px;
+  border-radius:2px;
+  transition:background .12s;
+}
+[data-splitter=left] .split-grip::before { left:1px }
+[data-splitter=right] .split-grip::before { right:1px }
+.split-grip:focus-visible { outline:none }
+[data-splitter]:is(:hover,.dragging) .split-grip::before,
+.split-grip:focus-visible::before { background:var(--blue) }
+.split-toggle {
+  position:absolute;
+  top:50%;
+  transform:translateY(-50%);
+  width:16px;
+  height:44px;
+  min-height:0;
+  padding:0;
+  background:#252b36;
+  border:1px solid #394250;
+  box-shadow:0 2px 6px #0003;
+  color:#b4c0d1;
+}
+[data-splitter=left] .split-toggle { left:2px; border-radius:0 7px 7px 0 }
+[data-splitter=right] .split-toggle { right:2px; border-radius:7px 0 0 7px }
+.split-toggle svg { width:15px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; pointer-events:none }
+[data-splitter=right] .split-toggle svg { transform:rotate(180deg) }
+main.foldLeft [data-splitter=left] .split-toggle svg,
+main.foldLeft [data-act=left] svg,
+main.foldRight [data-act=right] svg { transform:rotate(180deg) }
+main.foldRight [data-splitter=right] .split-toggle svg { transform:none }
+.split-toggle[aria-expanded=false] {
+  width:21px;
+  height:50px;
+  background:#203a5d;
+  border-color:#395e8b;
+  color:var(--blue2);
+}
+[data-splitter]:is(:hover,.dragging) .split-toggle,
+.split-toggle:focus-visible {
+  color:white;
+  border-color:var(--blue);
+  background:#25558d;
+}
+[data-splitter].dragging .split-toggle { cursor:col-resize }
+
+/* The viewport can still be wide while the center canvas is narrow. */
+main.split-layout article { container-type:inline-size; grid-template-columns:minmax(0,1fr) }
+@container (max-width:750px) {
+  #views, #toolbar .vline {display:none}
+}
+@container (max-width:570px) {
+  #tools button {font-size:0; gap:0; padding:4px 6px}
+  #toolbar {gap:1px; padding:5px}
+  #frameInfo {display:none}
+  .view-info {padding-inline:8px}
+  .passes {padding-inline:7px}
+  #strip {gap:5px}
+  #strip button {font-size:11px}
+  #editbar {padding:0 7px;gap:6px}
+}
+@container (max-width:410px) {
+  #toolbar button.icon {width:22px}
+  #tools button {padding:3px}
+  #editbar button {padding-inline:6px}
+  .passes {padding-inline:4px}
+  #strip {gap:3px}
+}
+main.split-layout .left,main.split-layout .right { container-type:inline-size }
+@container (max-width:228px) {
+  .section-title,.collisions,.shots {padding-inline:9px}
+  #assets {padding-inline:8px;gap:5px}
+  .collisions>div {gap:4px}
+  .collisions>div:last-child button {padding-inline:5px}
+  .asset-tabs {margin-inline:9px}
+  #tree {padding-inline:6px}
+}
+@container (max-width:316px) {
+  #tabs .ic {display:none}
+  #inspector section {padding-inline:11px}
+  #inspector .row {gap:5px}
+  #inspector .field {padding-inline:5px}
+  #inspector .palette {gap:4px}
+  #inspector .row.buttons button {padding-inline:4px}
+}
+footer [hidden]{display:none!important}
+footer #status{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+footer [data-act=channels]{flex:none;color:#92c5ff}
+@media(max-width:1370px){header .vline,header [data-act=project]{display:none}}
+@media(max-width:1020px){header button:not(.icon) .ic{display:none}}
+@media(max-width:870px){header button:not(.icon){padding-inline:7px}footer #info{display:none}}

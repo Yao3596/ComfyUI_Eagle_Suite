@@ -12,6 +12,7 @@
   <button class="icon" data-act="undo" title="撤销 Ctrl+Z" data-icon="undo"></button>
   <button class="icon" data-act="redo" title="重做 Ctrl+Y" data-icon="redo"></button>
   <span class="vline"></span>
+  <button data-act="settings" title="设置本机端口、API Key 并测试连接" data-icon="sliders">API 设置</button>
   <button data-act="readLocal" class="on" title="从印前尺读取已发布的产品与机位" data-icon="layers">读取本机包装</button>
   <button data-act="load" title="打开 Eagle 工程" data-icon="folder">打开</button>
   <button data-act="save" title="保存可编辑工程 Ctrl+S" data-icon="save">保存</button>
@@ -23,6 +24,7 @@
     <div class="section-title"><h2>场景对象</h2><span class="badge" id="count"></span><div class="grow"></div>
     <button data-act="copy" data-icon="copy" class="icon bare" title="复制所选 Ctrl+D"></button>
     <button data-act="delete" data-icon="trash" class="icon bare" title="删除所选 Delete"></button></div>
+    <div class="scope-row"><span id="outputCount" class="sm"></span><div class="grow"></div><button data-act="solo" title="仅输出当前选中的可见物体，保留完整编辑场景">仅输出所选</button></div>
     <div id="tree"></div>
     <div class="shots"><div class="row"><h3 data-icon="cam">机位</h3><div class="grow"></div><button class="bare" data-act="storeCam" data-icon="add" title="保存当前相机、取景和画幅">存机位</button></div><div id="bookmarks"></div></div>
     <div class="section-title"><h2>添加物体</h2><div class="grow"></div><button data-act="import" class="bare" data-icon="add">导入包装</button></div>
@@ -60,7 +62,14 @@
     </div>
     <div class="view-info"><i data-icon="mouse"></i><span id="hints"></span><div class="grow"></div><span class="mono" id="frameInfo"></span></div>
     <div class="passes">
-      <div><h3>输出预览</h3><div class="grow"></div><button class="bare" data-act="resize" title="修改输出尺寸"><span id="pixels"></span><i data-icon="down"></i></button><button class="icon bare" data-act="export" title="下载 ComfyUI 素材 ZIP" data-icon="download"></button></div>
+      <div id="preview-tools">
+        <h3><button class="bare" data-act="foldPreview" data-icon="down" aria-controls="strip" aria-expanded="true" aria-keyshortcuts="P" title="收起输出预览 · P">输出预览</button></h3>
+        <span class="preview-paused">已暂停</span>
+        <div class="grow"></div>
+        <button class="bare" data-act="resize" title="选择预设分辨率"><span id="pixels"></span><i data-icon="down"></i></button>
+        <button data-act="customSize" data-icon="sliders" aria-label="自定义分辨率" title="自定义输出宽度和高度">自定义</button>
+        <button class="icon bare" data-act="export" title="下载 ComfyUI 素材 ZIP" data-icon="download"></button>
+      </div>
       <div id="strip"></div>
     </div>
   </article>
@@ -69,7 +78,8 @@
 <footer>
   <button class="bare" data-act="api" id="api"><i class="dot"></i><span>API 检测中</span><i data-icon="down"></i></button>
   <span class="vline"></span><span id="status"></span><div class="grow"></div>
-  <span id="info"></span><button class="icon bare" data-act="help" title="快捷键与使用说明" data-icon="help"></button>
+  <span id="bound" hidden></span><span id="info"></span><button hidden class="bare on" data-act="channels" title="连接或选中包装通道节点" data-icon="layers">接出通道</button>
+  <button class="icon bare" data-act="help" title="快捷键与使用说明" data-icon="help"></button>
 </footer>
 <input hidden type="file" id="file" accept=".json"><input hidden type="file" id="image" accept="image/png,image/jpeg,image/webp">
 <input hidden type="file" id="assetsFile" multiple accept=".yqc,.yqcs,.json,.zip,.glb,.obj,.png,.jpg,.jpeg,.webp"><input hidden type="file" id="maskFile" accept="image/png,image/jpeg,image/webp">

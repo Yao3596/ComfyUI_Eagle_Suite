@@ -16,7 +16,7 @@ export function connectNode(restore){
 export function rpc(op,args={}){
   return new Promise((resolve,reject)=>{
     const id=++seq;
-    const timer=setTimeout(()=>{waiting.delete(id);reject(Error('节点请求超时，请检查 ComfyUI 的连接。'))},120000);
+    const timer=op==='settings'?null:setTimeout(()=>{waiting.delete(id);reject(Error('节点请求超时，请检查 ComfyUI 的连接。'))},120000);
     waiting.set(id,{resolve,reject,timer});
     port.postMessage({op,seq:id,...args});
   });

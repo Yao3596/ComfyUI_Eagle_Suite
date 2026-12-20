@@ -51,6 +51,7 @@ from .moss_layout_node import EagleMossLayoutDirector
 from .moss_prompt_assist import EagleMossPromptAssist
 from .pose_studio_node import EaglePoseStudio
 from .packaging_studio import EaglePackagingStudio
+from .packaging_channels import EaglePackagingChannels, EaglePackagingWorkbench
 from .pose_model_node import EagleHunyuan3DGenerate, EaglePosePreviewMesh
 from .pose_media_node import EaglePosePreviewMedia
 from . import moss_layout_routes  # noqa: F401
@@ -62,6 +63,9 @@ from ..nodes.string_tools import EagleStringRows
 from .prompt_variables_node import EaglePromptVariablesNode
 
 # ── 节点映射 ─────────────────────────────────────────────
+
+# Keep the original eleven-output ID available to existing workflows and prompts.
+EaglePackagingStudio.DEPRECATED = True
 
 NODE_CLASS_MAPPINGS = {
     # 视频处理
@@ -118,6 +122,8 @@ NODE_CLASS_MAPPINGS = {
     "EagleMossPromptAssist": EagleMossPromptAssist,
     "EaglePoseStudio": EaglePoseStudio,
     "EaglePackagingStudio": EaglePackagingStudio,
+    "EaglePackagingWorkbench": EaglePackagingWorkbench,
+    "EaglePackagingChannels": EaglePackagingChannels,
     "EagleHunyuan3DGenerate": EagleHunyuan3DGenerate,
     "EaglePosePreviewMesh": EaglePosePreviewMesh,
     "EaglePosePreviewMedia": EaglePosePreviewMedia,
@@ -200,7 +206,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
     "EagleMossPromptAssist": "MOSS AI 补全",
     "EaglePoseStudio": "🦅 角色姿势工作台",
-    "EaglePackagingStudio": "包装工作台",
+    "EaglePackagingStudio": "🦅 包装工作台（旧版）",
+    "EaglePackagingWorkbench": "🦅 包装工作台",
+    "EaglePackagingChannels": "🦅 包装通道",
     "EagleHunyuan3DGenerate": "🦅 混元 3D 角色网格生成",
     "EaglePosePreviewMesh": "Eagle Pose Mesh Preview",
     "EaglePosePreviewMedia": "Eagle Pose Media Preview",
@@ -287,6 +295,8 @@ _CATEGORY_GROUPS = {
         EagleMossLayoutDirector,
         EaglePoseStudio,
         EaglePackagingStudio,
+        EaglePackagingWorkbench,
+        EaglePackagingChannels,
         EagleHunyuan3DGenerate,
     ),
     f"{MENU_ROOT}/H3 导演台": (

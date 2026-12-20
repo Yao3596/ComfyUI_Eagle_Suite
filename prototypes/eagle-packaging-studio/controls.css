@@ -1,0 +1,33 @@
+#sizeEditor{display:grid;gap:15px}
+.size-row,.size-ratios,.light-add{display:grid;gap:6px;align-items:center}
+.size-row{grid-template-columns:minmax(0,1fr) 34px minmax(0,1fr)}
+.size-row input{min-width:0;height:38px;font-size:15px}
+.size-ratios{grid-template-columns:repeat(5,1fr)}
+.light-add{grid-template-columns:repeat(2,1fr)}
+.light-add button,.size-ratios button{font-size:12px;padding:4px}
+#sizeLimits.invalid{color:#ff9769}
+#inspector [data-sizing]:is(input){width:90px}
+.key-list{display:grid;grid-template-columns:auto 1fr;gap:6px 11px;align-items:center;line-height:1.6}
+.key-list kbd{color:#acd3ff;padding:2px 6px;border-radius:4px;background:#272e3a;text-align:center}
+#inspector .object-code{width:26px;min-width:26px;flex:none}
+#inspector .color-code{font:12px Consolas,monospace;color:#c7d2e4}
+#inspector .tag-color{flex:0 0 30px;width:30px;height:25px}
+.obj .id-chip{width:7px;height:7px;border-radius:2px;flex:none}
+#inspector .keyframe{width:100%;margin-bottom:0}
+#inspector .lamp-action{width:100%}
+#inspector .id-actions button{white-space:normal;line-height:1.3}
+#inspector [data-field=color]{height:29px;min-width:10px}
+#inspector .setting-footer{font-size:11px}
+#inspector [data-act=simulate]{width:100%}
+#physics-stop{position:absolute;z-index:18;bottom:40px;left:50%;transform:translateX(-50%);box-shadow:0 2px 15px #10121a55}
+#physics-stop[hidden]{display:none}
+.scope-row{display:flex;align-items:center;padding:0 11px 5px;gap:4px}
+.scope-row button{padding:2px 7px;font-size:11px;min-height:23px}
+.scope-row .sm{font-size:11px}
+#tree .obj.soloed .id-chip{outline:1px solid white;outline-offset:1px}
+footer #bound{font-variant-numeric:tabular-nums;color:#81ddbd;white-space:nowrap;flex:none}
+footer #bound.dirty{color:#ffd08c}
+html[data-eagle] footer #info{display:none}
+@media(max-width:990px){footer #bound{font-size:10px}footer{gap:4px}}
+header [data-act=publish].pending:before{content:"";width:7px;height:7px;background:#ffce74;border-radius:50%;flex:none}
+@media(max-height:735px){.left #tree{min-height:72px}}

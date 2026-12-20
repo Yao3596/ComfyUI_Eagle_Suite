@@ -49,7 +49,7 @@ python -m pip install -r requirements.txt
 └── H3 实验室     1
 ```
 
-[查看完整节点结构树](docs/NODE_MENU.md)（当前发布版，69 个默认可见节点）。
+[查看完整节点结构树](docs/NODE_MENU.md)（当前发布版，70 个默认可见节点）。
 <!-- EAGLE_NODE_MENU_END -->
 
 ## 核心入口
@@ -58,7 +58,7 @@ python -m pip install -r requirements.txt
 - **预览确认**：检查生成结果并与参考图对比，确认后继续保存或其他下游节点。
 - **MOSS Layout Design**：摆放参考图与区域框，编辑描述并输出布局 JSON、预览图与控制图。
 - **角色姿势工作台**：编辑骨骼与角色姿态，输出白模、深度图和 OpenPose；可接入混元 3D 生成的网格。
-- **[包装工作台](docs/packaging-studio.md)** 在节点内读取本机包装、调整三维盒型与灯光、预览工艺和导出 PNG 帧序列，输出同机位产品、遮罩、深度、白模与展台。[下载背景生成工作流](example_workflows/eagle_packaging_background.json)。
+- **[包装工作台与包装通道](docs/packaging-studio.md)** 在节点内读取本机包装、调整盒型、灯光和景深，模拟刚体掉落与布料覆盖，按 K 记录关键帧。可只输出选中对象。一条连线提供 30 项同机位图像、遮罩和参数，含物体分区图、颜色表及提示词。试用[五路创意工作流](example_workflows/eagle_packaging_creative.json)时，建议在相机中设为 0.79 MP、按 32 对齐，点「应用到节点」后运行。也可使用[基础背景生成工作流](example_workflows/eagle_packaging_background.json)。
 - **H3 导演台**：集中编排场景、分镜、台词和参考素材，连接原生循环完成逐镜生成、审片与最终合成。
 - **Danbooru 标签搜索**：结合本地词库与语义搜索整理标签，分批补全中文注释并自动入库，使用时可检索和修正。
 - **API 与本地大模型**：通过配置加载器连接 OpenAI 兼容接口或本地模型，用于对话、图像分析、提示词及注释生成。
