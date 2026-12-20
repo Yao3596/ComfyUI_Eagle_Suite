@@ -1,10 +1,12 @@
 import { app } from "../../../scripts/app.js";
 
-// Keep these registered for existing workflows and MOSS Layout Design's
-// internal prompt, while retiring their standalone public node entries.
+// Pose and MOSS submit these types in internal prompts. Keep registration
+// for those prompts and older workflows without offering standalone nodes.
 const INTERNAL_NODE_TYPES = new Set([
   "EagleMossPromptAssist",
   "EagleHunyuan3DGenerate",
+  "EaglePosePreviewMedia",
+  "EaglePosePreviewMesh",
 ]);
 
 const arranging = new WeakSet();
@@ -56,7 +58,12 @@ function protectHiddenWidgetSlots(prototype) {
 app.registerExtension({
   name: "EagleSuite.NodeVisibility",
   beforeRegisterNodeDef(nodeType, nodeData) {
-    if (INTERNAL_NODE_TYPES.has(nodeData.name)) nodeType.skip_list = true;
+    if (INTERNAL_NODE_TYPES.has(nodeData.name)) {
+      // Comfy rewrites skip_list on registration and on every DevMode toggle
+      // for dev_only definitions. Opt these internal types out on the client.
+      if (nodeData.dev_only) nodeData.dev_only = false;
+      nodeType.skip_list = true;
+    }
     if (String(nodeData.python_module || "").includes("ComfyUI_Eagle_Suite")) {
       protectHiddenWidgetSlots(nodeType.prototype);
     }

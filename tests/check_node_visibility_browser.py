@@ -16,21 +16,22 @@ from check_gallery_browser_layout import EAGLE_PREFIX, ROOT, install_fixture
 
 
 ORIGIN = "http://127.0.0.1:8189"
-RETIRED = ("EagleMossPromptAssist", "EagleHunyuan3DGenerate")
+POSE_HELPERS = ("EaglePosePreviewMedia", "EaglePosePreviewMesh")
+RETIRED = ("EagleMossPromptAssist", "EagleHunyuan3DGenerate", *POSE_HELPERS)
 PRESERVED = ("EagleMossLayoutDirector", "EaglePoseStudio", "EagleImageCollage", "EagleSaver")
 NAMES = RETIRED + PRESERVED
 CATEGORY = "VisibilityAudit"
 
 
 def definitions():
-    # Both retired nodes are deliberately deprecated here: enabling the built-in
-    # deprecated filter must not bring their public entries back.
+    # Developer mode and the deprecated filter must not bring helpers back.
     return {name: {
         "name": name, "display_name": name, "description": "Visibility fixture",
         "category": CATEGORY, "python_module": "custom_nodes.ComfyUI_Eagle_Suite",
         "input": {"required": {}}, "input_order": {"required": []},
         "output": [], "output_name": [], "output_is_list": [], "output_node": False,
-        "deprecated": name in RETIRED,
+        "deprecated": name in RETIRED and name not in POSE_HELPERS,
+        "dev_only": name in POSE_HELPERS,
     } for name in NAMES}
 
 
@@ -52,6 +53,7 @@ def run_case(browser, frontend, output, modern):
         page.route(re.compile(r"/(?:api/)?settings$"), lambda route: route.fulfill(json={
             "Comfy.VueNodes.Enabled": modern, "Comfy.TutorialCompleted": True,
             "Comfy.Canvas.NavigationMode": "legacy", "Comfy.Node.ShowDeprecated": True,
+            "Comfy.DevMode": True,
         }))
         # A missing extension is the pre-change behavior, allowing this check to
         # fail on public visibility rather than on a missing-module exception.
@@ -78,6 +80,7 @@ def run_case(browser, frontend, output, modern):
                 return {
                     modern: app.extensionManager.setting.get('Comfy.VueNodes.Enabled'),
                     showDeprecated: store.showDeprecated,
+                    devMode: store.showDevOnly,
                     public: store.visibleNodeDefs.map(node => node.name),
                     searches: Object.fromEntries(names.map(name => [name,
                         store.nodeSearchService.searchNode(name).map(node => node.name)])),
@@ -89,12 +92,22 @@ def run_case(browser, frontend, output, modern):
             }""", list(NAMES))
 
         page.wait_for_function("visibilityNodeDefs.showDeprecated === true")
+        # Core normally clears skip_list for all dev-only types when enabling
+        # developer mode. Toggle the setting in the isolated fixture as well.
+        page.route("**/settings/Comfy.DevMode", lambda route: route.fulfill(json={}))
+        for enabled in (False, True):
+            page.evaluate("""value => window.comfyAPI.app.app.extensionManager.setting
+                .set('Comfy.DevMode', value)""", enabled)
+            page.wait_for_function("value => visibilityNodeDefs.showDevOnly === value", arg=enabled)
+            current = inspect()
+            for name in POSE_HELPERS:
+                assert current["skip"][name] and name not in current["public"], (mode, name, enabled)
         snapshots = []
         for refreshed in (False, True):
             if refreshed:
                 page.evaluate("window.comfyAPI.app.app.reloadNodeDefs()")
             state = inspect()
-            assert state["modern"] is modern and state["showDeprecated"], state
+            assert state["modern"] is modern and state["showDeprecated"] and state["devMode"], state
             for name in RETIRED:
                 assert name not in state["public"], (mode, "public entry still visible", state)
                 assert name not in state["searches"][name], (mode, "search still exposes node", state)
