@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Eagle Suite - EagleDirectorSkillNode
 
-导演技能库节点：集中管理可复用的「导演技能」（Markdown 文档 + 素材胶片），
+skill工作台集中管理可复用的「导演技能」（Markdown 文档 + 素材胶片），
 输出当前选中技能的内容（STRING），供 H3 导演台等节点通过连线使用。
 
 技能存储复用提示词预设节点的同一套后端接口：
@@ -17,7 +17,9 @@ from .utils import MultiInput
 
 
 class EagleDirectorSkillNode:
-    """导演技能库：管理并输出当前选中的导演技能内容。"""
+    """skill工作台管理并输出当前选中的导演技能内容。"""
+
+    SEARCH_ALIASES = ["导演技能库", "导演技能", "director skill"]
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -50,7 +52,7 @@ class EagleDirectorSkillNode:
         "传递 Markdown 正文。直连 Qwen TE 图像推理或多轮对话的「skill加载器」时自动适配。",
     )
     FUNCTION = "process"
-    CATEGORY = "🦅 Eagle Suite/导演技能"
+    CATEGORY = "🦅 Eagle Suite/工作台"
     OUTPUT_NODE = False
 
     def process(self, director_skill="", ui_state="", unique_id="", **kwargs):

@@ -59,6 +59,28 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("YQC_WORKBENCH_PORT", "47827")
 
 
+def test_store_retries_transient_windows_lock_without_refetch(monkeypatch):
+    rename = Path.rename
+    attempts, fetched = [], []
+
+    def locked_once(folder, target):
+        attempts.append(target)
+        if len(attempts) == 1:
+            error = PermissionError("temporary sharing violation")
+            error.winerror = 5
+            raise error
+        return rename(folder, target)
+
+    def fetch(role):
+        fetched.append(role)
+        return file_data(FIRST, role)
+
+    monkeypatch.setattr(Path, "rename", locked_once)
+    api.store(info(FIRST), fetch, studio.decode)
+    assert len(attempts) == 2 and api.cached(FIRST)
+    assert fetched == list(info(FIRST)["files"])
+
+
 def test_pin_offline_and_alpha(monkeypatch):
     monkeypatch.setattr(api.Client, "fetch_manifest", lambda self, target: info(target))
     monkeypatch.setattr(api.Client, "file", lambda self, meta, role: file_data(meta["id"], role))

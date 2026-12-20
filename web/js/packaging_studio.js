@@ -9,6 +9,7 @@ import { connectChannels, migratePackaging } from "../packaging/graph.js";
 const ROOT = "/eagle_packaging";
 const hidden = { hidden: true, vueNode: "never", hideInPanel: true };
 const sessions = new WeakMap();
+const queued = new Set();
 
 let nextId=0;
 const valid=v=>typeof v==="string"&&/^[a-f0-9]{32}$/.test(v);
@@ -42,6 +43,30 @@ function panel(node){
   const current=()=>widget()?.value||"";
   const frame=ref(null),error=ref(""),zoom=ref(1);
   let port,disposed=false,observer,applying=false,html;
+  let preparation, cancelPreparation;
+  function prepareExecution(){
+    if(preparation)return preparation;
+    if(disposed||!port)return Promise.resolve();
+    // One reply port per queue request. An unchanged editor only acknowledges
+    // the request, so it never has to render or read the API for another run.
+    const reply=new MessageChannel();
+    let timer;
+    preparation=new Promise((resolve,reject)=>{
+      cancelPreparation=()=>reject(Error("包装工作台已关闭，请重新运行。"));
+      timer=setTimeout(()=>reject(Error("包装工作台同步超时，已取消本次提交。请检查视图后重试。")),150000);
+      reply.port1.onmessage=({data})=>{
+        if(data?.error)reject(Error("包装工作台同步失败 · "+data.error));
+        else if(data?.id&&data.id!==current())reject(Error("包装机位已切换，请重新运行。"));
+        else resolve();
+      };
+      port.postMessage({event:"prepare"},[reply.port2]);
+    }).finally(()=>{
+      clearTimeout(timer);
+      reply.port1.close();
+      preparation=null;cancelPreparation=null;
+    });
+    return preparation;
+  }
   function mountEditor(){
     const f=frame.value;
     if(!disposed&&html&&f?.isConnected&&!f.hasAttribute("srcdoc"))f.srcdoc=html;
@@ -97,7 +122,7 @@ function panel(node){
   }
   function receive(e){
     if(e.source!==frame.value?.contentWindow||e.origin!=="null"||e.data!=="eagle-pack-ready"||!e.ports[0])return;
-    port?.close();
+    cancelPreparation?.();port?.close();
     const channel=port=e.ports[0];
     channel.onmessage=async({data})=>{
       if(disposed||channel!==port||!Number.isInteger(data?.seq))return;
@@ -118,19 +143,36 @@ function panel(node){
     catch(e){error.value=e.message}
   });
   onBeforeUnmount(()=>{
-    disposed=true;observer?.disconnect();port?.close();
+    disposed=true;cancelPreparation?.();observer?.disconnect();port?.close();
     window.removeEventListener("message",receive);
   });
   const view=()=>h("div",{class:"eagle-pack-node-root",style:"width:100%;height:100%;overflow:hidden;background:#101219;border-radius:8px;position:relative;"},
     [h("iframe",{ref:frame,title:"包装工作台",sandbox:"allow-scripts allow-downloads allow-modals",
       referrerpolicy:"no-referrer",style:{border:"0",display:"block",width:100/zoom.value+"%",height:100/zoom.value+"%",transformOrigin:"0 0",transform:"scale("+zoom.value+")"}}),
     error.value&&h("div",{role:"alert",style:"position:absolute;inset:10%;color:#ffb389"},error.value)]);
-  return {view,sync};
+  return {view,sync,prepareExecution};
 }
 
 let channelDef,hasWorkbench=false;
 app.registerExtension({
   name: "Eagle.PackagingStudio",
+  setup(){
+    // ComfyUI snapshots workflow metadata before serializing individual
+    // widgets. Wait here so workflow JSON and the execution use the same ID.
+    // Only beforeQueued arms this hook. Saving, copying, or previewing
+    // unrelated graphs must not publish an unfinished draft.
+    const graphToPrompt=app.graphToPrompt;
+    if(typeof graphToPrompt!=="function")return;
+    app.graphToPrompt=async function(...args){
+      const nodes=[...queued];
+      queued.clear();
+      for(const node of nodes){
+        if(node.graph&&node.mode!==2&&node.mode!==4&&node.outputs?.some(slot=>slot.links?.length))
+          await sessions.get(node)?.prepareExecution?.();
+      }
+      return graphToPrompt.apply(this,args);
+    };
+  },
   beforeConfigureGraph(workflow) {
     if(hasWorkbench)migratePackaging(workflow,channelDef);
   },
@@ -159,6 +201,15 @@ app.registerExtension({
       const result = created?.apply(this, args);
       if (sessions.has(this)) return result;
       hide(this);
+      const field=this.widgets.find(w=>w.name==="shot_id");
+      if(field){
+        const before=field.beforeQueued;
+        field.beforeQueued=(...args)=>{
+          const result=before?.apply(field,args);
+          queued.add(this);
+          return result;
+        };
+      }
       const host = document.createElement("div");
       host.style.cssText = "width:100%; height:100%; min-width:0; min-height:0; contain:size; overflow:hidden;";
       const widget = this.addDOMWidget("packaging_ui_" + ++nextId, "div", host, {
@@ -168,8 +219,9 @@ app.registerExtension({
       this.setSize?.([1210, height]);
       const session = {};
       session.vue = createApp({ setup: () => {
-        const { view, sync } = panel(this);
+        const { view, sync, prepareExecution } = panel(this);
         session.sync = sync;
+        session.prepareExecution = prepareExecution;
         return view;
       }});
       sessions.set(this, session);
@@ -185,6 +237,7 @@ app.registerExtension({
       return result;
     };
     proto.onRemoved = function (...args) {
+      queued.delete(this);
       sessions.get(this)?.vue.unmount();
       sessions.delete(this);
       return removed?.apply(this, args);

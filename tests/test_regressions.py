@@ -1201,21 +1201,6 @@ legacy prompt
             "EagleH3AssembleNode", "EagleH3FinalizeNode",
         }
         self.assertTrue(hidden_implementation_nodes.isdisjoint(PACKAGE.NODE_CLASS_MAPPINGS))
-        h3_nodes = (
-            "EagleH3DirectorNode", "EagleH3MediaBridgeNode", "EagleH3PlanInteropNode",
-            "EagleH3StateInteropNode", "EagleH3NativeLoopStartNode", "EagleH3ShotContextNode",
-            "EagleH3ReferenceConditionNode", "EagleH3FrameTrimNode",
-            "EagleH3CheckpointReviewNode", "EagleH3NativeLoopEndNode",
-            "EagleH3LoadManifestNode", "EagleH3ManifestAssembleNode",
-            "EagleH3ExportPNGSequenceNode", "EagleH3SeamProbeNode", "EagleH3SmartSplitNode",
-            "EagleSvelteCharacterInteractionNode", "EagleSvelteCharacterPVNode",
-        )
-        for name in h3_nodes:
-            self.assertEqual("🦅 Eagle Suite/H3 导演台", PACKAGE.NODE_CLASS_MAPPINGS[name].CATEGORY, name)
-        self.assertEqual(
-            "🦅 Eagle Suite/H3 导演台",
-            PACKAGE.NODE_CLASS_MAPPINGS["EagleDirectorSkillNode"].CATEGORY,
-        )
         for name, node in PACKAGE.NODE_CLASS_MAPPINGS.items():
             returns = tuple(getattr(node, "RETURN_TYPES", ()))
             names = tuple(getattr(node, "RETURN_NAMES", returns))
@@ -1223,6 +1208,58 @@ legacy prompt
             output_is_list = getattr(node, "OUTPUT_IS_LIST", None)
             if output_is_list is not None:
                 self.assertEqual(len(returns), len(output_is_list), name)
+
+    def test_workbench_and_h3_menu_groups_preserve_node_ids(self):
+        expected = {
+            "工作台": (
+                "EaglePackagingWorkbench", "EaglePackagingChannels", "EaglePoseStudio",
+                "EagleMossLayoutDirector", "EagleImageCollage", "EagleDirectorSkillNode",
+            ),
+            "H3 导演台": (
+                "EagleH3DirectorNode", "EagleH3MediaBridgeNode", "EagleH3PVCreativeCardsNode",
+                "EagleSvelteCharacterInteractionNode", "EagleSvelteCharacterPVNode",
+            ),
+            "H3 制作流程": (
+                "EagleH3RefineHandoffNode", "EagleH3LoadManifestNode", "EagleH3NativeLoopStartNode",
+                "EagleH3ShotContextNode", "EagleH3ReferenceConditionNode", "EagleH3FrameTrimNode",
+                "EagleH3CheckpointReviewNode", "EagleH3NativeLoopEndNode", "EagleH3ManifestAssembleNode",
+            ),
+            "H3 工具": (
+                "EagleH3PlanInteropNode", "EagleH3StateInteropNode", "EagleH3ExportPNGSequenceNode",
+                "EagleH3SeamProbeNode", "EagleH3SmartSplitNode", "EagleH3ReviewWorkspaceNode",
+            ),
+        }
+        nodes = PACKAGE.NODE_CLASS_MAPPINGS
+        for group, names in expected.items():
+            for name in names:
+                self.assertEqual("🦅 Eagle Suite/" + group, nodes[name].CATEGORY, name)
+        self.assertEqual(expected["工作台"], tuple(nodes)[:6])
+        self.assertEqual("🦅 skill工作台", PACKAGE.NODE_DISPLAY_NAME_MAPPINGS["EagleDirectorSkillNode"])
+        self.assertTrue(nodes["EaglePackagingStudio"].DEPRECATED)
+        self.assertFalse(nodes["EaglePackagingWorkbench"].DEPRECATED)
+
+    def test_public_menu_matches_documented_order_and_labels(self):
+        # These two types are registered for API calls and hidden by node_visibility.js.
+        internal = {"EagleMossPromptAssist", "EagleHunyuan3DGenerate"}
+        self.assertTrue(internal.issubset(PACKAGE.NODE_CLASS_MAPPINGS))
+        menu = []
+        current = None
+        for name, node in PACKAGE.NODE_CLASS_MAPPINGS.items():
+            if name in internal or getattr(node, "DEPRECATED", False) or getattr(node, "DEV_ONLY", False):
+                continue
+            self.assertRegex(node.CATEGORY, r"^🦅 Eagle Suite/[^/]+$", name)
+            if node.CATEGORY != current:
+                current = node.CATEGORY
+                menu.append((0, current.split("/")[1]))
+            label = PACKAGE.NODE_DISPLAY_NAME_MAPPINGS[name]
+            self.assertTrue(label.startswith("🦅 "), name)
+            menu.append((1, label.removeprefix("🦅 ")))
+        doc = (REPO / "docs/NODE_MENU.md").read_text(encoding="utf-8")
+        documented = [(int(bool(indent)), title) for indent, title in
+                      re.findall(r"^([│ ]{4})?[├└]── (.+)$", doc, flags=re.MULTILINE)]
+        self.assertEqual(documented, menu)
+        self.assertEqual(11, sum(level == 0 for level, _ in menu))
+        self.assertEqual(68, sum(level == 1 for level, _ in menu))
 
     def test_compact_text_is_an_exact_minimal_passthrough(self):
         from eagle_suite_test_package.eagle_suite.text_nodes import EagleText

@@ -1,11 +1,18 @@
 export const embedded=window.parent!==window&&document.documentElement.hasAttribute('data-eagle');
 let port,seq=0;
 const waiting=new Map();
-export function connectNode(restore){
+export function connectNode(restore,prepare){
   const channel=new MessageChannel();
   port=channel.port1;
-  port.onmessage=({data})=>{
+  port.onmessage=async({data,ports})=>{
     if(data?.event==='restore')return restore(data.id);
+    if(data?.event==='prepare'&&ports?.[0]){
+      const reply=ports[0];
+      try{reply.postMessage({id:await prepare()})}
+      catch(err){reply.postMessage({error:String(err?.message||err)})}
+      finally{reply.close()}
+      return;
+    }
     const job=waiting.get(data?.seq);
     if(!job)return;
     clearTimeout(job.timer);waiting.delete(data.seq);

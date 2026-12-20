@@ -1,5 +1,7 @@
 # Eagle H3 导演台与制片流水线
 
+在「🦅 Eagle Suite」下，从「H3 导演台」开始编排镜头，在「H3 制作流程」添加循环和合成节点。互操作、分镜、接缝分析和审片工作台在「H3 工具」中。要给导演台加载技能，打开「工作台 → 🦅 skill工作台」，连接两者的 `director_skill` 端口。
+
 ## 职责边界
 
 - **H3 导演台**：编辑世界设定、场景、镜头、台词和参考素材，编译为稳定的 `H3_CHAIN_PLAN` 与 `H3_MEDIA_BUNDLE`。
@@ -190,7 +192,7 @@ H3 可以偶然生成类似文字的纹理，但不能可靠保证拼写、字�
 
 ## Obsidian 导出契约
 
-导演技能库 Markdown 使用 `eagle-director-skills/v2`。导出内容符合知识库的 Obsidian 规范：标准 `title/type/tags/created/updated` Properties、唯一一级标题、二级“技能库”章节，以及每项技能的三级标题。技能正文原有的一至三级标题会自动降到四至六级，避免破坏文档层级；`eagle-skill-meta` JSON 与区块注释继续作为稳定的机器回读边界，旧版区块仍可导入。
+「🦅 skill工作台」导出的 Markdown 沿用 `eagle-director-skills/v2` 格式。Obsidian 文件包含 `title/type/tags/created/updated` 属性、一个一级标题、二级“技能库”章节和每项技能的三级标题。技能正文原有的一至三级标题会自动降到四至六级。导入时仍通过 `eagle-skill-meta` JSON 与区块注释定位技能，兼容旧版区块。
 
 ## 参考实现的取舍
 

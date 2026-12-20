@@ -398,7 +398,7 @@ def get_system_prompt(style: str, *, director_skill: str = "", **context) -> str
     if director_skill is None:
         return base
     if not isinstance(director_skill, str):
-        raise ValueError("director_skill 需要 Markdown 文本，请连接导演技能库的 director_skill 或 any 端口")
+        raise ValueError("director_skill 需要 Markdown 文本，请连接「🦅 skill工作台」的 director_skill 或 any 端口")
     skill = director_skill.strip()
     if "# H3 Prompt Writing" in skill and "Full-Reference Mode Rewrite Output Format Guide" in skill:
         # A portable output looped back into Eagle should also use just one guide.

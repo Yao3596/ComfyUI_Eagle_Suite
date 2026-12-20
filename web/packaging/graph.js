@@ -25,7 +25,6 @@ export function connectChannels(node,LiteGraph,canvas) {
   graph.beforeChange?.();
   try{
     graph.add(next);
-    next.setSize([325,640]);
     if(!node.connect(0,next,0)){
       graph.remove(next);
       throw Error("连接失败，请手动接出包装数据。");
@@ -70,7 +69,7 @@ export function migratePackaging(workflow,definition) {
     }
     for(const n of nodes)if(n.order>node.order)n.order++;
     node.outputs[0].links.push(key);
-    nodes.push({id,type:channels,pos,size:[325,640],flags:{},order:(node.order||0)+1,mode:node.mode||0,
+    nodes.push({id,type:channels,pos,size:[248,definition.output.length*20+10],flags:{},order:(node.order||0)+1,mode:node.mode||0,
       inputs:[{name:"package",type:"EAGLE_PACKAGING",link:key}],outputs,
       properties:{"Node name for S&R":channels},widgets_values:[]});
     links.push(modern?{id:key,origin_id:node.id,origin_slot:0,target_id:id,target_slot:0,type:"EAGLE_PACKAGING"}:

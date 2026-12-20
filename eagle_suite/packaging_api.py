@@ -388,11 +388,18 @@ def store(info, fetch, validate):
             (folder / filename).write_bytes(data)
             del data
         (folder / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
-        try:
-            folder.rename(root / info["id"])
-        except OSError:
-            if not cached(info["id"]):
-                raise
+        # A Windows scanner may briefly hold a new PNG or its parent open.
+        # Retry only the atomic rename, never the render or the API download.
+        for delay in (0.02, 0.06, 0.15, None):
+            try:
+                folder.rename(root / info["id"])
+                break
+            except OSError as exc:
+                if cached(info["id"]):
+                    break
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
     return info
 
 

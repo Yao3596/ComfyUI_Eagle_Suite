@@ -192,7 +192,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "GifCompressorNode": "🦅 GIF 压缩保存",
 
     # 图库
-    "WallhavenGalleryNode": "🌊 Wallhaven Gallery",
+    "WallhavenGalleryNode": "🦅 Wallhaven Gallery",
     "EagleGalleryNode": "🦅 Eagle Gallery",
     "EagleLoraGalleryNode": "🦅 LoRA Gallery",
     "UnifiedMediaBrowser": "🦅 统一媒体浏览器",
@@ -201,10 +201,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleH3PVCreativeCardsNode": "🦅 H3 · PV 创意抽卡",
     "EagleSvelteCharacterInteractionNode": "🦅 Svelte · 角色动态交互",
     "EagleSvelteCharacterPVNode": "🦅 Svelte · 角色 PV 动效规划器",
-    "EagleDirectorSkillNode": "🦅 导演技能库",
+    "EagleDirectorSkillNode": "🦅 skill工作台",
     "EagleMemoryReleaseNode": "🦅 模型显存释放",
     "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
-    "EagleMossPromptAssist": "MOSS AI 补全",
+    "EagleMossPromptAssist": "🦅 MOSS AI 补全",
     "EaglePoseStudio": "🦅 角色姿势工作台",
     "EaglePackagingStudio": "🦅 包装工作台（旧版）",
     "EaglePackagingWorkbench": "🦅 包装工作台",
@@ -237,83 +237,115 @@ NODE_DISPLAY_NAME_MAPPINGS.update(NODE_DISPLAY_NAME_MAPPINGS_H3_REVIEW_SVELTE)
 # 但插件正常加载时以这里为唯一的最终分类，避免节点散落到多个根菜单。
 MENU_ROOT = "🦅 Eagle Suite"
 
+# ComfyUI 按注册顺序遍历节点。用工作流中稳定的类型 ID 同时定义分类和菜单顺序，
+# 不依赖实现类的名称或各子模块的导入顺序。
 _CATEGORY_GROUPS = {
-    f"{MENU_ROOT}/画廊": (
-        EagleGalleryNode,
-        EagleLoraGalleryNode,
-        WallhavenGalleryNode,
-        DanbooruVueSearchNode,
-    ),
-    f"{MENU_ROOT}/媒体": (
-        LocalImageLoader,
-        UnifiedMediaBrowser,
-    ),
-    f"{MENU_ROOT}/视频": (
-        EagleImagesToVideo,
-        EagleVideoConverter,
-        EagleAdvancedVideoSaver,
-        EagleBatchVideoLoader,
-        EagleVideoFrameExtractor,
-        EagleVideoInfo,
-        EagleMediaTimelineEditor,
-        EagleVideoGifPreviewNode,
-        GifCompressorNode,
-    ),
-    f"{MENU_ROOT}/音频": (
-        EagleAudioExtractor,
-        EagleAudioMixer,
-        EagleAudioList,
-    ),
-    f"{MENU_ROOT}/API": (
-        EagleAPIUnifiedNode,
-        EagleAPIImageNode,
-        EagleAPIKeyNode,
-        EagleAPILoader,
-        EagleLocalLLMLoader,
-        EagleLocalLLMNode,
-        EagleLocalLLMServerNode,
-    ),
-    f"{MENU_ROOT}/文本": (
-        EagleTextSwitchMulti,
-        EaglePromptVariablesNode,
-        EaglePromptPresets,
-        EagleStringRows,
-        *tuple(NODE_CLASS_MAPPINGS_TEXT.values()),
-    ),
-    f"{MENU_ROOT}/工具": (
-        EagleMemoryReleaseNode,
-        EagleLatentSwitchMulti,
+    f"{MENU_ROOT}/工作台": (
+        "EaglePackagingWorkbench",
+        "EaglePackagingChannels",
+        "EaglePoseStudio",
+        "EagleMossLayoutDirector",
+        "EagleImageCollage",
+        "EagleDirectorSkillNode",
+        # 旧工作流及工作台内部调用使用，保留原有隐藏规则。
+        "EaglePackagingStudio",
+        "EagleMossPromptAssist",
+        "EagleHunyuan3DGenerate",
     ),
     f"{MENU_ROOT}/图像": (
-        EagleLoader,
-        EagleSaver,
-        EagleReviewGate,
-        EagleImageMaskEditor,
-        EagleLocalInpaintCrop,
-        EagleLocalInpaintStitch,
-        EagleImageCollage,
-        EagleMossLayoutDirector,
-        EaglePoseStudio,
-        EaglePackagingStudio,
-        EaglePackagingWorkbench,
-        EaglePackagingChannels,
-        EagleHunyuan3DGenerate,
+        "EagleLoader",
+        "LocalImageLoader",
+        "EagleSaver",
+        "EagleReviewGate",
+        "EagleImageMaskEditor",
+        "EagleLocalInpaintCrop",
+        "EagleLocalInpaintStitch",
+    ),
+    f"{MENU_ROOT}/素材库": (
+        "UnifiedMediaBrowser",
+        "EagleGalleryNode",
+        "EagleLoraGalleryNode",
+        "WallhavenGalleryNode",
+        "DanbooruVueSearchNode",
+    ),
+    f"{MENU_ROOT}/视频": (
+        "EagleBatchVideoLoader",
+        "EagleVideoFrameExtractor",
+        "EagleVideoInfo",
+        "EagleMediaTimelineEditor",
+        "EagleImagesToVideo",
+        "EagleVideoConverter",
+        "EagleVideoGifPreviewNode",
+        "EagleAdvancedVideoSaver",
+        "GifCompressorNode",
+    ),
+    f"{MENU_ROOT}/音频": (
+        "EagleAudioList",
+        "EagleAudioExtractor",
+        "EagleAudioMixer",
+    ),
+    f"{MENU_ROOT}/文本": (
+        "EagleTextSwitchMulti",
+        "EaglePromptVariablesNode",
+        "EaglePromptPresets",
+        *NODE_CLASS_MAPPINGS_TEXT,
+        "EagleStringRows",
+    ),
+    f"{MENU_ROOT}/API 与模型": (
+        "EagleAPIKeyNode",
+        "EagleAPILoader",
+        "EagleAPIUnifiedNode",
+        "EagleAPIImageNode",
+        "EagleLocalLLMLoader",
+        "EagleLocalLLMNode",
+        "EagleLocalLLMServerNode",
+    ),
+    f"{MENU_ROOT}/工具": (
+        "EagleMemoryReleaseNode",
+        "EagleLatentSwitchMulti",
     ),
     f"{MENU_ROOT}/H3 导演台": (
-        EagleH3DirectorNode,
-        EagleH3MediaBridgeNode,
-        EagleH3PVCreativeCardsNode,
-        EagleSvelteCharacterInteractionNode,
-        EagleSvelteCharacterPVNode,
-        EagleDirectorSkillNode,
-        *tuple(NODE_CLASS_MAPPINGS_H3PIPELINE.values()),
+        "EagleH3DirectorNode",
+        "EagleH3MediaBridgeNode",
+        "EagleH3PVCreativeCardsNode",
+        "EagleSvelteCharacterInteractionNode",
+        "EagleSvelteCharacterPVNode",
+    ),
+    f"{MENU_ROOT}/H3 制作流程": (
+        "EagleH3RefineHandoffNode",
+        "EagleH3LoadManifestNode",
+        "EagleH3NativeLoopStartNode",
+        "EagleH3ShotContextNode",
+        "EagleH3ReferenceConditionNode",
+        "EagleH3FrameTrimNode",
+        "EagleH3CheckpointReviewNode",
+        "EagleH3NativeLoopEndNode",
+        "EagleH3ManifestAssembleNode",
+    ),
+    f"{MENU_ROOT}/H3 工具": (
+        "EagleH3PlanInteropNode",
+        "EagleH3StateInteropNode",
+        "EagleH3ExportPNGSequenceNode",
+        "EagleH3SeamProbeNode",
+        "EagleH3SmartSplitNode",
+        *NODE_CLASS_MAPPINGS_H3_REVIEW_SVELTE,
     ),
 }
 
-for _category, _node_classes in _CATEGORY_GROUPS.items():
-    for _node_class in _node_classes:
-        _node_class.CATEGORY = _category
+_menu_nodes = {}
+for _category, _node_ids in _CATEGORY_GROUPS.items():
+    for _node_id in _node_ids:
+        _node = NODE_CLASS_MAPPINGS[_node_id]
+        _node.CATEGORY = _category
+        _menu_nodes[_node_id] = _node
 
-del _category, _node_classes, _node_class
+# 未列入菜单的开发预览、后台执行节点仍按原 ID 注册在末尾。
+NODE_CLASS_MAPPINGS = {**_menu_nodes, **NODE_CLASS_MAPPINGS}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    key: NODE_DISPLAY_NAME_MAPPINGS[key]
+    for key in NODE_CLASS_MAPPINGS if key in NODE_DISPLAY_NAME_MAPPINGS
+}
+
+del _category, _node_ids, _node_id, _node, _menu_nodes
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

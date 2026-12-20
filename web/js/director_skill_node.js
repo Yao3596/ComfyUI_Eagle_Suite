@@ -7,11 +7,12 @@ import "./eagle_vue_theme.js";
 console.log("[Eagle Suite] director_skill_node.js module loaded", new Date().toISOString());
 
 // ──────────────────────────────────────────────────────────────
-// 导演技能库节点：从提示词预设剥离出的独立节点。
+// skill工作台从提示词预设中独立出来。
 // 复用 /eaglePromptPresets/director_skills 后端存储（共享同一技能库）。
 // 选中/编辑的技能内容实时写入 director_skill 输出端口，供 H3 导演台等连线使用。
 // ──────────────────────────────────────────────────────────────
 
+const SKILL_WORKBENCH_TITLE = "🦅 skill工作台";
 const DIRECTOR_SKILLS_CHANGED = "eagle_director_skills_changed";
 const OFFICIAL_H3_SKILL_ID = "official-minimax-h3-prompt-writing";
 const OFFICIAL_H3_SKILL_REF = `<!-- eagle-director-skill-ref:${OFFICIAL_H3_SKILL_ID} -->`;
@@ -686,7 +687,7 @@ var DirectorSkillApp = {
         if (!response.ok || !data.success) throw new Error(data.error || "保存设置失败");
         settingsMessage.text = "设置已保存";
         settingsMessage.error = false;
-        showToast("导演技能库设置已保存", false);
+        showToast("skill工作台设置已保存", false);
         await refreshSharedLibrary();
         if (closeAfter) settingsOpen.value = false;
         return true;
@@ -1089,7 +1090,7 @@ var DirectorSkillApp = {
         style: "height:100%;display:flex;flex-direction:column;overflow:hidden;"
       }, [
         h("div", { class: "ppui-toolbar" }, [
-          h("h3", { style: { margin: "0 8px 0 0", fontSize: "14px" } }, "🎬 导演技能库"),
+          h("h3", { style: { margin: "0 8px 0 0", fontSize: "14px" } }, SKILL_WORKBENCH_TITLE),
           h("button", { class: "ppui-btn ppui-btn-sm primary", onClick: createSkillVue }, "+ 新建"),
           h("span", { style: { color: "#8a8a8a", fontSize: "11px" } }, "已组合 " + enabledSkillIds.value.length + " 项"),
           h("button", { class: "ppui-btn primary", onClick: applyToOutputVue,
@@ -1281,7 +1282,7 @@ var DirectorSkillApp = {
         settingsOpen.value ? h("div", { class: "ds-modal-backdrop", onClick: function () { settingsOpen.value = false; } }, [
           h("div", { class: "ds-modal", onClick: function (event) { event.stopPropagation(); } }, [
             h("div", { class: "ds-modal-head" }, [
-              h("h3", {}, "⚙ 导演技能库设置"),
+              h("h3", {}, SKILL_WORKBENCH_TITLE + "设置"),
               h("button", { class: "ppui-btn", onClick: function () { settingsOpen.value = false; } }, "×")
             ]),
             h("div", { class: "ds-modal-body" }, settingsLoading.value ? [h("div", {}, "正在读取设置…")] : [
@@ -1515,6 +1516,10 @@ function migrateDirectorSkillOutputs(graph) {
   const migrated = new Set();
   for (const node of graph.nodes || []) {
     if (node.type !== "EagleDirectorSkillNode") continue;
+    // Some workflows store the old default as an explicit title. Preserve custom names.
+    if (["🦅 导演技能库", "🎬 导演技能库", "导演技能库"].includes(node.title)) {
+      node.title = SKILL_WORKBENCH_TITLE;
+    }
     const outputs = node.outputs;
     if (outputs?.length !== 3 || outputs[2]?.type !== "QWEN_TE_SKILL") continue;
     const links = [...(outputs[1].links || []), ...(outputs[2].links || [])];

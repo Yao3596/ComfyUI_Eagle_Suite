@@ -401,7 +401,7 @@ export function makeMotion({getState, change, paint, capture, download, toast, s
       exporting = false;
       setBusy(false);
       paint();
-      settled?.();
+      settled?.(false); // Sequence export restored the original frame.
       if (cancelled) toast("已取消导出。");
     }
   }

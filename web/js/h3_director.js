@@ -4352,7 +4352,7 @@ var EditorPanel = defineComponent({
             </div>
             <div style="border:1px solid var(--h3d-bd);border-radius:6px;padding:7px;margin-bottom:8px;background:var(--h3d-bg2)">
               <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
-                <b style="font-size:11px">导演技能库</b>
+                <b style="font-size:11px;white-space:nowrap">🦅 skill工作台</b>
                 <span class="h3d-mini">已启用 {{ store.project.skill.librarySkillIds.length }} 项</span>
                 <button class="h3d-btn sm" style="margin-left:auto" @click="actions.newDirectorLibrarySkill">＋ 新建</button>
                 <button class="h3d-btn sm" :disabled="store.directorLibrary.inference || store.skillBatch.active" @click="actions.inferDirectorSkill">

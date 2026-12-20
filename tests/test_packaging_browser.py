@@ -54,7 +54,10 @@ class PackagingNode {
     setDirtyCanvas() {}
 }
 const extensions = [];
-export const app = {registerExtension(extension) {extensions.push(extension);}};
+export const app = {
+    registerExtension(extension) {extensions.push(extension);},
+    async graphToPrompt() {return window.shot();}
+};
 window.mountNode = async () => {
     for (const ext of extensions) {
         await ext.beforeRegisterNodeDef?.(PackagingNode, definition);
@@ -66,6 +69,12 @@ window.mountNode = async () => {
     const field = node.widgets.find(w => w.name === 'shot_id');
     field.value = window.initialShot || '';
     window.shot = () => field.value;
+    node.outputs[0].links = [1];
+    window.queueShot = async () => {
+        field.beforeQueued?.();
+        return app.graphToPrompt(node.graph);
+    };
+    window.previewGraph = () => app.graphToPrompt(node.graph);
     node.onConfigure?.({widgets_values: [field.value]});
 };
 """
@@ -258,7 +267,18 @@ async def exercise(node, channels, routes, port):
             await number(width, 110)
             await tab("cam")
             await number(editor.locator("input[type=number][data-field=focal]"), 60)
-            second = await apply_shot(first)
+            await number(editor.locator("input[type=number][data-field=yaw]"), 16.5)
+            await number(editor.locator("input[type=number][data-field=pitch]"), 23.7)
+            assert await page.evaluate("window.previewGraph()") == first
+            # Queue directly, without manually applying. The new view must be
+            # serialized before the host snapshots either the workflow or prompt.
+            second = await page.evaluate("window.queueShot()")
+            assert second != first and second == await page.evaluate("window.shot()")
+            assert ("POST", base + "project?id=" + second, 200) in calls
+            count = sum(url == base + "local" for _, url, _ in calls)
+            assert await page.evaluate("window.queueShot()") == second
+            assert count == sum(url == base + "local" for _, url, _ in calls)
+            await check_workbench_unchanged()
 
             # Reload with the earlier shot ID. Its editable scene must come from
             # Eagle's local cache even though the second shot is newer.
@@ -269,6 +289,8 @@ async def exercise(node, channels, routes, port):
             assert restored.request.method == "GET" and restored.ok
             await browser_api.expect(width).to_have_value("85")
             assert await page.evaluate("window.shot()") == first
+            # Restoring an untouched project must keep its original pixels.
+            assert await page.evaluate("window.queueShot()") == first
             assert await page.evaluate("window.packNode.outputs.map(o => o.type)") == ["EAGLE_PACKAGING"]
             await browser_api.expect(editor.locator("aside.left")).to_have_css("width", left + "px")
             await browser_api.expect(editor.locator("aside.right")).to_have_css("width", right + "px")
@@ -302,6 +324,15 @@ async def exercise(node, channels, routes, port):
             for mode in ("point", "edge", "face"):
                 await editor.locator(f"[data-mode={mode}]").click()
                 await browser_api.expect(editor.locator(f"[data-mode={mode}]")).to_have_class(re.compile(r"\bon\b"))
+            # An unsuccessful capture must not submit the previous angle.
+            async def reject_render(route):
+                await route.fulfill(status=503, json={"error": "capture rejected"})
+
+            await page.route(base + "local", reject_render)
+            error = await page.evaluate("window.queueShot().then(() => '', e => e.message)")
+            assert "capture rejected" in error
+            assert await page.evaluate("window.shot()") == first
+            await browser_api.expect(apply).to_have_class(re.compile(r"\bpending\b"))
             assert not any(url == base + "publish" for _, url, _ in calls)
             assert not errors
             await browser.close()
@@ -313,6 +344,7 @@ async def exercise(node, channels, routes, port):
 
     old = unpack(first)
     new = unpack(second)
+    assert new[18:20] == pytest.approx((16.5, 23.7), abs=0.01)
     for result, shot_id, focal, length in ((old, first, 55, 85), (new, second, 60, 110)):
         assert len(result) == len(channels.RETURN_TYPES)
         assert result[9] == shot_id

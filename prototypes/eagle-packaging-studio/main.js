@@ -53,7 +53,7 @@ function sample(mode=0){
 let state=sample(),selected=state.objects[0].id,tab='object',tool='select',assets=0,grid=false,tags=false,safe=true;
 let collisions=[],history=[],future=[],pending=null,drag=null,refreshId,thumbId,world,toastId,shot=null,api={ok:false},busy=false;
 let selection=new Set([selected]),partMode='object',chosen=[],motion,formatLock=false,measure='',handleDrag=null,localItems=[],pinned='';
-let lampId='',lampDrag=false,simulation=null,folded=false,stripVisible=true,layout={};
+let lampId='',lampDrag=false,simulation=null,folded=false,stripVisible=true,stripObserver,layout={};
 const activeLamp=()=>state.light.extras?.find(l=>l.id===lampId);
 const modelsInMemory=new Set();
 function collectModels(){
@@ -100,7 +100,7 @@ function needsApply(){
   if(!embedded)return;
   query('publish').classList.add('pending');
   refreshBound();
-  $('#status').textContent='草稿已修改 · 应用到节点后再运行';
+  $('#status').textContent='视图已修改 · 运行时自动同步';
 }
 let applied=null,restoreTarget='';
 function refreshBound(){
@@ -111,7 +111,7 @@ function refreshBound(){
   const el=$('#bound');
   el.hidden=false;el.classList.toggle('dirty',dirty);
   el.textContent=(dirty?'草稿 '+draft+'　':'')+(applied?(pinned?'已应用 ':'跟随 ')+applied:'未应用');
-  el.title=dirty?'节点运行使用已应用机位。按 Ctrl+Enter 应用当前草稿后再运行。':'当前应用机位的画幅和产品数量';
+  el.title=query('publish').classList.contains('pending')?'下次运行自动同步当前视图。也可以按 Ctrl+Enter 立即应用。':'当前输出机位的画幅和产品数量';
 }
 function showApplied(w,h,n){
   applied=w&&h?w+'×'+h+' · '+n+'件':null;
@@ -305,7 +305,16 @@ function foldPreview(value){
   b.setAttribute('aria-expanded',String(!value));
   b.title=(value?'展开':'收起')+'输出预览 · P';
   clearTimeout(thumbId);
-  if(!value)queuePreview();
+  if(!value)refreshStrip();
+}
+function refreshStrip(){
+  // A transformed iframe may have been offscreen when first mounted.
+  // Ask for a new visibility sample on expand/apply, never on every drag.
+  if(!folded&&!stripVisible&&stripObserver){
+    stripObserver.unobserve($('#strip'));
+    stripObserver.observe($('#strip'));
+  }
+  queuePreview();
 }
 function previewAllowed(){
   return !folded&&stripVisible&&!document.hidden&&!busy&&!simulation&&!lampDrag&&!motion?.isPlaying();
@@ -686,7 +695,31 @@ async function preview(key){
   previewUrl=URL.createObjectURL(blob);
   popup('输出预览  ·  '+state.width+' × '+state.height,`<div class="segments">${list(passes,(k,n)=>`<button class="${k===key?'on':''}" data-pass="${k}">${n}</button>`)}</div><img src="${previewUrl}" alt="${passes[key]}">`+btns(action('downloadPNG','下载 PNG','download'),action('export','导出全部 ZIP','layers','primary')),true);
 }
-async function send(publish){
+let applyingShot;
+function applyToNode(automatic=false){
+  if(applyingShot)return applyingShot;
+  if(busy||simulation||drag||lampDrag||handleDrag||world.gizmo.dragging)
+    throw Error('请先结束拖动、模拟或导出，再运行工作流。');
+  motion?.stop();
+  document.activeElement?.blur();
+  if(pending)commit();
+  document.body.inert=true;
+  applyingShot=send(true,automatic).catch(err=>{
+    $('#status').textContent='机位同步失败 · '+err.message;
+    toast('机位同步失败 · '+err.message);
+    throw err;
+  }).finally(()=>{applyingShot=null;document.body.inert=false});
+  return applyingShot;
+}
+async function prepareExecution(){
+  if(applyingShot)return applyingShot;
+  if(motion?.isPlaying())motion.stop();
+  // Importing an original shot or explicitly following the API must keep the
+  // original pixels until the user actually edits the 3D scene.
+  if(!query('publish').classList.contains('pending')&&!pending&&!simulation&&!busy)return;
+  return applyToNode(true);
+}
+async function send(publish,automatic=false){
   if(!outputState().objects.some(o=>o.product&&o.visible))throw Error('输出范围内需要至少一个可见的产品。');
   if(publish&&!embedded&&!api.canPublish)throw Error('请打开隔离演示服务，或下载 ZIP。');
   close();busy=true;document.body.style.cursor='progress';$('#status').textContent='正在生成同机位素材…';
@@ -707,7 +740,7 @@ async function send(publish){
       pinned=restoreTarget=result.id;
       showApplied(meta.width,meta.height,meta.products.length);
       $('#status').textContent='已应用到节点 · '+pinned.slice(0,8);
-      toast('已固定当前机位，可以运行工作流');return;
+      toast(automatic?'已同步当前视图 · '+meta.width+' × '+meta.height:'已固定当前机位，可以运行工作流');return pinned;
     }
     if(!publish){
       download(zip,'包装工作台-ComfyUI.zip');$('#status').textContent='已导出 5 张图像与场景 JSON';return;
@@ -717,7 +750,7 @@ async function send(publish){
     if(!res.ok)throw Error(data.error||'发布失败');
     api.latest=data.id;$('#status').textContent='已发布机位  '+data.id.slice(0,8)+'  ·  '+data.width+' × '+data.height;
     toast('已发布到测试 API，可在左下角读取并检查。');
-  }finally{busy=false;document.body.style.cursor='';renderLive()}
+  }finally{busy=false;document.body.style.cursor='';renderLive();refreshStrip()}
 }
 
 let splitters;
@@ -738,6 +771,7 @@ async function settings(){
 async function boot(){
   if(embedded){
     query('publish').innerHTML=icon('send')+'应用到节点';
+    query('publish').title='立即固定当前机位 · Ctrl+Enter。视图有修改时，运行工作流会自动同步。';
     connectNode(async id=>{
       if(id===pinned&&id)return;
       restoreTarget=id;
@@ -764,15 +798,15 @@ async function boot(){
         pinned=id;$('#status').textContent=(saved?'已恢复工程 · ':'固定原机位 · ')+id.slice(0,8);
         refreshBound();
       }catch(err){
-        needsApply();
+        query('publish').classList.remove('pending');
         $('#status').textContent='无法恢复机位，当前视图为草稿 · '+err.message;
         toast('工程恢复失败 · '+err.message);
       }
-    });
+    },prepareExecution);
     rpc('layout').then(v=>{layout=v.layout||{};splitters.refresh(layout);foldPreview(!!layout.foldPreview);query('channels').hidden=!v.channels}).catch(()=>{});
   }
   await status();
-  if(embedded&&!pinned)$('#status').textContent=api.latest?'工作流跟随最新机位 · 点击「读取本机包装」载入视图':'示例场景 · 编辑后请应用到节点';
+  if(embedded&&!pinned)$('#status').textContent=api.latest?'工作流跟随最新机位 · 点击「读取本机包装」载入视图':'示例场景 · 编辑后运行时自动同步';
 }
 async function status(){
   try{
@@ -851,7 +885,7 @@ async function applyImport(data,replace=false){
     });
     close();
   }
-  $('#status').textContent='已载入 '+project.objects.length+' 件 · 可编辑'+(embedded?' · 待应用':'');
+  $('#status').textContent='已载入 '+project.objects.length+' 件 · 可编辑'+(embedded?' · 运行时自动同步':'');
   toast(data.note||'已载入视图，可在属性中调整尺寸和材质');
 }
 async function importPanel(){
@@ -1005,14 +1039,14 @@ const actions={
   save:()=>{download(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}),'包装工作台-工程.json');$('#status').textContent='已保存可编辑工程'},
   load:()=>$('#file').click(),api:apiPanel,latest:()=>latest(),readLocal:()=>latest(),import:importPanel,library:libraryPanel,
   connect:async()=>{await rpc('connect');await apiPanel()},
-  follow:async()=>{await rpc('follow');pinned=restoreTarget='';close();needsApply();showApplied();
+  follow:async()=>{await rpc('follow');pinned=restoreTarget='';close();query('publish').classList.remove('pending');showApplied();
     const v=await rpc('values',{id:''});showApplied(v[11],v[12],v[13]);$('#status').textContent='跟随印前尺最新机位 · 视图草稿未应用'},
   chooseFile:()=>$('#assetsFile').click(),
   latestOrMessage:async()=>{await status();if(!api.latest)throw Error('印前尺尚未发布机位。请先发布，或从文件导入产品。');await latest()},
   importLatest:async()=>applyImport({...await fromShot(shot.scene,await shotFile('product')),format:shot},true),
   appendLatest:async()=>applyImport(await fromShot(shot.scene,await shotFile('product'))),
   originalZip:async()=>{const result={};for(const role of Object.keys(passes))if(shot.files[role])result[role]=await shotFile(role);download(await makeZip(shot.scene,result),'印前尺-原机位.zip')},
-  pinLatest:async()=>{const r=await rpc('pin',{id:shot.id});pinned=restoreTarget=r.id;close();needsApply();
+  pinLatest:async()=>{const r=await rpc('pin',{id:shot.id});pinned=restoreTarget=r.id;close();query('publish').classList.remove('pending');
     showApplied(shot.width,shot.height,shot.scene.products?.length||0);
     $('#status').textContent='使用印前尺原机位 · '+pinned.slice(0,8);toast('原始图像已固定到节点，当前视图未替换')},
 
@@ -1026,9 +1060,9 @@ const actions={
   resize:()=>{switchTab('cam');$('#format').focus()},
   output:()=>preview('stage'),downloadPNG:async()=>download(await (await fetch(previewUrl)).blob(),previewKey+'.png'),
   export:()=>send(false),
-  publish:()=>embedded?send(true):api.canPublish?popup('发布到测试工作台',`<p>将 ${state.width} × ${state.height} 的产品、遮罩、深度、白模和展台发布到独立端口 ${api.port}。测试服务仅保留最后一次发布。</p>${collisions.length?'<p class="warn">当前场景有碰撞，请确认构图。</p>':''}`+btns(action('close','取消'),action('confirmPublish','确认发布','send','primary'))):send(false),
+  publish:()=>embedded?applyToNode():api.canPublish?popup('发布到测试工作台',`<p>将 ${state.width} × ${state.height} 的产品、遮罩、深度、白模和展台发布到独立端口 ${api.port}。测试服务仅保留最后一次发布。</p>${collisions.length?'<p class="warn">当前场景有碰撞，请确认构图。</p>':''}`+btns(action('close','取消'),action('confirmPublish','确认发布','send','primary'))):send(false),
   confirmPublish:()=>send(true),
-  help:()=>popup('操作说明',helpKeys()+'<p>左键拖动物体，拖动空白处环绕。滚轮调整缩放，右键或 Shift 拖动平移。选择移动工具后拖动 Y 轴可调高度。</p><p>V 选择　W 移动　R 旋转　T 尺寸　1–4 物体/点/边/面　Ctrl 单击多选　Shift 等比调整　Alt 居中缩放　F 适配　G 网格　L 标签　M 最大化　Ctrl+D 复制　Ctrl+Z 撤销</p><p>圆柱和球使用圆形足迹，盒子和拱门使用旋转矩形。碰撞与落地按包围体估算，曲面、开盖和异形边缘可能有偏差。</p><p>产品参与所有输出，摆件只进入展台。保存 JSON 工程可保留图片和参数。点「应用到节点」后才会替换当前节点的固定机位。动画在动画面板导出独立 ZIP。</p>'),
+  help:()=>popup('操作说明',helpKeys()+'<p>左键拖动物体，拖动空白处环绕。滚轮调整缩放，右键或 Shift 拖动平移。选择移动工具后拖动 Y 轴可调高度。</p><p>V 选择　W 移动　R 旋转　T 尺寸　1–4 物体/点/边/面　Ctrl 单击多选　Shift 等比调整　Alt 居中缩放　F 适配　G 网格　L 标签　M 最大化　Ctrl+D 复制　Ctrl+Z 撤销</p><p>圆柱和球使用圆形足迹，盒子和拱门使用旋转矩形。碰撞与落地按包围体估算，曲面、开盖和异形边缘可能有偏差。</p><p>产品参与所有输出，摆件只进入展台。保存 JSON 工程可保留图片和参数。修改后运行工作流会自动同步视图，也可点「应用到节点」立即固定机位。动画在动画面板导出独立 ZIP。</p>'),
 };
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button,[data-id]');
@@ -1089,15 +1123,19 @@ $('#status').textContent='本地工程 · 未发布';
 try{
   world=makeWorld(canvas,transform,onLightChange);
   new ResizeObserver(resize).observe($('#canvas-area'));
-  if(window.IntersectionObserver)new IntersectionObserver(([e])=>{if(e.isIntersecting)resize()}).observe($('#canvas-area'));
-  motion=makeMotion({getState:()=>state,change,paint:renderLive,capture,download,toast,setBusy:v=>busy=v,settled:update});
+  if(window.IntersectionObserver)new IntersectionObserver(entries=>{if(entries.at(-1).isIntersecting)resize()}).observe($('#canvas-area'));
+  motion=makeMotion({getState:()=>state,change,paint:renderLive,capture,download,toast,setBusy:v=>busy=v,settled:(edited=true)=>{update();if(edited)needsApply()}});
   layout=embedded?{}:layoutPreference();
   splitters=setupSplitters({initial:layout,save:rememberLayout});
   foldPreview(!!layout.foldPreview);
-  if(window.IntersectionObserver)new IntersectionObserver(([entry])=>{
-    stripVisible=entry.isIntersecting;
-    if(stripVisible)resize();
-    queuePreview();
-  }).observe($('#strip'));
+  if(window.IntersectionObserver){
+    stripObserver=new IntersectionObserver(entries=>{
+      // Comfy can hide and restore a widget in the same frame.
+      stripVisible=entries.at(-1).isIntersecting;
+      if(stripVisible)resize();
+      queuePreview();
+    });
+    stripObserver.observe($('#strip'));
+  }
   library();redraw();boot();
 }catch(err){popup('无法启动三维视图','<p>请启用浏览器 WebGL 2 或硬件加速。</p><p>'+esc(err.message)+'</p>');console.error(err)}

@@ -11,11 +11,11 @@ const validId = id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 function annotations(values) {
   const rows = [];
   if (!values || typeof values !== "object" || Array.isArray(values)) return rows;
-  for (const index of [7,9,11,12,13,14,15,16,17,18,19,20,21,22,29]) {
+  // Slot 9 stays wired and identifies stale responses. Its 32-character ID
+  // is deliberately excluded from the compact readout.
+  for (const index of [7,11,12,13,14,15,16,17,18,19,20,21,22,29]) {
     const value = values[index];
-    if (index === 9) {
-      if (validId(value)) rows.push({index, text:value});
-    } else if (index === 7 || index === 29) {
+    if (index === 7 || index === 29) {
       if (typeof value === "boolean") rows.push({index, text:value ? "是" : "否", flag:value});
     } else if (Number.isFinite(value)) {
       rows.push({index, text:String(Number(value.toFixed(3)))});
@@ -105,19 +105,58 @@ function executed(node, message) {
   show(node, session, values);
 }
 
+const minWidth = 224;
+const defaultWidth = 248;
+const minHeight = node => (node.outputs?.length || 0) * (window.LiteGraph?.NODE_SLOT_HEIGHT || 20) + 10;
+
+function constrain(node, size, width = minWidth) {
+  size[0] = Math.max(width, size[0]);
+  size[1] = Math.max(minHeight(node), size[1]);
+}
+
+function fit(node, width) {
+  const size = [...node.size];
+  constrain(node, size, width);
+  if (size[0] !== node.size[0] || size[1] !== node.size[1]) {
+    node.setSize(size);
+    node.setDirtyCanvas?.(true, true);
+  }
+}
+
+function configure(node) {
+  if (/^(?:🦅\s*)?包装通道(?:\s*\/\s*同机位素材与参数)?$/.test(node.title)) {
+    node.title = "🦅 包装通道";
+  }
+  fit(node);
+  schedule(node);
+}
+
 function draw(node, ctx, canvas) {
+  if (node.flags?.collapsed || node.collapsed) return;
+  // Some frontend versions restore saved dimensions after onConfigure and
+  // append new output slots afterwards, bypassing onResize. Only repair
+  // undersized nodes, outside the canvas paint pass.
+  if (node.size[0] < minWidth || node.size[1] < minHeight(node)) {
+    const session = sessionFor(node);
+    if (!session.fitting) {
+      session.fitting = true;
+      queueMicrotask(() => {
+        session.fitting = false;
+        if (sessions.get(node) === session) fit(node);
+      });
+    }
+  }
   const rows = sessions.get(node)?.rows;
-  if (!rows?.length || node.flags?.collapsed || node.collapsed || canvas?.low_quality) return;
+  if (!rows?.length || canvas?.low_quality) return;
   const labelFont = canvas?.inner_text_font || node.innerFontStyle || "12px sans-serif";
   const slotHeight = window.LiteGraph?.NODE_SLOT_HEIGHT || 20;
   const fontSize = Math.max(10, Math.min(13, slotHeight - 5, parseFloat(labelFont.match(/([\d.]+)px/)?.[1]) || 12));
   const font = `500 ${fontSize}px Consolas, "Microsoft YaHei UI", monospace`;
   const width = node.renderingSize?.[0] || node.size[0];
-  const left = width < 265 ? 11 : 16;
+  const left = width < 265 ? 10 : 14;
   const point = [0,0];
   ctx.save();
   try {
-    ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     for (const {index,text,flag} of rows) {
       const slot = node.outputs?.[index];
@@ -130,32 +169,30 @@ function draw(node, ctx, canvas) {
       ctx.font = labelFont;
       const label = slot.label || slot.localized_name || slot.name || "";
       const end = Math.min(width, pos[0] - node.pos[0]) - 10 - ctx.measureText(label).width - 12;
-      const available = end - left;
-      if (available < 18) continue;
+      const available = Math.min(74, end - left);
+      if (available < 24) continue;
       ctx.font = font;
-      let value = text;
-      if (index === 9 && ctx.measureText(value).width > available) {
-        const n = Math.floor((available - ctx.measureText("…").width) / ctx.measureText("0").width);
-        if (n < 3) continue;
-        value = text.slice(0, Math.ceil(n/2)) + "…" + text.slice(-Math.floor(n/2));
-      }
-      const length = ctx.measureText(value).width;
-      ctx.fillStyle = flag === true ? "#79dbb1" : flag === false ? "#abb8c6" : "#a4ceff";
-      ctx.fillText(value, left, y + 1, available);
-      if (available - length > 36) {
-        ctx.fillStyle = "rgba(164,195,229,0.13)";
-        ctx.fillRect(left + length + 9, Math.round(y), available - length - 9, 1);
+      const badge = flag !== undefined;
+      const cellWidth = badge ? Math.min(32, available) : available;
+      const first = badge || index === 11 || index === 14 || index === 17 || index === 21;
+      const last = badge || index === 13 || index === 16 || index === 20 || index === 22;
+      ctx.fillStyle = flag ? "rgba(83,205,154,.14)" : badge ? "rgba(170,187,202,.10)" : "rgba(117,177,242,.095)";
+      ctx.beginPath();
+      ctx.roundRect(left, y - slotHeight / 2 + (first ? 1 : 0), cellWidth,
+        slotHeight - Number(first) - Number(last), [first ? 4 : 0, first ? 4 : 0, last ? 4 : 0, last ? 4 : 0]);
+      ctx.fill();
+      ctx.fillStyle = flag ? "#85e3bc" : badge ? "#c3ccd7" : "#b7dbff";
+      ctx.textAlign = badge ? "center" : "right";
+      ctx.fillText(text, left + (badge ? cellWidth / 2 : cellWidth - 6), y + 1, cellWidth - 10);
+      const lineStart = left + cellWidth + 9;
+      if (end - lineStart > 12) {
+        ctx.fillStyle = "rgba(164,195,229,.13)";
+        ctx.fillRect(lineStart, Math.round(y), end - lineStart, 1);
       }
     }
   } finally {
     ctx.restore();
   }
-}
-
-function fit(node, width = 224) {
-  const minHeight = (node.outputs?.length || 0) * (window.LiteGraph?.NODE_SLOT_HEIGHT || 20) + 6;
-  const [w,h] = node.size;
-  if (w < width || h < minHeight) node.setSize([Math.max(w,width), Math.max(h,minHeight)]);
 }
 
 app.registerExtension({
@@ -171,10 +208,10 @@ app.registerExtension({
         return result;
       };
     }
-    after("onNodeCreated", node => fit(node, 325));
+    after("onNodeCreated", node => fit(node, defaultWidth));
     after("onAdded", schedule);
-    after("onConfigure", node => { fit(node); schedule(node); });
-    after("onResize", (_, size) => { if (size[0] < 224) size[0] = 224; });
+    after("onConfigure", configure);
+    after("onResize", constrain);
     after("onConnectionsChange", (node, kind, slot) => {
       if (kind === (window.LiteGraph?.INPUT ?? 1) && slot === 0) schedule(node);
     });
@@ -187,6 +224,6 @@ app.registerExtension({
     });
   },
   loadedGraphNode(node) {
-    if ((node.comfyClass || node.type) === CHANNELS) schedule(node);
+    if ((node.comfyClass || node.type) === CHANNELS) configure(node);
   }
 });

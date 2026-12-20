@@ -1948,7 +1948,7 @@ def _filter_director_skill_for_task(text, task, mode="t2v"):
 
                 documents = prompt_presets._load_official_h3_documents()
                 if not documents:
-                    raise ValueError("请先在共享导演技能库安装 MiniMax H3 官方提示词 Skill。")
+                    raise ValueError("请先在「🦅 skill工作台」安装 MiniMax H3 官方提示词 Skill。")
                 guide = "references/ref-en.txt" if mode in ("r2v", "rv2v", "v2v") else "references/base-en.txt"
                 reference = prompt_presets._official_h3_skill({
                     "SKILL.md": documents["SKILL.md"], guide: documents[guide]
@@ -4056,7 +4056,7 @@ class EagleH3DirectorNode:
                 }),
                 "director_skill": ("STRING", {
                     "forceInput": True,
-                    "tooltip": "接入「导演技能库」节点输出，作为生成台本/分镜/台词时的导演技能上下文。",
+                    "tooltip": "连接「🦅 skill工作台」的 director_skill 输出，为台本、分镜和台词生成提供技能内容。",
                 }),
             },
             "hidden": {
