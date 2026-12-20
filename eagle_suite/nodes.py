@@ -200,7 +200,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "EagleMossLayoutDirector": "🦅 MOSS Layout Design",
     "EagleMossPromptAssist": "MOSS AI 补全",
     "EaglePoseStudio": "🦅 角色姿势工作台",
-    "EaglePackagingStudio": "包装预览台",
+    "EaglePackagingStudio": "包装工作台",
     "EagleHunyuan3DGenerate": "🦅 混元 3D 角色网格生成",
     "EaglePosePreviewMesh": "Eagle Pose Mesh Preview",
     "EaglePosePreviewMedia": "Eagle Pose Media Preview",

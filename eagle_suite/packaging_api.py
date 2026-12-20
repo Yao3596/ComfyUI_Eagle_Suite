@@ -1,4 +1,4 @@
-"""Local Print Ruler v1 client. Run this file once to pair an installed workbench."""
+"""Read-only Print Ruler v1 client and immutable local shot cache."""
 import argparse
 import http.client
 import json
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ MIB = 1024 * 1024
 FILES = {name: name + ".png" for name in ("product", "mask", "depth", "clay", "stage")}
 FILES["scene"] = "scene.json"
 _START_LOCK = threading.Lock()
+_KEY = re.compile(r"[A-Za-z0-9_-]{24,96}")
 
 
 class WorkbenchError(ValueError):
@@ -34,22 +36,80 @@ def home():
     return Path(os.environ.get("EAGLE_PACKAGING_HOME") or Path.home() / ".eagle-suite" / "packaging")
 
 
-def config():
-    key = os.environ.get("YQC_WORKBENCH_KEY")
+def _unprotect(data):
+    """Unwrap the current user's DPAPI blob, without opening a desktop dialog."""
+    import ctypes as ct
+
+    class Blob(ct.Structure):
+        _fields_ = [("size", ct.c_uint32), ("pointer", ct.c_void_p)]
+
+    decrypt = ct.WinDLL("crypt32", use_last_error=True).CryptUnprotectData
+    decrypt.argtypes = [ct.POINTER(Blob), ct.c_void_p, ct.c_void_p, ct.c_void_p,
+                        ct.c_void_p, ct.c_uint32, ct.POINTER(Blob)]
+    decrypt.restype = ct.c_int
+    release = ct.WinDLL("kernel32").LocalFree
+    release.argtypes = [ct.c_void_p]
+    release.restype = ct.c_void_p
+    buffer = ct.create_string_buffer(data)
+    source, output = Blob(len(data), ct.addressof(buffer)), Blob()
+    if not decrypt(ct.byref(source), None, None, None, None, 1, ct.byref(output)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.string_at(output.pointer, output.size)
+    finally:
+        release(output.pointer)
+
+
+def platform_key():
+    """Follow the platform's own key rotation without locking or modifying its files."""
+    base = Path(os.environ.get("LOCALAPPDATA", "")) if os.name == "nt" else Path.home() / ".config"
+    if not base.is_absolute():
+        return None
+    path = base / "PrintRuler" / "workbench.key"
+    try:
+        folder, info = path.parent.lstat(), path.lstat()
+        if not stat.S_ISDIR(folder.st_mode) or not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 16384:
+            return None
+        for entry in (folder, info):
+            if getattr(entry, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+            if os.name != "nt" and (entry.st_uid != os.getuid() or entry.st_mode & 0o077):
+                return None
+        raw = path.read_bytes()
+        key = (_unprotect(raw) if os.name == "nt" else raw).decode("ascii")
+        return key if _KEY.fullmatch(key) else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _settings():
+    fixed = os.environ.get("YQC_WORKBENCH_KEY")
     options = {}
-    if not key:
+    if not fixed:
         try:
-            options = json.loads((home() / "config.json").read_text("utf-8"))
-            key = options["key"]
-        except (OSError, KeyError, TypeError, ValueError):
-            raise WorkbenchError("请先运行 Eagle 的包装工作台配对脚本，或设置 YQC_WORKBENCH_KEY。") from None
+            saved = json.loads((home() / "config.json").read_text("utf-8"))
+            if isinstance(saved, dict):
+                options = saved
+        except (OSError, ValueError, RecursionError):
+            pass
     try:
         port = int(os.environ.get("YQC_WORKBENCH_PORT") or options.get("port", 47827))
     except (ValueError, TypeError):
         port = 0
-    if not 1024 <= port <= 65535 or not isinstance(key, str) or not re.fullmatch(r"[\w-]{24,96}", key, re.ASCII):
+    # Never forward the platform's default credential to an unrelated port.
+    candidates = [fixed] if fixed else [platform_key() if port == 47827 else None, options.get("key")]
+    keys = tuple(dict.fromkeys(k for k in candidates if isinstance(k, str) and _KEY.fullmatch(k)))
+    if not 1024 <= port <= 65535 or (not keys and (fixed or options.get("key"))):
         raise WorkbenchError("请检查工作台端口和密钥。密钥应为 24–96 位字母、数字、下划线或短横线。")
-    return port, key, options.get("root")
+    if not keys:
+        raise WorkbenchError("请在本机启动印前尺 API，或设置 YQC_WORKBENCH_KEY。离线时仍可应用本地工程。")
+    root = options.get("root")
+    return port, keys, root if isinstance(root, str) else None
+
+
+def config():
+    port, keys, root = _settings()
+    return port, keys[0], root
 
 
 def shot_id(value):
@@ -60,7 +120,7 @@ def shot_id(value):
 
 def parse(data):
     try:
-        obj = json.loads(data.decode("utf-8"))
+        obj = json.loads(data.decode("utf-8"), parse_constant=_invalid_number)
         if isinstance(obj, dict):
             return obj
     except (UnicodeError, ValueError, RecursionError):
@@ -68,8 +128,15 @@ def parse(data):
     raise WorkbenchError("工作台返回了无效的 JSON。")
 
 
+def _invalid_number(_):
+    raise ValueError("Non-finite JSON number")
+
+
 def manifest(data, expected=""):
-    obj = parse(data)
+    return validated_manifest(parse(data), expected)
+
+
+def validated_manifest(obj, expected=""):
     files = obj.get("files")
     if (obj.get("schema") != "yqc.shot.v1" or not isinstance(files, dict)
             or set(files) not in (set(FILES), set(FILES) - {"stage"})
@@ -83,29 +150,33 @@ def manifest(data, expected=""):
 
 class Client:
     def __init__(self):
-        self.port, self._key, self._root = config()
+        self.port, self._keys, self._root = _settings()
+        self._key = self._keys[0]
 
-    def request(self, path, limit=MIB, body=None):
+    def request(self, path, limit=MIB):
+        for key in self._keys:
+            data = self._read(path, limit, key)
+            if data is not None:
+                self._key = key
+                self._keys = (key,)
+                return data
+        raise WorkbenchError("工作台密钥不匹配，请检查本机工作台配对。")
+
+    def _read(self, path, limit, key):
         # A fresh HTTPConnection never follows redirects, reads proxy settings or
         # accepts an address from a workflow, uploaded scene or URL parameter.
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60 if body is not None else 20)
-        headers = {} if path == "/workbench" else {"Authorization": "Bearer " + self._key}
-        if body is not None:
-            headers["Content-Type"] = "application/zip"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         try:
-            conn.request("POST" if body is not None else "GET", path, body, headers)
+            conn.request("GET", path, headers={"Authorization": "Bearer " + key})
             with conn.getresponse() as res:
+                if res.status == 401:
+                    return None
                 if res.status == 404:
-                    if path == "/workbench":
-                        raise WorkbenchError("找不到 3D 工作台，请检查印前尺的 releases 目录。")
                     raise MissingShot("工作台尚未发布机位，或该机位已被替换。请重新读取最新机位。")
-                if res.status != (201 if body is not None else 200):
+                if res.status != 200:
                     message = {
-                        400: "工作台拒绝了素材包，请检查 PNG 和场景尺寸。",
-                        401: "工作台密钥不匹配，请检查本机配置并重启工作台服务。",
                         403: "工作台只允许本机连接。",
                         409: "工作台正在接收另一份机位，请稍后重试。",
-                        413: "素材包过大，请降低分辨率。",
                     }.get(res.status, f"工作台请求失败（HTTP {res.status}）。")
                     raise WorkbenchError(message)
                 data = res.read(limit + 1)
@@ -161,9 +232,6 @@ class Client:
         name = info["files"][role]
         return self.request("/v1/shots/" + info["id"] + "/" + name, MIB if role == "scene" else 80 * MIB)
 
-    def publish(self, data):
-        return manifest(self.request("/v1/shots", body=data))
-
 
 def cached(target):
     path = home() / "shots" / shot_id(target)
@@ -194,27 +262,32 @@ def batch(target, consume):
                 raise
 
 
+def store(info, fetch, validate):
+    """Use the same all-or-nothing commit for local renders and remote pins."""
+    root = home() / "shots"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with TemporaryDirectory(dir=root) as tmp:
+        folder = Path(tmp) / "shot"
+        folder.mkdir()
+        for role, filename in info["files"].items():
+            data = fetch(role)
+            validate(info, role, data)
+            (folder / filename).write_bytes(data)
+            del data
+        (folder / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
+        try:
+            folder.rename(root / info["id"])
+        except OSError:
+            if not cached(info["id"]):
+                raise
+    return info
+
+
 def pin(target, validate):
-    """Publish a complete directory atomically. Never cache a partial download."""
     def save(info, client):
         if client is None:
             return info
-        root = home() / "shots"
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with TemporaryDirectory(dir=root) as tmp:
-            folder = Path(tmp) / "shot"
-            folder.mkdir()
-            for role, filename in info["files"].items():
-                data = read_file(info, role, client)
-                validate(info, role, data)
-                (folder / filename).write_bytes(data)
-            (folder / "manifest.json").write_text(json.dumps(info), encoding="utf-8")
-            try:
-                folder.rename(root / info["id"])
-            except OSError:
-                if not cached(info["id"]):
-                    raise
-        return info
+        return store(info, lambda role: read_file(info, role, client), validate)
     return batch(shot_id(target), save)
 
 
@@ -232,10 +305,20 @@ def pair():
         parser.error("Clear YQC_WORKBENCH_KEY and YQC_WORKBENCH_PORT before pairing.")
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
     dest = home() / "config.json"
-    key = config()[1] if dest.exists() else secrets.token_urlsafe(32)
+    options = {"root": str(path), "port": args.port}
+    # A Windows platform credential stays in its original DPAPI-protected file.
+    try:
+        old = json.loads(dest.read_text("utf-8")) if dest.exists() else {}
+    except (OSError, ValueError, RecursionError):
+        parser.error("Unable to load the local packaging configuration.")
+    key = old.get("key") if isinstance(old, dict) else None
+    if isinstance(key, str) and _KEY.fullmatch(key):
+        options["key"] = key
+    elif args.port != 47827 or not platform_key():
+        options["key"] = secrets.token_urlsafe(32)
     with TemporaryDirectory(dir=home()) as tmp:
         entry = Path(tmp) / "config.json"
-        entry.write_text(json.dumps({"root": str(path), "key": key, "port": args.port}), encoding="utf-8")
+        entry.write_text(json.dumps(options), encoding="utf-8")
         entry.chmod(0o600)
         entry.replace(dest)
     client = Client()

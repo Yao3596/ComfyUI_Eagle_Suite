@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>包装工作台 · Eagle Suite</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,">
+<style>/*STYLE*/</style></head>
+<body>
+<header>
+  <div class="brand"><i></i><div><small>EAGLE SUITE</small><h1>包装工作台</h1></div></div>
+  <span class="vline"></span>
+  <button class="bare" data-act="project" title="切换示例场景"><span id="title"></span><i data-icon="down"></i></button>
+  <div class="grow"></div>
+  <button class="icon" data-act="undo" title="撤销 Ctrl+Z" data-icon="undo"></button>
+  <button class="icon" data-act="redo" title="重做 Ctrl+Y" data-icon="redo"></button>
+  <span class="vline"></span>
+  <button data-act="readLocal" class="on" title="从印前尺读取已发布的产品与机位" data-icon="layers">读取本机包装</button>
+  <button data-act="load" title="打开 Eagle 工程" data-icon="folder">打开</button>
+  <button data-act="save" title="保存可编辑工程 Ctrl+S" data-icon="save">保存</button>
+  <button data-act="output" data-icon="layers">查看输出</button>
+  <button class="primary" data-act="publish" data-icon="send">发布机位</button>
+</header>
+<main>
+  <aside class="left">
+    <div class="section-title"><h2>场景对象</h2><span class="badge" id="count"></span><div class="grow"></div>
+    <button data-act="copy" data-icon="copy" class="icon bare" title="复制所选 Ctrl+D"></button>
+    <button data-act="delete" data-icon="trash" class="icon bare" title="删除所选 Delete"></button></div>
+    <div id="tree"></div>
+    <div class="shots"><div class="row"><h3 data-icon="cam">机位</h3><div class="grow"></div><button class="bare" data-act="storeCam" data-icon="add" title="保存当前相机、取景和画幅">存机位</button></div><div id="bookmarks"></div></div>
+    <div class="section-title"><h2>添加物体</h2><div class="grow"></div><button data-act="import" class="bare" data-icon="add">导入包装</button></div>
+    <div class="asset-tabs segments" id="asset-tabs"></div>
+    <div id="assets"></div>
+    <section class="collisions">
+      <div><h3 data-icon="shield">碰撞检测</h3><div class="grow"></div><span class="sm">自动避让</span><button class="switch" id="safe" data-act="safe" title="松手自动避让"></button></div>
+      <div id="warnings"></div>
+      <div><button data-act="floor" data-icon="floor">落地</button><button data-act="settle" data-icon="expand">一键避让</button></div>
+    </section>
+  </aside>
+  <article>
+    <div id="toolbar">
+      <button class="icon bare" data-act="left" data-icon="left" title="折叠场景面板"></button>
+      <div id="tools" class="segments"></div>
+      <div class="vline"></div>
+      <div id="views"></div>
+      <div class="grow"></div>
+      <button class="icon bare" data-act="grid" title="辅助网格 G" data-icon="grid"></button>
+      <button class="icon bare" data-act="labels" title="物体标签 L" data-icon="tag"></button>
+      <button class="icon bare" data-act="fit" title="适配场景 F" data-icon="focus"></button>
+      <button class="icon bare" data-act="full" title="最大化视图 M" data-icon="full"></button>
+      <button class="icon bare" data-act="right" title="折叠属性面板" data-icon="right"></button>
+    </div>
+    <div id="editbar"></div>
+    <div id="canvas-area">
+      <div id="timeline" hidden></div>
+      <div id="frame">
+        <canvas id="scene" aria-label="包装三维视图"></canvas>
+        <div id="overlays"></div>
+        <div id="hud"><span id="cameraName"></span></div>
+        <svg id="axes" viewBox="-38 -38 76 76"></svg>
+        <div id="zoom"><button data-act="minus" data-icon="minus" title="缩小"></button><button data-act="zoom" title="恢复 100%" id="zoomVal">100%</button><button data-act="plus" data-icon="add" title="放大"></button></div>
+      </div>
+    </div>
+    <div class="view-info"><i data-icon="mouse"></i><span id="hints"></span><div class="grow"></div><span class="mono" id="frameInfo"></span></div>
+    <div class="passes">
+      <div><h3>输出预览</h3><div class="grow"></div><button class="bare" data-act="resize" title="修改输出尺寸"><span id="pixels"></span><i data-icon="down"></i></button><button class="icon bare" data-act="export" title="下载 ComfyUI 素材 ZIP" data-icon="download"></button></div>
+      <div id="strip"></div>
+    </div>
+  </article>
+  <aside class="right"><div class="tabs" id="tabs"></div><div id="inspector"></div></aside>
+</main>
+<footer>
+  <button class="bare" data-act="api" id="api"><i class="dot"></i><span>API 检测中</span><i data-icon="down"></i></button>
+  <span class="vline"></span><span id="status"></span><div class="grow"></div>
+  <span id="info"></span><button class="icon bare" data-act="help" title="快捷键与使用说明" data-icon="help"></button>
+</footer>
+<input hidden type="file" id="file" accept=".json"><input hidden type="file" id="image" accept="image/png,image/jpeg,image/webp">
+<input hidden type="file" id="assetsFile" multiple accept=".yqc,.yqcs,.json,.zip,.glb,.obj,.png,.jpg,.jpeg,.webp"><input hidden type="file" id="maskFile" accept="image/png,image/jpeg,image/webp">
+<dialog id="modal"><div class="modal-title"><h2 id="modal-title"></h2><div class="grow"></div><button class="icon bare" data-icon="close" data-act="close" title="关闭"></button></div><div id="modal-content"></div></dialog>
+<div id="toast" role="status" hidden></div>
+<script>/*JS*/</script>
+<!-- THREE_LICENSE -->
+</body></html>

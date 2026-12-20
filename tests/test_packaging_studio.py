@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 import pytest
 import torch
@@ -17,6 +19,7 @@ pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "eagle_suite")]
 sys.modules[pkg.__name__] = pkg
 studio = importlib.import_module(pkg.__name__ + ".packaging_studio")
 api = studio.api
+storage = studio.storage
 node = studio.EaglePackagingStudio()
 FIRST, SECOND = "a" * 32, "b" * 32
 
@@ -50,6 +53,8 @@ def file_data(target, role):
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("EAGLE_PACKAGING_HOME", str(tmp_path))
+    monkeypatch.setenv("YQC_PROJECT_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData"))
     monkeypatch.setenv("YQC_WORKBENCH_KEY", "A" * 32)
     monkeypatch.setenv("YQC_WORKBENCH_PORT", "47827")
 
@@ -143,3 +148,194 @@ def test_untrusted_connect_rejected(remote, host, headers):
     request = SimpleNamespace(remote=remote, host=host, scheme="http", headers=headers)
     with pytest.raises(web.HTTPForbidden):
         asyncio.run(studio.connect(request))
+
+
+def local_zip(*, stage=True, compression=ZIP_STORED, change=None):
+    stream = io.BytesIO()
+    files = {name: file_data(FIRST, role)
+             for role, name in api.FILES.items() if stage or role != "stage"}
+    if change:
+        change(files)
+    with ZipFile(stream, "w", compression=compression) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return stream
+
+
+@pytest.mark.parametrize("stage,compression", [(True, ZIP_STORED), (False, ZIP_DEFLATED)])
+def test_local_shots_are_independent_offline_and_immutable(monkeypatch, stage, compression):
+    monkeypatch.setattr(api, "Client", lambda: pytest.fail("Unexpected platform connection"))
+    first, second = (storage.import_shot(local_zip(stage=stage, compression=compression), studio.decode)
+                     for _ in range(2))
+    assert first["id"] != second["id"]
+    for meta in (first, second):
+        assert api.cached(meta["id"]) == meta
+        assert api.pin(meta["id"], studio.decode) == meta
+        result = node.read(meta["id"])
+        assert len(result) == len(node.RETURN_NAMES) == 11
+        assert result[7] is stage
+        assert result[9] == meta["id"]
+        assert result[8].encode() == file_data(FIRST, "scene")
+    storage.save_project(first["id"], b'{"objects":[]}')
+    storage.save_project(first["id"], b'{"objects":[{}]}')
+    with pytest.raises(api.WorkbenchError):
+        storage.save_project(first["id"], b'{"x":NaN}')
+    assert storage.read_project(first["id"]) == b'{"objects":[{}]}'
+    with pytest.raises(api.MissingShot):
+        storage.read_project(second["id"])
+    with pytest.raises(api.MissingShot):
+        storage.save_project(FIRST, b'{}')
+    with pytest.raises(api.WorkbenchError):
+        storage.read_project("../outside")
+
+
+@pytest.mark.parametrize("change", [
+    lambda files: files.update({"../outside.png": files.pop("depth.png")}),
+    lambda files: files.pop("clay.png"),
+    lambda files: files.update({"product.png": files["mask.png"]}),
+    lambda files: files.update({"clay.png": b"broken"}),
+    lambda files: files.update({"scene.json": b"{}"}),
+    lambda files: files.update({"scene.json": files["scene.json"].replace(b'"width": 2', b'"width": 3')}),
+])
+def test_invalid_zip_never_leaves_partial_cache(change, tmp_path):
+    with pytest.raises(api.WorkbenchError):
+        storage.import_shot(local_zip(change=change), studio.decode)
+    assert not list((tmp_path / "shots").glob("*"))
+    assert not (tmp_path / "outside.png").exists()
+
+
+def test_local_validation_does_not_copy_images_and_rejects_crc_errors(tmp_path, monkeypatch):
+    archive = local_zip()
+    damaged = bytearray(archive.getvalue())
+    offset = damaged.index(file_data(FIRST, "depth"))
+    damaged[offset + 25] ^= 1
+    with pytest.raises(api.WorkbenchError):
+        storage.import_shot(io.BytesIO(damaged), studio._validate)
+    assert not list((tmp_path / "shots").glob("*"))
+    monkeypatch.setattr(Image.Image, "copy", lambda self: pytest.fail("unnecessary pixel copy"))
+    assert storage.import_shot(archive, studio._validate)["height"] == 1
+
+
+@pytest.mark.parametrize("size,encoding", [(storage.MAX_ZIP + 1, "identity"), (0, "identity"), (10, "gzip")])
+def test_reject_oversized_or_encoded_upload_before_reading(size, encoding):
+    request = SimpleNamespace(content_type="application/zip", content_length=size,
+                              headers={"Content-Encoding": encoding})
+    with pytest.raises(api.WorkbenchError):
+        asyncio.run(studio._upload(request, None, "application/zip", storage.MAX_ZIP))
+
+
+def test_readonly_library_excludes_other_files_and_changed_entries(tmp_path, monkeypatch):
+    root = tmp_path / "library"
+    assert storage.library() == []
+    nested = root / "工程"
+    nested.mkdir(parents=True)
+    item = nested / "茶盒.YQC"
+    item.write_bytes(b"design")
+    (root / "100.yqcs").write_bytes(b"scene")
+    (root / "sample.zip").write_bytes(b"zip")
+    (root / "large.yqc").write_bytes(b"oversize")
+    (root / "empty.yqc").touch()
+    monkeypatch.setattr(storage, "MAX_PROJECT", 6)
+    files = storage.library()
+    assert [f["name"] for f in files] == ["100.yqcs", "工程/茶盒.YQC"]
+    assert storage.read_library(files[1]["id"]) == b"design"
+    item.write_bytes(b"new")
+    for target in ("../sample.zip", str(item), files[1]["id"]):
+        with pytest.raises(api.MissingShot):
+            storage.read_library(target)
+
+
+def test_library_skips_links_and_reparse_points(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    project = outside / "private.yqc"
+    project.write_bytes(b"outside")
+    (root / "link.yqc").hardlink_to(project)
+    assert not storage.library()
+    try:
+        (root / "symlink.yqc").symlink_to(project)
+        (root / "directory").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        # Non-admin Windows accounts cannot always create symbolic links.
+        link = SimpleNamespace(st_file_attributes=storage.stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        assert not storage._ordinary(link) and not storage._ordinary(link, True)
+    assert not storage.library()
+
+
+def test_platform_credentials_fall_back_only_for_auth_rejection(tmp_path, monkeypatch):
+    keys = ["P" * 32, "C" * 32]
+    (tmp_path / "config.json").write_text(json.dumps({"key":keys[1]}), encoding="utf-8")
+    monkeypatch.setattr(api, "platform_key", lambda: keys[0])
+    assert api.config()[1] == "A" * 32  # explicit environment takes precedence
+    monkeypatch.delenv("YQC_WORKBENCH_KEY")
+    assert api.config()[1] == keys[0]
+    seen = []
+
+    def read(self, path, limit, key):
+        seen.append(key)
+        if key == keys[1]:
+            return b'{"schema":"yqc.workbench.v1","ok":true,"latest":null}'
+
+    monkeypatch.setattr(api.Client, "_read", read)
+    client = api.Client()
+    assert client.health() is None
+    assert client.health() is None
+    assert seen == keys + [keys[1]]
+    monkeypatch.setenv("YQC_WORKBENCH_PORT", "50000")
+    assert api.config()[1] == keys[1]  # default credential stays on its port
+
+
+def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_path, monkeypatch):
+    (tmp_path / "library").mkdir()
+    (tmp_path / "library" / "example.yqcs").write_bytes(b"scene")
+    monkeypatch.setattr(api.Client, "health", lambda self: FIRST)
+    monkeypatch.setattr(api.Client, "fetch_manifest", lambda self, target="": info(target or FIRST))
+    monkeypatch.setattr(api.Client, "file", lambda self, meta, role: file_data(meta["id"], role))
+    registry = importlib.import_module(pkg.__name__ + ".route_registry")
+
+    async def run():
+        app = web.Application()
+        for method, path, handler in registry._route_handlers:
+            if path.startswith("/eagle_packaging/"):
+                app.router.add_route(method, path, handler)
+        root = "/eagle_packaging"
+        token = {"X-Eagle-Packaging": "1"}
+        async with TestClient(TestServer(app, host="127.0.0.1")) as client:
+            for path in ("/library", "/library/invalid"):
+                assert (await client.get(root+path)).status == 403
+            assert (await client.post(root+"/local")).status == 403
+            listed = await (await client.get(root+"/library", headers=token)).json()
+            entry = listed["items"][0]["id"]
+            assert await (await client.get(root+"/library/"+entry, headers=token)).read() == b"scene"
+            response = await client.post(root+"/connect", headers=token)
+            assert (await response.json())["shot"]["id"] == FIRST
+            pinned = await client.post(root+"/pin/"+FIRST, headers=token)
+            assert (await pinned.json())["shot"] == info(FIRST)
+            zip_headers = {**token, "Content-Type":"application/zip"}
+            broken = await client.post(root+"/local", headers=zip_headers, data=b"broken")
+            assert broken.status == 400
+            result = await client.post(root+"/local", headers=zip_headers, data=local_zip().getvalue())
+            assert result.status == 200
+            shot = (await result.json())["shot"]
+            target = shot["id"]
+            assert (await (await client.get(root+"/status?id="+target)).json())["shot"] == shot
+            assert (await (await client.get(root+"/status")).json())["shot"]["id"] == FIRST
+            assert node.read()[9] == FIRST
+            for role in shot["files"]:
+                data = await client.get(f"{root}/file/{target}/{role}")
+                assert data.status == 200 and await data.read() == file_data(FIRST, role)
+            assert (await client.get(f"{root}/file/{target}/unexpected")).status == 404
+            assert (await client.get(f"{root}/preview/{target}/product")).content_type == "image/png"
+            path = root+"/project/"+target
+            assert (await client.get(path)).status == 404
+            project = {"schema":"eagle.packaging.v1", "title":"茶盒", "objects":[]}
+            saved = await client.post(path, headers=token, json=project)
+            assert await saved.json() == {"ok":True}
+            assert await (await client.get(path)).json() == project
+            assert (await client.post(root+"/project/"+SECOND, headers=token, json=project)).status == 404
+            assert (await client.get(root+"/editor")).status == 404
+            assert (await client.post(root+"/publish", headers=token)).status == 404
+
+    asyncio.run(run())

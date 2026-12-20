@@ -3,6 +3,7 @@ import asyncio
 from functools import wraps
 from io import BytesIO
 import re
+from tempfile import TemporaryFile
 
 from aiohttp import web
 import numpy as np
@@ -11,10 +12,11 @@ import torch
 import torch.nn.functional as F
 
 from . import packaging_api as api
+from . import packaging_storage as storage
 from .route_registry import route
 
 
-def decode(info, role, data):
+def decode(info, role, data, *, validate_only=False):
     if role == "scene":
         scene = api.parse(data)
         if (scene.get("schema") != "yqc.scene.v1" or scene.get("units") != "mm"
@@ -29,10 +31,14 @@ def decode(info, role, data):
                     or (role == "product" and image.mode != "RGBA")):
                 raise api.WorkbenchError(f"{role}.png 尺寸或格式不符合机位清单。")
             image.load()
+            if validate_only:
+                return
             if role in ("mask", "depth"):
                 return image.getchannel(0)
             return image.copy() if role == "product" else image.convert("RGB")
-    except (OSError, Image.DecompressionBombError, SyntaxError, IndexError):
+    except api.WorkbenchError:
+        raise
+    except (OSError, Image.DecompressionBombError, SyntaxError, IndexError, ValueError):
         raise api.WorkbenchError(f"{role}.png 解码失败，请重新发布机位。") from None
 
 
@@ -61,7 +67,7 @@ def composite(product, alpha, background):
 
 class EaglePackagingStudio:
     CATEGORY = "🦅 Eagle Suite/图像"
-    DESCRIPTION = "从印前尺读取同机位包装素材。背景遮罩用于重绘，产品 Alpha 用于原图回贴。"
+    DESCRIPTION = "在节点内布置包装、编辑机位并生成同机位素材。机位 ID 留空可读取印前尺最新快照。背景遮罩用于重绘，产品 Alpha 用于原图回贴。"
     FUNCTION = "read"
     RETURN_TYPES = ("IMAGE", "MASK", "MASK", "MASK", "IMAGE", "IMAGE", "IMAGE",
                     "BOOLEAN", "STRING", "STRING", "IMAGE")
@@ -107,10 +113,11 @@ class EaglePackagingStudio:
 
 
 _PREFIX = "/eagle_packaging"
+_IMPORT_LOCK = asyncio.Lock()
 _LOOPBACK = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?")
 
 
-def local(method, path):
+def local(method, path, *, require_header=False):
     def register(fn):
         @route(method, _PREFIX + path)
         @wraps(fn)
@@ -118,7 +125,7 @@ def local(method, path):
             origin = request.headers.get("Origin")
             if (request.remote not in ("127.0.0.1", "::1") or not _LOOPBACK.fullmatch(request.host)
                     or (origin and origin != f"{request.scheme}://{request.host}")
-                    or (method == "POST" and request.headers.get("X-Eagle-Packaging") != "1")):
+                    or ((method == "POST" or require_header) and request.headers.get("X-Eagle-Packaging") != "1")):
                 raise web.HTTPForbidden(text="包装工作台仅允许本机同源操作。")
             try:
                 value = await fn(request)
@@ -127,7 +134,8 @@ def local(method, path):
                 response = web.json_response({"error": str(exc)}, status=404 if isinstance(exc, api.MissingShot) else 400)
             except OSError:
                 response = web.json_response({"error": "无法读写本地机位，请检查缓存目录和磁盘空间。"}, status=500)
-            response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+            response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                     "Cross-Origin-Resource-Policy": "same-origin"})
             return response
         return handler
     return register
@@ -151,32 +159,76 @@ async def connect(request):
     return await asyncio.to_thread(status, connect=True)
 
 
-@local("GET", "/editor")
-async def editor(request):
-    # Never serve the upstream HTML as executable code in ComfyUI's origin.
-    data = await asyncio.to_thread(api.Client().request, "/workbench", 64 * api.MIB)
-    return web.Response(body=data, content_type="text/plain", charset="utf-8",
-                        headers={"Content-Security-Policy": "sandbox; default-src 'none'"})
-
-
 @local("POST", "/pin/{id}")
 async def pin(request):
-    return {"shot": await asyncio.to_thread(api.pin, request.match_info["id"], decode)}
+    return {"shot": await asyncio.to_thread(api.pin, request.match_info["id"], _validate)}
 
 
-@local("POST", "/publish")
-async def publish(request):
-    if request.content_type != "application/zip" or not request.content_length or request.content_length > 322 * api.MIB:
-        raise api.WorkbenchError("请使用不超过 322 MiB 的印前尺机位素材包。")
-    data = bytearray()
+def _validate(info, role, data):
+    # No additional RGB, alpha or mask buffer is needed to cache a valid PNG.
+    decode(info, role, data, validate_only=True)
+
+
+async def _upload(request, stream, mime, limit):
+    if (request.content_type != mime or not request.content_length or request.content_length > limit
+            or request.headers.get("Content-Encoding", "identity").lower() != "identity"):
+        raise api.WorkbenchError(f"请使用不超过 {limit // api.MIB} MiB 的 {mime} 文件。")
+    total = 0
     async for chunk in request.content.iter_chunked(api.MIB):
-        data.extend(chunk)
-        if len(data) > request.content_length:
-            raise api.WorkbenchError("素材包长度异常。")
-    if len(data) != request.content_length:
-        raise api.WorkbenchError("素材包传输不完整。")
-    info = await asyncio.to_thread(api.Client().publish, data)
-    return {"shot": await asyncio.to_thread(api.pin, info["id"], decode)}
+        total += len(chunk)
+        if total > request.content_length:
+            raise api.WorkbenchError("上传文件长度异常。")
+        await asyncio.to_thread(stream.write, chunk)
+    if total != request.content_length:
+        raise api.WorkbenchError("文件传输不完整。")
+
+
+@local("POST", "/local")
+async def local_shot(request):
+    with TemporaryFile() as stream:
+        await _upload(request, stream, "application/zip", storage.MAX_ZIP)
+        # Validate one large render at a time. Each ZIP remains disk-backed.
+        async with _IMPORT_LOCK:
+            return {"shot": await asyncio.to_thread(storage.import_shot, stream, _validate)}
+
+
+@local("POST", "/project/{id}")
+async def save_project(request):
+    target = api.shot_id(request.match_info["id"])
+    with BytesIO() as stream:
+        await _upload(request, stream, "application/json", storage.MAX_PROJECT)
+        await asyncio.to_thread(storage.save_project, target, stream.getvalue())
+    return {"ok": True}
+
+
+@local("GET", "/project/{id}")
+async def read_project(request):
+    data = await asyncio.to_thread(storage.read_project, request.match_info["id"])
+    return web.Response(body=data, content_type="application/json", charset="utf-8")
+
+
+@local("GET", "/library", require_header=True)
+async def library(request):
+    return {"items": await asyncio.to_thread(storage.library)}
+
+
+@local("GET", "/library/{id}", require_header=True)
+async def library_entry(request):
+    data = await asyncio.to_thread(storage.read_library, request.match_info["id"])
+    return web.Response(body=data, content_type="application/octet-stream")
+
+
+@local("GET", "/file/{id}/{role}")
+async def original_file(request):
+    role = request.match_info["role"]
+
+    def read(info, client):
+        if role not in info["files"]:
+            raise api.MissingShot("该机位没有这份素材。")
+        return api.read_file(info, role, client)
+
+    data = await asyncio.to_thread(api.batch, api.shot_id(request.match_info["id"]), read)
+    return web.Response(body=data, content_type="application/json" if role == "scene" else "image/png")
 
 
 @local("GET", "/preview/{id}/{role}")

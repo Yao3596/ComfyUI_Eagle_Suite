@@ -58,7 +58,7 @@ python -m pip install -r requirements.txt
 - **预览确认**：检查生成结果并与参考图对比，确认后继续保存或其他下游节点。
 - **MOSS Layout Design**：摆放参考图与区域框，编辑描述并输出布局 JSON、预览图与控制图。
 - **角色姿势工作台**：编辑骨骼与角色姿态，输出白模、深度图和 OpenPose；可接入混元 3D 生成的网格。
-- **[包装预览台](docs/packaging-studio.md)** 在 ComfyUI 内打开印前尺 3D 工作台，调整镜头并读取同机位产品、遮罩、深度、白模与展台。[下载背景生成工作流](example_workflows/eagle_packaging_background.json)。
+- **[包装工作台](docs/packaging-studio.md)** 在节点内读取本机包装、调整三维盒型与灯光、预览工艺和导出 PNG 帧序列，输出同机位产品、遮罩、深度、白模与展台。[下载背景生成工作流](example_workflows/eagle_packaging_background.json)。
 - **H3 导演台**：集中编排场景、分镜、台词和参考素材，连接原生循环完成逐镜生成、审片与最终合成。
 - **Danbooru 标签搜索**：结合本地词库与语义搜索整理标签，分批补全中文注释并自动入库，使用时可检索和修正。
 - **API 与本地大模型**：通过配置加载器连接 OpenAI 兼容接口或本地模型，用于对话、图像分析、提示词及注释生成。
