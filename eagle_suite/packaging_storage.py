@@ -110,6 +110,24 @@ def _read_regular(path, info):
     return data
 
 
+def designer_source():
+    """Read only the installed, standalone Print Ruler page. No request paths."""
+    base = api._load_options().get("root") or os.environ.get("YQC_ROOT") or "D:/print-ruler"
+    if not isinstance(base, str) or not Path(base).is_absolute():
+        raise api.MissingShot("请选择印前尺 P9 离线页面。")
+    root = Path(base)
+    try:
+        folder = root / "releases"
+        page = folder / "P9.html"
+        if _ordinary(root.lstat(), True) and _ordinary(folder.lstat(), True):
+            data = _read_regular(page, page.lstat())
+            if b'id="packApp"' in data and b"PackProject" in data:
+                return data
+    except FileNotFoundError:
+        pass
+    raise api.MissingShot("未发现印前尺 P9，请选择离线 HTML。")
+
+
 def _entries():
     root = Path(os.environ.get("YQC_PROJECT_DIR") or "D:/print-ruler/我的资料")
     if not root.is_absolute() or not root.is_dir() or not _ordinary(root.lstat(), True):

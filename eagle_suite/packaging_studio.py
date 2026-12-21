@@ -239,6 +239,12 @@ async def read_project(request):
     return web.Response(body=data, content_type="application/json", charset="utf-8")
 
 
+@local("GET", "/designer", require_header=True)
+async def designer(request):
+    data = await asyncio.to_thread(storage.designer_source)
+    return web.Response(body=data, content_type="text/plain", charset="utf-8")
+
+
 @local("GET", "/library", require_header=True)
 async def library(request):
     return {"items": await asyncio.to_thread(storage.library)}

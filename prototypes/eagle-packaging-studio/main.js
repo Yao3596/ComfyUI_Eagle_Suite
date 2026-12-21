@@ -2,8 +2,10 @@ import {baseOptics,optics,cleanLamps,addLamp,lampsPanel,syncDirection,editDirect
 import {outputPlan,outputPixels,outputHTML} from './sizing.js';
 import {assignIDs,restorePhysics,tagPanel,imageData} from './object-tags.js';
 import {createSimulation} from './physics.js';
-import {primitiveNames,primitiveDims,primitiveIcon,topology} from './primitives.js';
-import {parts,center,deform,pickPart} from './submesh.js';
+import {primitiveNames,primitiveDims,primitiveIcon,segmentsFor,MAX_SEGMENTS} from './primitives.js';
+import {parts,center,deform,pickPart,resegment} from './submesh.js';
+import {wrapAngle,panCamera,readPivot,followTransform} from './spatial.js';
+import {slopeClearance} from './slope.js';
 import {handles,startHandle} from './handles.js';
 import {makeMotion,validMotion} from './motion.js';
 import {readModel,prepareModel,releaseModel} from './import3d.js';
@@ -16,14 +18,20 @@ import './collision.js';
 import './artwork.js';
 import {assetIcon} from './assets.js';
 import {makeWorld} from './world.js';
+import {cleanPlate,cleanPlastic,plasticNames} from './transparent.js';
+import {validateCarton} from './clear-carton.js';
 import {icon} from './icons.js';
 import {makeZip} from './pack.js';
+import {designShot,originalView} from './direct.js';
+import {screenColor,paintScreen,screenPNG,screenPanel} from './chroma.js';
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)],clamp=(x,min,max)=>Math.max(min,Math.min(max,x)),round=x=>Math.round(x*10)/10;
 const esc=value=>String(value).replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 const action=(key,text,pic='',cls='')=>`<button data-act="${key}" class="${cls}">${pic?icon(pic):''}${text}</button>`;
 const names={box:'插舌盒',lid:'天地盖',sleeve:'抽屉盒',cylinder:'圆筒罐',bottle:'瓶装',pouch:'自立袋',podium:'圆展台',block:'方展台',arch:'拱形背板',sphere:'圆球',orange:'柑橘',ring:'圆环',...primitiveNames,model:'外部模型',panel:'立牌插片'};
 const dims={box:[90,148,54],lid:[110,70,85],sleeve:[108,80,56],cylinder:[65,102,65],bottle:[55,138,55],pouch:[98,145,50],podium:[300,19,300],block:[115,40,115],arch:[158,208,12],sphere:[50,50,50],orange:[53,48,53],ring:[128,128,23],...primitiveDims,model:[90,140,50],panel:[100,140,3]};
 const passes={stage:'展台效果',product:'产品彩图',mask:'前景遮罩',depth:'深度图',clay:'白模图'};
+const previews={...passes,chroma:'色幕图'};
+const original=originalView(previews);
 const lighting={
   '柔光棚拍':{az:-42,el:54,key:110,fill:50,rim:55,ambient:81,tint:'#fff2e0',background:'#eee0cf'},
   '窗边暖阳':{az:-61,el:30,key:151,fill:28,rim:65,ambient:71,tint:'#ffe2b8',background:'#f4d7ae'},
@@ -60,7 +68,7 @@ function collectModels(){
   const keep=new Set([state,...history.map(x=>x.state),...future.map(x=>x.state)].flatMap(s=>s.objects.map(o=>o.source)));
   for(const key of modelsInMemory)if(!keep.has(key)){releaseModel(key);modelsInMemory.delete(key)}
 }
-const editable=o=>o&&!o.drape&&(Object.hasOwn(primitiveNames,o.shape)||(o.shape==='block'&&!o.image));
+const editable=o=>o&&!o.plate&&!o.drape&&(Object.hasOwn(primitiveNames,o.shape)||(o.shape==='block'&&!o.image));
 const sizeMin=o=>['block','panel','model'].includes(o.shape)?.1:5;
 const isPack=o=>o&&Object.keys(names).slice(0,6).includes(o.shape);
 const modes={object:'物体',point:'点',edge:'边',face:'面'};
@@ -107,7 +115,7 @@ function refreshBound(){
   if(!embedded)return;
   const count=outputState().objects.filter(o=>o.visible&&o.product).length;
   const draft=state.width+'×'+state.height+' · '+count+'件';
-  const dirty=query('publish').classList.contains('pending')||!applied||draft!==applied;
+  const dirty=!original.active&&(query('publish').classList.contains('pending')||!applied||draft!==applied);
   const el=$('#bound');
   el.hidden=false;el.classList.toggle('dirty',dirty);
   el.textContent=(dirty?'草稿 '+draft+'　':'')+(applied?(pinned?'已应用 ':'跟随 ')+applied:'未应用');
@@ -138,7 +146,8 @@ function tree(){
   }).join('');
 }
 function check(){
-  collisions=EagleCollision.pairs(state.objects);
+  const byId=id=>state.objects.find(o=>o.id===id);
+  collisions=EagleCollision.pairs(state.objects).filter(p=>!slopeClearance(byId(p.a),byId(p.b)));
   const lookup=id=>esc(state.objects.find(o=>o.id===id).name);
   $$('.obj').forEach(el=>el.querySelector('.warn').innerHTML=collisions.some(p=>[p.a,p.b].includes(el.dataset.id))?icon('alert'):'');
   $('#warnings').innerHTML=collisions.map(p=>`<button class="bare" data-id="${p.b}">${icon('alert')}${lookup(p.a)} / ${lookup(p.b)} · ${round(p.depth)} mm</button>`).join('')||`<span class="ok">${icon('check')}未发现碰撞</span>`;
@@ -161,7 +170,7 @@ function toolbar(){
   const {yaw,pitch}=state.cam;
   const active=yaw===0&&pitch===0?'正面':yaw===90&&pitch===0?'侧面':yaw===0&&pitch===60?'俯拍':'自由';
   $('#views').innerHTML=['自由','正面','侧面','俯拍'].map(n=>`<button data-view="${n}" class="${active===n?'on':''}">${n}</button>`).join('');
-  $('#hints').textContent=tool==='select'?'拖动物体移动 · 拖动空白环绕 · 右键平移 · 滚轮缩放':tool==='move'?'拖动坐标轴移动 · 拖动空白环绕 · 滚轮缩放':'拖动绿色圆环旋转 · 拖动空白环绕 · 滚轮缩放';
+  $('#hints').textContent=tool==='select'?'拖动物体移动 · 拖动空白环绕 · 右键平移 · 滚轮缩放':tool==='move'?'拖动坐标轴移动 · 拖动空白环绕 · 滚轮缩放':'红 X · 绿 Y · 蓝 Z 旋转 · Alt 拖动环绕';
   const can=editable(current());
   const detail=partMode==='object'?(selection.size>1?'选中 '+selection.size+' 件 · 联动移动':can?'Ctrl 多选 · 拖动轴点改尺寸':'Ctrl 多选 · 基础体可编辑点边面'):'已选 '+chosen.length+' 个'+modes[partMode]+' · Ctrl 多选';
   $('#editbar').innerHTML=`<div class="segments">${list(modes,(k,n)=>`<button data-mode="${k}" class="${k===partMode?'on':''}" ${k!=='object'&&!can?'disabled':''} title="${k!=='object'&&!can?'选中基础体或方展台后可用':n+'模式'}">${n}</button>`)}</div><span class="sm">${detail}</span><div class="grow"></div>${action('all','全选','','bare')}`;
@@ -169,21 +178,61 @@ function toolbar(){
   else if(tool==='size'||tool==='select')$('#hints').textContent='拖轴点改尺寸 · Shift 等比 · 空白环绕 · 右键平移';
   if(tab==='light')$('#hints').textContent=activeLamp()?'拖灯光移动 · XYZ 轴定位 · K 记录关键帧':'拖太阳调整角度 · XYZ 调方向 · K 记录关键帧';
   $('#pixels').textContent=state.width+' × '+state.height;
-  $('#strip').querySelectorAll('button').forEach(b=>b.title='查看'+passes[b.dataset.pass]);
+  $('#strip').querySelectorAll('button').forEach(b=>b.title=b.dataset.pass==='chroma'?'设置绿幕、蓝幕或自定义颜色':'查看'+passes[b.dataset.pass]);
 }
 function field(k){
   if(tab==='cam')return state.cam;
   if(tab==='light')return activeLamp()||state.light;
+  if(current()?.plastic&&['type','light','haze','polish','ink'].includes(k))return current().plastic;
   return current();
 }
 const attrs=(k,min,max,step)=>`data-field="${k}" min="${min}" max="${max}" step="${step}" value="${round(field(k)[k])}"`;
 const range=(n,k,min,max,unit='',step=1)=>`<div class="row"><label>${n}</label><input type="range" aria-label="${n}" ${attrs(k,min,max,step)}><input type="number" aria-label="${n}数值" ${attrs(k,min,max,step)}><small>${unit}</small></div>`;
-const xyz=(fields,d=false,rot=false)=>`<div class="cols">${list(fields,(k,v)=>`<label class="field ${k}"><span>${v}</span><input aria-label="${v}" type="number" ${attrs(k,d?sizeMin(current()):rot?-180:k==='y'?0:-1200,d?1200:rot?180:1200,.1)} ${d&&k==='h'&&!current().h?'disabled title="平面为零厚度，可在点模式抬升顶点"':''}></label>`)}</div>`;
+const xyz=(fields,d=false,rot=false)=>`<div class="cols">${list(fields,(k,v)=>`<label class="field ${k}"><span>${v}</span><input aria-label="${v}" type="number" ${attrs(k,d?sizeMin(current()):rot?-180:k==='y'&&tab!=='cam'?0:-1200,d?1200:rot?180:1200,.1)} ${d&&k==='h'&&!current().h?'disabled title="平面为零厚度，可在点模式抬升顶点"':''}></label>`)}</div>`;
 const line=(n,b)=>`<div class="row"><label>${n}</label>${b}</div>`;
 const picker=(k,items)=>`<select data-field="${k}">${list(items,(v,t)=>`<option value="${v}" ${field(k)[k]===v?'selected':''}>${t}</option>`)}</select>`;
 const segment=(k,items)=>`<div class="segments">${items.map(n=>`<button data-prop="${k}" data-val="${n}" class="${n===field(k)[k]?'on':''}">${n}</button>`).join('')}</div>`;
 const colors=(k,cs)=>`<div class="palette">${cs.map(c=>`<button class="${field(k)[k]===c?'chosen':''}" data-prop="${k}" data-val="${c}" title="${c}" style="background:${c}"></button>`).join('')}<label class="custom" title="自定义颜色"><input type="color" data-field="${k}" value="${field(k)[k]}"></label></div>`;
 const btns=(...btn)=>`<div class="row buttons">${btn.join('')}</div>`;
+const hasGrid=o=>editable(o)&&['cube','block','plane'].includes(o.shape);
+function setSegments(next){
+  change(()=>{resegment(current(),next);chosen=[]});
+}
+function gridPanel(o){
+  const segments=segmentsFor(o.shape,o.segments);
+  const inputs=segments.map((n,i)=>{
+    if(i===1&&o.shape==='plane')return '';
+    const axis='XYZ'[i];
+    return `<label class="field ${axis.toLowerCase()}"><span>${axis}</span><input aria-label="${axis} 分段" type="number" min="1" max="${MAX_SEGMENTS}" step="1" data-segment="${i}" value="${n}"></label>`;
+  }).join('');
+  const preset=o.shape==='plane'?'3 × 3':'3 × 2 × 3';
+  return section('网格分段','<div class="cols">'+inputs+'</div>'+
+    btns(action('gridTemplate',preset),action('singleGrid','单段'))+
+    '<p class="note">切换点、边或面后拖动轴点。减少分段可能丢失局部变形。</p>',
+    '<span class="sm">每轴 1–'+MAX_SEGMENTS+'</span>');
+}
+function substrate(o){
+  const title=o.carton?.kind==='hangShowcase'?'透明外罩':o.carton?.window?'透明片材':'透明基材';
+  const choices=Object.entries(plasticNames).map(([k,n])=>`<option value="${k}" ${k===o.plastic?.type?'selected':''}>${n}</option>`).join('');
+  const options=o.plate||o.carton?.kind==='hangShowcase'||o.carton?.window||Object.keys(o.carton?.panels||{}).length?
+    choices:'<option value="paper">纸板</option>'+choices;
+  const control=line('基材',`<select id="substrate" aria-label="基材">${options}</select>`);
+  if(!o.plastic)return section('材质与颜色',(o.shape==='box'?control:'')+segment('finish',['哑光','缎面','亮膜'])+colors('paper',pal));
+  return section(title,control+colors('paper',pal)+range('透光率','light',0,100,'%')+
+    range('雾度','haze',0,100,'%')+range('边缘抛光','polish',0,100,'%')+range('油墨浓度','ink',0,100,'%')+
+    '<p class="note">透光效果随产品 Alpha 输出。前景遮罩、白模和深度保留实体与孔槽。</p>');
+}
+function switchSubstrate(o,type){
+  if(type==='paper'){
+    delete o.plastic;delete o.carton;return;
+  }
+  if(!Object.hasOwn(plasticNames,type))return;
+  if(!o.plastic){
+    o.carton=validateCarton({kind:'box',thickness:type==='pvc'?.4:.3});
+  }
+  const [light,haze,polish]={acrylic:[96,0,100],pet:[98,1,96],pvc:[92,6,83]}[type];
+  o.plastic={type,light,haze,polish,ink:o.plastic?.ink??100};
+}
 function inspector(){
   $('#tabs').innerHTML=list({object:'属性',cam:'相机',light:'灯光',craft:'工艺',motion:'动画'},(k,n)=>`<button class="${tab===k?'on':''}" data-tab="${k}">${icon(k==='object'?'sliders':k==='craft'?'magic':k==='motion'?'rotate':k)}${n}</button>`);
   const o=current();
@@ -198,13 +247,14 @@ function inspector(){
         (point.length?`<div class="cols">${point.map((n,i)=>`<label class="field ${'xyz'[i]}"><span>${'XYZ'[i]}</span><input data-part="${i}" type="number" step=".1" min="-2400" max="2400" value="${round(n)}"></label>`).join('')}</div>`:'<p class="note">点击模型上的'+modes[partMode]+'，按住 Ctrl 可多选。拖动彩色轴点或输入局部坐标。</p>')+
         btns(action('clearParts','取消选择'),action('resetParts','重置网格')),'<span class="sm">局部 mm</span>');
     }
-    html+=`<section><div class="nameplate"><span>${icon(o.shape)}</span><input data-field="name" maxlength="48" value="${esc(o.name)}" aria-label="对象名称"></div>${o.shape==='panel'?'<span class="note">立牌插片 · 正反面共用贴图</span>':o.shape==='model'?'<span class="note">外部模型 · 材质随模型导入</span>':line(pack?'盒型结构':'摆件类型',picker('shape',shapes))}
+    html+=`<section><div class="nameplate"><span>${icon(o.shape)}</span><input data-field="name" maxlength="48" value="${esc(o.name)}" aria-label="对象名称"></div>${o.plate?'<span class="note">切割板材 · '+o.plate.holes.length+' 个内孔或槽</span>':o.carton?'<span class="note">'+(o.carton.kind==='hangShowcase'?'吊挂展示盒 · 分件纸托与外罩':o.carton.window?'开窗盒 · 独立窗膜':'分面折盒')+'</span>':o.shape==='panel'?'<span class="note">旧版平面 · 请重新导入 .yqc 恢复刀线</span>':o.shape==='model'?'<span class="note">外部模型 · 材质随模型导入</span>':line(pack?'盒型结构':'摆件类型',picker('shape',shapes))}
       ${line('输出标签',picker('product',{true:'产品 · 参与遮罩',false:'摆件 · 仅展台可见'}))}</section>`.replace(/(<option value="(?:true|false)" )/g,m=>m.includes(String(o.product))?m+'selected ':m);
     html+=section(o.vertices?'基础尺寸':'尺寸与结构','<div class="measurements">'+xyz({w:'X',h:'Y',d:'Z'},true)+'</div>'+(['box','lid','sleeve','cylinder'].includes(o.shape)?range('开合度','open',0,100,'%'):''),'<span class="sm">长 · 高 · 深 / mm</span>');
+    if(hasGrid(o))html+=gridPanel(o);
     html+=section('空间变换',xyz(axes)+'<div class="row compact"><label>旋转</label><span class="sm">°</span></div>'+xyz({rx:'X',ry:'Y',rz:'Z'},false,true)+btns(action('center','水平居中','focus'),action('resetObject','重置变换','undo')),'<span class="sm">mm</span>');
-    if(o.shape!=='model')html+=section('材质与颜色',segment('finish',['哑光','缎面','亮膜'])+colors('paper',pal));
-    if(o.shape==='panel'||(o.shape==='block'&&o.image))html+=section('立牌图案',btns(action('image','更换贴图','image')));
-    if(pack)html+=section('包装标签',line('品牌文字',`<input data-field="brand" maxlength="18" value="${esc(o.brand)}">`)+
+    if(o.shape!=='model')html+=substrate(o);
+    if(o.plastic||o.shape==='panel'||(o.shape==='block'&&o.image))html+=section(o.carton?'正面图案':'板材图案',btns(action('image','更换贴图','image'),o.image?action('removeImage','移除','close'):''));
+    if(pack&&!o.carton)html+=section('包装标签',line('品牌文字',`<input data-field="brand" maxlength="18" value="${esc(o.brand)}">`)+
       line('副标题',`<input data-field="subtitle" maxlength="38" value="${esc(o.subtitle)}">`)+
       `<div class="colors">${list({ink:'印刷色',accent:'图案色'},(k,n)=>`<label><input type="color" data-field="${k}" value="${o[k]}">${n}</label>`)}</div>`+
       btns(action('image','正面贴图','image'),o.image?action('removeImage','移除贴图','close'):''));
@@ -213,13 +263,13 @@ function inspector(){
     html=motion.html();
   }else if(tab==='craft'){
     const swatches=[['#535865','#939bab'],['#9d5725','#ffe695'],['#737985','#eefaff'],['#546294','#d9f8ff'],['#9f836a','#fff2d7'],['#f5e0bc','#715036'],['#48cbbd','#ed88ff']];
-    html=!isPack(o)?section('印刷工艺','<p class="note">请选择一个包装盒、罐、瓶或自立袋。基础体和外部模型保留各自的材质。</p>'):
+    html=!isPack(o)&&!o?.plate?section('印刷工艺','<p class="note">请选择一个包装盒、罐、瓶或自立袋。基础体和外部模型保留各自的材质。</p>'):
     section('工艺预览',`<div class="crafts">${list(craftNames,(k,n,i)=>`<button data-prop="craft" data-val="${k}" class="${o.craft===k?'on':''}"><i style="--a:${swatches[i][0]};--b:${swatches[i][1]}"></i>${n}</button>`)}</div>`,`<span class="sm">${esc(names[o.shape])}</span>`)+
     section('作用区域',line('覆盖方式',picker('cover',covers))+range('强度','power',0,100,'%')+
       (o.cover==='mask'?btns(action('maskFile',o.craftMask?'替换遮罩':'载入黑白遮罩','image'),o.craftMask?action('clearMask','移除'):'')+'<p class="note">正面白色生效，黑色保留原材质。</p>':'<p class="note">品牌与油墨区域按图案估算。精确定位可上传黑白遮罩。</p>'))+
     section('检查反光',btns(action('leftLight','左侧光'),action('rightLight','右侧光'),action('aim','近看'))+segment('finish',['哑光','缎面','亮膜'])+'<p class="note">拖动空白处环绕查看反光。工艺随彩图和展台输出，屏幕效果仅供设计预览。</p>');
   }else if(tab==='cam'){
-    html=section('镜头设置',range('水平环绕','yaw',-180,180,'°')+range('俯拍角度','pitch',0,89,'°')+range('镜头焦距','focal',24,110,'mm')+range('画面缩放','zoom',35,200,'%')+range('相机距离','distance',100,4000,'mm'))+
+    html=section('镜头设置',range('水平环绕','yaw',-180,180,'°')+range('俯仰角度','pitch',-180,180,'°')+range('画面翻滚','roll',-180,180,'°')+range('镜头焦距','focal',24,110,'mm')+range('画面缩放','zoom',35,200,'%')+range('相机距离','distance',100,4000,'mm'))+
       section('镜头景深',`<div class="row"><span>视图与展台</span><div class="grow"></div><button class="switch" data-act="dof" aria-pressed="${state.cam.dof}"></button></div>`+
         (state.cam.dof?range('焦平面','focus',10,8000,'mm')+range('光圈 f/','aperture',1,22,'',.1)+btns(action('focusSelected','聚焦所选','focus'))+'<p class="note">光圈数值越小，虚化越强。产品图、白模和控制图保持清晰。</p>':''))+
       section('取景中心',xyz(axes)+btns(action('aim','对焦所选','focus'),action('defaultCam','重置机位','undo')),'<span class="sm">mm</span>')+
@@ -247,7 +297,7 @@ function rangePaint(){
 }
 function syncFields(ignore=null){
   if(tab==='light')syncDirection(state.light);
-  $$('[data-field]').forEach(el=>{if(ignore!==el&&el.type==='number'||el.type==='range')el.value=round(field()[el.dataset.field])});rangePaint();
+  $$('[data-field]').forEach(el=>{if(ignore!==el&&el.type==='number'||el.type==='range')el.value=round(field(el.dataset.field)[el.dataset.field])});rangePaint();
 }
 function redraw(){
   assignIDs(state.objects);
@@ -278,7 +328,7 @@ function renderLive(){
   const c=state.cam;
   $('#zoomVal').textContent=Math.round(c.zoom)+'%';
   $('#cameraName').textContent='透视  ·  '+round(c.focal)+' mm';
-  $('#frameInfo').textContent='环绕 '+round(c.yaw)+'°   俯拍 '+round(c.pitch)+'°';
+  $('#frameInfo').textContent='环绕 '+round(c.yaw)+'°   俯仰 '+round(c.pitch)+'°';
   const coords=world.camera.matrixWorldInverse.elements;
   $('#axes').innerHTML=[0,1,2].sort((a,b)=>coords[a*4+2]-coords[b*4+2]).map(i=>{
     const x=coords[i*4]*27,y=-coords[i*4+1]*27,col=['#e65f58','#41b780','#408cec'][i];
@@ -317,7 +367,7 @@ function refreshStrip(){
   queuePreview();
 }
 function previewAllowed(){
-  return !folded&&stripVisible&&!document.hidden&&!busy&&!simulation&&!lampDrag&&!motion?.isPlaying();
+  return !original.active&&!folded&&stripVisible&&!document.hidden&&!busy&&!simulation&&!lampDrag&&!motion?.isPlaying();
 }
 function queuePreview(){
   clearTimeout(thumbId);
@@ -335,6 +385,9 @@ function queuePreview(){
         const ctx=c.getContext('2d');
         ctx.clearRect(0,0,w,h);ctx.drawImage(canvas,0,0);
       }
+      const screen=$('#strip [data-pass=chroma] canvas');
+      if(screen.width!==w||screen.height!==h){screen.width=w;screen.height=h}
+      paintScreen(screen,$('#strip [data-pass=product] canvas'),state.chroma);
     }finally{renderLive()}
   },320);
 }
@@ -351,15 +404,8 @@ function avoid(){
 }
 function followGroup(){
   if(selection.size<2||!pending)return;
-  const orig=pending.state.objects.find(o=>o.id===selected),now=current();
-  const r=(now.ry-orig.ry)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
-  const dy=Math.max(now.y-orig.y,-Math.min(...pending.state.objects.filter(o=>selection.has(o.id)).map(o=>o.y)));
-  now.y=round(orig.y+dy);
-  for(const o of group()){
-    if(o.id===selected)continue;
-    const base=pending.state.objects.find(a=>a.id===o.id),x=base.x-orig.x,z=base.z-orig.z;
-    Object.assign(o,{x:round(now.x+x*c+z*s),y:round(base.y+dy),z:round(now.z+z*c-x*s),ry:round(base.ry+now.ry-orig.ry)});
-  }
+  const initial=pending.state.objects;
+  followTransform(initial.find(o=>o.id===selected),current(),group(),initial);
 }
 function onLightChange(values,phase){
   if(phase==='start'){
@@ -377,10 +423,18 @@ function onLightChange(values,phase){
 function transform(type,m){
   if(type==='start')begin();
   if(type==='move'&&m){
-    Object.assign(current(),{x:round(m.position.x),y:Math.max(0,round(m.position.y)),z:round(m.position.z),ry:round(m.rotation.y*180/Math.PI)});
+    if(tool==='rotate')readPivot(m,current());
+    else Object.assign(current(),{x:round(m.position.x),y:Math.max(0,round(m.position.y)),z:round(m.position.z)});
     followGroup();update();
   }
-  if(type==='end'){if(safe&&selection.size===1)avoid();commit();update()}
+  if(type==='end'){
+    if(tool==='rotate'){
+      const os=group();
+      const lift=Math.max(0,...os.map(o=>EagleCollision.resolve([o])[0].y-o.y));
+      for(const o of os)o.y+=lift;
+    }else if(safe&&selection.size===1)avoid();
+    commit();update();
+  }
   if(type==='loaded')queuePreview();
   repaint();
 }
@@ -471,7 +525,13 @@ function newObject(type){
 function getXY(e){const r=canvas.getBoundingClientRect();return [(e.clientX-r.x)/r.width,(e.clientY-r.y)/r.height]}
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 canvas.addEventListener('pointerdown',e=>{
-  if(world.gizmo.dragging||world.gizmo.axis||busy)return;
+  if(world.gizmo.dragging||busy)return;
+  // Give explicit navigation gestures priority over TransformControls, even
+  // when its active ring or free-rotation sphere fills the whole viewport.
+  if(e.altKey||e.button!==0){
+    e.stopImmediatePropagation();
+    world.gizmo.axis=null;
+  }else if(world.gizmo.axis)return;
   canvas.setPointerCapture(e.pointerId);
   const hit=e.button===0&&!e.altKey?world.pick(...getXY(e)):null;
   if(partMode!=='object'&&e.button===0&&!e.altKey&&current().visible){
@@ -498,10 +558,10 @@ canvas.addEventListener('pointermove',e=>{
   if(!drag.moved)begin();drag.moved=true;
   const {c,o,mode}=drag,r=c.yaw*Math.PI/180,k=(c.distance||688)*24/c.focal*100/c.zoom/canvas.clientHeight;
   if(mode==='orbit'){
-    state.cam.yaw=round(((c.yaw-dx*.32+540)%360)-180);
-    state.cam.pitch=clamp(round(c.pitch+dy*.24),0,89);
+    state.cam.yaw=round(wrapAngle(c.yaw-dx*.32));
+    state.cam.pitch=round(wrapAngle(c.pitch+dy*.24));
   }else if(mode==='pan'){
-    state.cam.x=round(c.x-Math.cos(r)*dx*k);state.cam.z=round(c.z+Math.sin(r)*dx*k);state.cam.y=round(c.y+dy*k);
+    Object.assign(state.cam,panCamera(world.camera,c,dx*k,dy*k));
   }else{
     current().x=round(o.x+k*(dx*Math.cos(r)+dy*Math.sin(r)));
     current().z=round(o.z+k*(-dx*Math.sin(r)+dy*Math.cos(r)));followGroup();
@@ -518,16 +578,17 @@ canvas.addEventListener('wheel',e=>{e.preventDefault();zoom(-Math.sign(e.deltaY)
 document.addEventListener('input',e=>{
   const el=e.target,k=el.dataset.field;if(!k||el.tagName==='SELECT')return;
   if(el.type==='number'&&(!Number.isFinite(el.valueAsNumber)||el.valueAsNumber<+el.min||el.valueAsNumber>+el.max))return;
-  begin();const target=field();
+  begin();const target=field(k);
   target[k]=['range','number'].includes(el.type)?el.valueAsNumber:el.value;
   if(tab==='light')state.light.preset='';
   if(tab==='object'&&['w','d','h'].includes(k))delete current().drape;
-  if(tab==='object'&&['x','y','z','ry'].includes(k))followGroup();
+  if(tab==='object'&&['x','y','z','rx','ry','rz'].includes(k))followGroup();
   if(k==='name')tree();
   syncFields(el);check();repaint();queuePreview();
 });
 document.addEventListener('change',e=>{
   const el=e.target,k=el.dataset.field;
+  if(el.id==='substrate'){change(()=>switchSubstrate(current(),el.value));return}
   if(el.dataset.lampAxis){change(()=>editDirection(state.light,el));return}
   if(el.id==='activeLight'){lampId=el.value;inspector();toolbar();repaint();return}
   if(el.id==='idColor'){
@@ -549,6 +610,12 @@ document.addEventListener('change',e=>{
     if(n!==state[key])setCustom(key==='width'?n:linked,key==='width'?linked:n);
     return;
   }
+  if(el.dataset.segment!=null){
+    const o=current(),v=el.valueAsNumber;
+    if(!hasGrid(o)||!Number.isInteger(v)||v<1||v>MAX_SEGMENTS)return inspector();
+    const next=segmentsFor(o.shape,o.segments);
+    next[Number(el.dataset.segment)]=v;setSegments(next);return;
+  }
   if(el.dataset.part!=null&&chosen.length){
     const i=+el.dataset.part,v=el.valueAsNumber;
     if(!Number.isFinite(v)||Math.abs(v)>2400)return inspector();
@@ -562,13 +629,13 @@ document.addEventListener('change',e=>{
     change(()=>{
       if(k==='shape'){
         const o=current();delete o.drape;if(o.physics==='cloth')o.physics='collider';if(o.name===names[o.shape])o.name=names[el.value];
-        [o.w,o.h,o.d]=dims[el.value];o.open=0;delete o.vertices;chosen=[];if(!editable({shape:el.value}))partMode='object';
+        [o.w,o.h,o.d]=dims[el.value];o.open=0;delete o.vertices;delete o.segments;chosen=[];if(!editable({shape:el.value}))partMode='object';
       }
       if(k==='physics'&&el.value!=='cloth')delete current().drape;
       field()[k]=k==='product'?el.value==='true':el.value;
     });
   }else{
-    if(el.type==='number')el.value=round(field()[k]);
+    if(el.type==='number')el.value=round(field(k)[k]);
     commit();buttons();toolbar();update();
   }
 });
@@ -598,6 +665,7 @@ function validState(input){
   if(input?.schema!=='eagle.packaging.v1'||!Array.isArray(input.objects)||!input.objects.length||input.objects.length>24)throw Error('请打开本工作台保存的 JSON 工程。');
   const p=sample(1),name=s=>typeof s==='string'?s.slice(0,64):'';
   p.title=name(input.title)||'未命名工程';
+  p.chroma=screenColor(input.chroma);
   const num=(x,a,b,d)=>Number.isFinite(x)?clamp(x,a,b):d;
   const col=(x,d)=>/^#[a-f0-9]{6}$/i.test(String(x))?String(x):d;
   p.width=Math.floor(num(input.width,64,8192,1536));p.height=Math.floor(num(input.height,64,8192,1024));if(p.width*p.height>33554432)throw Error('输出画幅过大');
@@ -607,12 +675,12 @@ function validState(input){
     if(size.width===p.width&&size.height===p.height)p.output=plan;
   }
   for(const [k,v] of Object.entries(p.cam))p.cam[k]=num(input.cam?.[k],-1200,1200,v);
-  for(const [k,a,b] of [['focal',24,110],['pitch',0,89],['zoom',35,200]])p.cam[k]=clamp(p.cam[k],a,b);
+  for(const [k,a,b] of [['focal',24,110],['pitch',-180,180],['zoom',35,200]])p.cam[k]=clamp(p.cam[k],a,b);
   Object.assign(p.cam,optics(input.cam));
   p.views=(Array.isArray(input.views)?input.views:[]).slice(0,6).map(m=>{
     const cam={...p.cam};
     for(const k in cam)cam[k]=num(m.cam?.[k],-1200,1200,cam[k]);
-    cam.zoom=clamp(cam.zoom,35,200);cam.focal=clamp(cam.focal,24,110);cam.pitch=clamp(cam.pitch,0,89);
+    cam.zoom=clamp(cam.zoom,35,200);cam.focal=clamp(cam.focal,24,110);cam.pitch=clamp(cam.pitch,-180,180);
     Object.assign(cam,optics(m.cam));
     const width=Math.floor(num(m.width,64,8192,p.width)),height=Math.floor(num(m.height,64,8192,p.height));
     if(!checkSize(width,height))throw Error('机位画幅超出上限。');
@@ -641,11 +709,15 @@ function validState(input){
     if(Object.hasOwn(covers,raw.cover))o.cover=raw.cover;
     o.power=num(raw.power,0,100,85);
     if(typeof raw.craftMask==='string'&&/^data:image\/png;base64,/.test(raw.craftMask))o.craftMask=raw.craftMask;
-    if(raw.faces){o.faces={};for(const face of ['side','back','top'])if(typeof raw.faces[face]==='string'&&/^data:image\/(png|jpeg|webp);base64,/.test(raw.faces[face]))o.faces[face]=raw.faces[face]}
+    if(raw.plate&&['panel','block'].includes(o.shape))o.plate=cleanPlate(raw.plate);
+    if(raw.carton&&o.shape==='box')o.carton=validateCarton(raw.carton);
+    if(o.plate||o.carton)o.plastic=cleanPlastic(raw.plastic);
+    if(raw.faces){o.faces={};for(const face of ['side','back','top','left','bottom','liner','cover','coverLeft','coverRight','coverTop','coverRear'])if(typeof raw.faces[face]==='string'&&/^data:image\/(png|jpeg|webp);base64,/.test(raw.faces[face]))o.faces[face]=raw.faces[face]}
     if(o.shape==='model'){
       if(typeof raw.source!=='string')throw Error('此机位缺少模型数据，请载入包含模型的原始 Eagle 工程。');
       o.source=raw.source;
     }
+    if(hasGrid(o)&&raw.segments)o.segments=segmentsFor(o.shape,raw.segments);
     if(editable(o)&&raw.vertices){
       if(!Array.isArray(raw.vertices)||raw.vertices.length!==parts(o,'point').length||!raw.vertices.every(v=>Array.isArray(v)&&v.length===3&&v.every(n=>Number.isFinite(n)&&Math.abs(n)<=4800)))throw Error('工程中网格坐标无效。');
       o.vertices=raw.vertices;
@@ -685,15 +757,41 @@ function releasePreview(){if(previewUrl)URL.revokeObjectURL(previewUrl);previewU
 $('#modal').addEventListener('close',releasePreview);
 async function capture(key){
   world.sync(outputState(),tool,selected,grid);await texturesReady();
+  if(key==='chroma'){
+    world.paintPass('product',state.width,state.height);
+    return screenPNG(canvas,state.chroma);
+  }
   world.paintPass(key,state.width,state.height);
   return new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('渲染失败，请降低分辨率')),'image/png'));
 }
+async function keyPreview(){
+  motion.stop();
+  const target=original.active?pinned:'';
+  const product=target?await rpc('file',{id:target,role:'product'}):await capture('product');
+  if(!target)renderLive();
+  releasePreview();previewUrl=URL.createObjectURL(product);
+  const initial=target?original.color:state.chroma;
+  screenPanel(previewUrl,initial,popup,async color=>{
+    if(target){
+      if(target!==pinned||!original.active)throw Error('机位已切换，请重新打开色幕图。');
+      if(color!==screenColor(initial)){
+        busy=true;document.body.inert=true;
+        try{
+          const result=await original.recolor(color,product);
+          await showOriginal(result.id,result.scene,result.stage);
+        }finally{busy=false;document.body.inert=false}
+      }
+    }else if(color!==screenColor(initial))change(()=>state.chroma=color);
+    close();toast('色幕图 · '+color.toUpperCase());
+  },download);
+}
 async function preview(key){
+  if(key==='chroma')return keyPreview();
   releasePreview();previewKey=key;
   world.sync(state,tool,selected,grid);
   const blob=await capture(key);renderLive();
   previewUrl=URL.createObjectURL(blob);
-  popup('输出预览  ·  '+state.width+' × '+state.height,`<div class="segments">${list(passes,(k,n)=>`<button class="${k===key?'on':''}" data-pass="${k}">${n}</button>`)}</div><img src="${previewUrl}" alt="${passes[key]}">`+btns(action('downloadPNG','下载 PNG','download'),action('export','导出全部 ZIP','layers','primary')),true);
+  popup('输出预览  ·  '+state.width+' × '+state.height,`<div class="segments">${list(previews,(k,n)=>`<button class="${k===key?'on':''}" data-pass="${k}">${n}</button>`)}</div><img src="${previewUrl}" alt="${passes[key]}">`+btns(action('downloadPNG','下载 PNG','download'),action('export','导出全部 ZIP','layers','primary')),true);
 }
 let applyingShot;
 function applyToNode(automatic=false){
@@ -713,6 +811,8 @@ function applyToNode(automatic=false){
 }
 async function prepareExecution(){
   if(applyingShot)return applyingShot;
+  if(busy)throw Error('正在处理包装，请稍后运行。');
+  if(original.active)return pinned;
   if(motion?.isPlaying())motion.stop();
   // Importing an original shot or explicitly following the API must keep the
   // original pixels until the user actually edits the 3D scene.
@@ -770,11 +870,13 @@ async function settings(){
 }
 async function boot(){
   if(embedded){
+    query('designer').hidden=false;
     query('publish').innerHTML=icon('send')+'应用到节点';
     query('publish').title='立即固定当前机位 · Ctrl+Enter。视图有修改时，运行工作流会自动同步。';
     connectNode(async id=>{
       if(id===pinned&&id)return;
       restoreTarget=id;
+      if(original.active)original.hide();
       if(!id)pinned='';
       rpc('values',{id}).then(info=>{
         if(restoreTarget===id)showApplied(info[11],info[12],info[13]);
@@ -788,6 +890,8 @@ async function boot(){
           loadProject(project);history=[];future=[];buttons();
         }else{
           const scene=await rpc('file',{id,role:'scene'});
+          if(id!==restoreTarget)return;
+          if(scene.source==='eagle.designer.v1')return showOriginal(id,scene);
           const data=await fromShot(scene,await rpc('file',{id,role:'product'}));
           if(history.length&&pinned==='')return;
           await applyImport(data,true);
@@ -851,8 +955,8 @@ async function latest(role){
   releasePreview();previewUrl=URL.createObjectURL(img);
   popup('印前尺  ·  '+shot.width+' × '+shot.height+'  ·  '+(shot.scene.products?.length||0)+' 件产品',
     `<div class="segments">${list(passes,(k,n)=>shot.files[k]?`<button data-remote="${k}" class="${role===k?'on':''}">${n}</button>`:'')}</div><img src="${previewUrl}" alt="机位预览">`+
-    '<p class="note">'+(shot.scene.eagle?'可恢复场景参数。外部模型和贴图请使用原工程。':'可按设计尺寸重建近似盒型。需要原始色彩、遮罩和深度时，请直接使用原机位。')+'</p>'+
-    btns(action('appendLatest','加入当前场景','add'),action('importLatest','载入三维视图','box','primary'),embedded?action('pinLatest','原机位接入节点','send'):'')+
+    '<p class="note">'+(shot.scene.eagle?'可恢复场景参数。外部模型和贴图请使用原工程。':'保留透明材质与印刷效果，请选「原机位接入节点」。v1 快照仅能近似重建，编辑刀线和透明件请打开「本机工程库」。')+'</p>'+
+    btns(action('appendLatest','加入当前场景','add'),action('importLatest','载入三维视图','box'),embedded?action('library','本机工程库','layers'):'',embedded?action('pinLatest','原机位接入节点','send','primary'):'')+
     (embedded?'':btns(action('originalZip','下载原机位 ZIP','download'))),true);
 }
 async function applyImport(data,replace=false){
@@ -890,7 +994,7 @@ async function applyImport(data,replace=false){
 }
 async function importPanel(){
   const list=embedded||api.mode==='live'?action('library','本机工程库','layers'):'';
-  popup('导入包装',`<p class="note">将文件拖入三维视图也可以添加到当前场景。顶部「打开」用于替换整个 Eagle 工程。</p><div class="import-choices">${action('latestOrMessage','读取印前尺已发布机位','download','on')}${list}${action('chooseFile','从文件添加','folder','primary')}</div>
+  popup('导入包装',`<p class="note">${embedded?(api.ok?'API 已连接 · 请在印前尺发布当前机位。':esc(api.error||'API 未连接。')+' '+action('settings','API 设置','sliders')):''}</p><p class="note">编辑亚克力、PVC 或 PET，优先导入 .yqc 或 .yqcs。也可将工程拖入视图。</p><div class="import-choices">${embedded?action('designer','打开印前尺直连','box'):''}${action('latestOrMessage','读取印前尺已发布机位','download','on')}${list}${action('chooseFile','从文件添加','folder','primary')}</div>
   <label class="import-replace"><input id="replaceScene" type="checkbox">用导入内容替换当前场景（可撤销）</label>
   <p class="note">印前尺　.yqc 产品、.yqcs 场景、机位 ZIP<br>三维模型　自包含 GLB、OBJ<br>工程与贴图　Eagle JSON、PNG、JPG、WebP<br>单张图片作为新盒子的正面贴图。</p>`);
 }
@@ -945,7 +1049,7 @@ const area=$('#canvas-area');
 for(const k of ['dragenter','dragover','dragleave','drop'])document.addEventListener(k,e=>{
   if(!e.dataTransfer?.types.includes('Files'))return;
   e.preventDefault();area.classList.toggle('dragfile',k==='dragenter'||k==='dragover');
-  if(k==='drop')importFiles([...e.dataTransfer.files]);
+  if(k==='drop'&&!original.active)importFiles([...e.dataTransfer.files]);
 });
 function aim(one){
   const a=one?group():state.objects.filter(o=>o.visible);
@@ -989,7 +1093,37 @@ function objectDepth(){
   return clamp(Math.round(c.distance-((o.x-c.x)*Math.sin(a)+(o.z-c.z)*Math.cos(a))*Math.cos(b)-
     (o.y+o.h/2-c.y)*Math.sin(b)),10,8000);
 }
+async function showOriginal(id,scene,stage){
+  pinned=restoreTarget=id;
+  query('publish').classList.remove('pending');
+  const ready=original.show(id,scene,stage);
+  showApplied(scene.width,scene.height,1);
+  $('#status').textContent='已接收原效果 · 可运行工作流';
+  await ready;
+}
+async function designer(){
+  if(!embedded||busy||simulation)return;
+  close();motion.stop();
+  const result=await rpc('designer');
+  if(!result)return;
+  busy=true;document.body.inert=true;
+  $('#status').textContent='正在接收印前尺设计…';
+  try{
+    if(result.mode==='effect'){
+      const {id,scene}=await designShot(result,screenColor(original.active?original.color:state.chroma));
+      await showOriginal(id,scene,result.stage);
+      return;
+    }
+    const data=await fromFile(result.file);
+    await applyImport(data,true);
+    original.hide();resize();
+  }finally{busy=false;document.body.inert=false}
+  await applyToNode();
+}
 const actions={
+  designer,
+  draft:()=>{original.hide();resize();refreshBound();refreshStrip();$('#status').textContent='已保留原效果 · 修改草稿后运行会替换输出'},
+  saveOriginal:()=>original.save(download),
   solo:()=>{
     if(state.outputOnly?.length)return change(()=>delete state.outputOnly);
     const os=group().filter(o=>o.visible);
@@ -1018,6 +1152,8 @@ const actions={
   swap:()=>setCustom(state.height,state.width),
   lockRatio:()=>{formatLock=!formatLock;inspector()},
   clearParts:()=>{chosen=[];toolbar();inspector();repaint()},
+  gridTemplate:()=>setSegments([3,2,3]),
+  singleGrid:()=>setSegments([1,1,1]),
   resetParts:()=>change(()=>{delete current().vertices;chosen=[]}),
   maskFile:()=>$('#maskFile').click(),clearMask:()=>change(()=>delete current().craftMask),
   leftLight:()=>change(()=>Object.assign(state.light,{az:state.cam.yaw-53,el:33,preset:''})),
@@ -1062,14 +1198,16 @@ const actions={
   export:()=>send(false),
   publish:()=>embedded?applyToNode():api.canPublish?popup('发布到测试工作台',`<p>将 ${state.width} × ${state.height} 的产品、遮罩、深度、白模和展台发布到独立端口 ${api.port}。测试服务仅保留最后一次发布。</p>${collisions.length?'<p class="warn">当前场景有碰撞，请确认构图。</p>':''}`+btns(action('close','取消'),action('confirmPublish','确认发布','send','primary'))):send(false),
   confirmPublish:()=>send(true),
-  help:()=>popup('操作说明',helpKeys()+'<p>左键拖动物体，拖动空白处环绕。滚轮调整缩放，右键或 Shift 拖动平移。选择移动工具后拖动 Y 轴可调高度。</p><p>V 选择　W 移动　R 旋转　T 尺寸　1–4 物体/点/边/面　Ctrl 单击多选　Shift 等比调整　Alt 居中缩放　F 适配　G 网格　L 标签　M 最大化　Ctrl+D 复制　Ctrl+Z 撤销</p><p>圆柱和球使用圆形足迹，盒子和拱门使用旋转矩形。碰撞与落地按包围体估算，曲面、开盖和异形边缘可能有偏差。</p><p>产品参与所有输出，摆件只进入展台。保存 JSON 工程可保留图片和参数。修改后运行工作流会自动同步视图，也可点「应用到节点」立即固定机位。动画在动画面板导出独立 ZIP。</p>'),
+  help:()=>popup('操作说明',helpKeys()+'<p>左键拖动物体，拖动空白处或按 Alt 拖动可连续翻转视角。R 显示 X 红、Y 绿、Z 蓝旋转环。滚轮调整缩放，右键或 Shift 拖动平移。选择移动工具后拖动 Y 轴可调高度。</p><p>V 选择　W 移动　R 旋转　T 尺寸　1–4 物体/点/边/面　Ctrl 单击多选　Shift 等比调整　Alt 居中缩放　F 适配　G 网格　L 标签　M 最大化　Ctrl+D 复制　Ctrl+Z 撤销</p><p>圆柱和球使用圆形足迹，盒子和拱门使用旋转矩形。碰撞与落地按包围体估算，曲面、开盖和异形边缘可能有偏差。</p><p>产品参与所有输出，摆件只进入展台。保存 JSON 工程可保留图片和参数。修改后运行工作流会自动同步视图，也可点「应用到节点」立即固定机位。动画在动画面板导出独立 ZIP。</p>'),
 };
 document.addEventListener('click',async e=>{
   const b=e.target.closest('button,[data-id]');
   if(!b||busy)return;
   const d=b.dataset;
   try{
-    if(d.act)await actions[d.act]?.();
+    if(d.original==='chroma')await keyPreview();
+    else if(d.original)await original.display(d.original);
+    else if(d.act)await actions[d.act]?.();
     else if(d.addLight){if((state.light.extras||[]).length>=6)return toast('最多可添加 6 盏辅助灯');change(()=>lampId=addLamp(state,current(),d.addLight))}
     else if(d.align)setPlan({multiple:+d.align});
     else if(d.bookmark!==undefined)change(()=>{const m=state.views[+d.bookmark];state.cam={...m.cam};state.width=m.width;state.height=m.height;delete state.output});
@@ -1083,7 +1221,7 @@ document.addEventListener('click',async e=>{
     else if(d.sample!==undefined)loadProject(sample(+d.sample));
     else if(d.light)change(()=>Object.assign(state.light,lighting[d.light],{preset:d.light}));
     else if(d.tool){if(partMode!=='object'||tab!=='object')chooseMode('object');tool=d.tool;toolbar();repaint()}
-    else if(d.view)change(()=>Object.assign(state.cam,{yaw:d.view==='侧面'?90:0,pitch:d.view==='俯拍'?60:d.view==='自由'?14:0}));
+    else if(d.view)change(()=>Object.assign(state.cam,{roll:0,yaw:d.view==='侧面'?90:0,pitch:d.view==='俯拍'?60:d.view==='自由'?14:0}));
     else if(d.tab)switchTab(d.tab);
     else if(d.prop)change(()=>field()[d.prop]=d.val);
     else if(d.pass)await preview(d.pass);
@@ -1094,7 +1232,7 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('keydown',e=>{
   if(simulation&&e.key==='Escape'){e.preventDefault();simulation.cancel();return}
-  if(e.defaultPrevented||e.isComposing||e.altKey||e.target.isContentEditable||busy||$('#modal').open)return;
+  if(original.active||e.defaultPrevented||e.isComposing||e.altKey||e.target.isContentEditable||busy||$('#modal').open)return;
   if(e.target.matches('input:not([type=range]),select,textarea')||e.target.closest('[data-splitter]'))return;
   const k=e.key.toLowerCase(),cmd=e.ctrlKey||e.metaKey;
   if(e.repeat||lampDrag||drag||handleDrag||world.gizmo.dragging)return;
@@ -1118,7 +1256,7 @@ for(const [key,label] of Object.entries({customSize:'U',help:'?',output:'O',left
   const el=query(key);el.title=(el.title||el.textContent)+' · '+label;
 }
 $$('[data-icon]').forEach(el=>el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)));
-$('#strip').innerHTML=list(passes,(k,n)=>`<button data-pass="${k}"><canvas></canvas><span>${n}</span></button>`);
+$('#strip').innerHTML=list(previews,(k,n)=>`<button data-pass="${k}"><canvas></canvas><span>${n}</span></button>`);
 $('#status').textContent='本地工程 · 未发布';
 try{
   world=makeWorld(canvas,transform,onLightChange);

@@ -13,6 +13,7 @@
   <button class="icon" data-act="redo" title="重做 Ctrl+Y" data-icon="redo"></button>
   <span class="vline"></span>
   <button data-act="settings" title="设置本机端口、API Key 并测试连接" data-icon="sliders">API 设置</button>
+  <button data-act="designer" hidden title="在此节点打开印前尺，直接发送当前设计" data-icon="box">印前尺直连</button>
   <button data-act="readLocal" class="on" title="从印前尺读取已发布的产品与机位" data-icon="layers">读取本机包装</button>
   <button data-act="load" title="打开 Eagle 工程" data-icon="folder">打开</button>
   <button data-act="save" title="保存可编辑工程 Ctrl+S" data-icon="save">保存</button>
@@ -75,6 +76,16 @@
   </article>
   <aside class="right"><div class="tabs" id="tabs"></div><div id="inspector"></div></aside>
 </main>
+<div id="original" hidden>
+  <div class="row"><h2>印前尺 · 原效果</h2><span id="originalInfo" class="sm"></span><div class="grow"></div>
+    <button data-act="draft">返回三维草稿</button>
+    <button data-act="designer" class="primary">继续设计</button>
+  </div>
+  <img id="originalImage" alt="印前尺直传图像">
+  <div class="row"><div id="originalPasses" class="segments"></div><div class="grow"></div>
+    <button data-act="saveOriginal" data-icon="download">下载 PNG</button>
+  </div>
+</div>
 <footer>
   <button class="bare" data-act="api" id="api"><i class="dot"></i><span>API 检测中</span><i data-icon="down"></i></button>
   <span class="vline"></span><span id="status"></span><div class="grow"></div>

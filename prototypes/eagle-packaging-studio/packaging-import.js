@@ -1,3 +1,5 @@
+import {standObjects,isStand} from './stand-import.js';
+import {clearCarton,isClearCarton} from './clear-carton.js';
 import {Matrix4, Vector3, Euler, MathUtils} from '../eagle-pose-studio/vendor/three.module.js';
 
 const MB=1024*1024, rad=MathUtils.degToRad, deg=MathUtils.radToDeg;
@@ -112,8 +114,15 @@ export async function fromShot(scene,productBlob) {
   const products=scene?.products;
   valid(scene?.schema==='yqc.scene.v1'&&Array.isArray(products)&&products.length&&products.length<=24,'请选择 P9 的 scene.json 或 ComfyUI 素材包。');
   const scale=Math.min(...products.map(p=>p.scale>0&&Number.isFinite(p.scale)?p.scale:1));
-  const objects=products.map((p,i)=>{
+  const objects=await Promise.all(products.map(async(p,i)=>{
     const o=item(p.type,p.design||{},p.stock,p.finish,i);
+    const stub={id:p.type,stock:p.stock,params:{thickness:p.design?.thickness},clearCarton:{inside:'none'}};
+    if(isStand(stub)){
+      // v1 never includes the dieline. Don't pass a guessed cut to the workflow.
+      Object.assign(o,{name:'透明板 · 机位占位',shape:'panel',d:number(p.design.thickness,3),
+        paper:'#eef8ff',plastic:{type:'acrylic',light:96,haze:1,polish:96,ink:100},
+        plate:{outer:[[0,0],[1,0],[1,1],[0,1]],holes:[]},image:'',faces:{}});
+    }else if(isClearCarton(stub))await clearCarton(stub,o,async()=>'');
     [o.rx,o.ry,o.rz]=array(p.rotation,3)?p.rotation:[0,0,0];
     const [x,y,z]=array(p.position,3)?p.position:[0,0,0];
     const offset=new Vector3(0,o.h/2,0).applyEuler(new Euler(rad(o.rx),rad(o.ry),rad(o.rz),'YXZ'));
@@ -121,9 +130,9 @@ export async function fromShot(scene,productBlob) {
     o.y=Math.max(0,y/(p.scale>0?p.scale:scale)-offset.y);
     o.open=100*(1-number(p.fold,1));
     return o;
-  });
+  }));
   const c=scene.camera, first=products[0], o=objects[0];
-  const n=objects.length===1&&['box','lid','sleeve'].includes(o.shape)&&!o.open&&array(first.position,3)&&first.scale>0
+  const n=objects.length===1&&!o.plastic&&['box','lid','sleeve'].includes(o.shape)&&!o.open&&array(first.position,3)&&first.scale>0
     ? await recoverPanels(o,first,c,productBlob) : 0;
   let cam;
   if(array(c?.position,3)&&array(c.target,3)){
@@ -132,7 +141,7 @@ export async function fromShot(scene,productBlob) {
     cam={x,y,z,yaw:deg(Math.atan2(eye.x,eye.z)),pitch:deg(Math.atan2(eye.y,Math.hypot(eye.x,eye.z))),
       focal:number(c.focalLength,56),zoom:68800*number(c.zoom,1)*scale/Math.max(1,eye.length())};
   }
-  const note=n?'已按设计尺寸重建。可见面由快照反投影近似，带原光影，其余面保留纸色。':'已按设计尺寸重建。快照缺少独立贴图，暂用原纸色。';
+  const note=objects.some(o=>o.plastic)?'v1 机位不含原始刀线和材质，透明件仅作尺寸占位。原效果请选「原机位接入节点」，编辑请导入 .yqc 或 .yqcs。':n?'已按设计尺寸重建。可见面由快照反投影近似，带原光影，其余面保留纸色。':'已按设计尺寸重建。快照缺少独立贴图，暂用原纸色。';
   return {objects,cam,note};
 }
 
@@ -145,7 +154,7 @@ async function manifest(file,magic,limit){
   valid(magic.includes(header.getUint32(0))&&length>0&&length<=limit&&8+length<=file.size);
   return [json(await file.slice(8,8+length).arrayBuffer()),8+length];
 }
-async function readDesign(file,i,splitStand=false) {
+async function readDesign(file,i) {
   const [{state:s,images},start]=await manifest(file,[0x59514331,0x59514332],12*MB);
   valid(s?.params&&typeof s.id==='string'&&Array.isArray(images)&&images.length<=32);
   const p=s.params,o=item(s.id,{length:p.l,width:p.w,height:p.h},s.stock,s.finish,i,s.surface?.color);
@@ -211,41 +220,26 @@ async function readDesign(file,i,splitStand=false) {
     }
     ctx.restore();
   }
-  try {
-    if(splitStand&&s.id==='stand'){
-      const root=p.detail||{}, yaw=number(root.baseYaw),a=rad(yaw);
-      const thickness=number(root.baseT,4), objects=[];
-      const inserts=[{...root,width:p.l,height:p.h,thickness:p.thickness,id:'front'},
-        ...(Array.isArray(root.inserts)?root.inserts.slice(0,5):[])];
-      for(const [index,piece] of [...inserts,{id:'base'}].entries()){
-        const id=piece.id,base=id==='base';
-        valid(index===0||base||/^insert[1-5]$/.test(id));
-        const w=base?number(root.baseW,108):piece.width;
-        const h=base?(root.baseShape==='circle'?w:number(root.baseD,48)):piece.height;
-        const d=base?thickness:number(piece.thickness,3);
-        valid([w,h,d].every(n=>Number.isFinite(n)&&n>0&&n<=3000));
-        const tint=base?root.baseTint:piece.tint;
-        const paper=color(tint)?tint:'#f3f6fb';
-        const art=s.faces?.[id], layers=active.filter(l=>l.scope===id&&['text','print'].includes(l.type));
-        const tab=base||piece.legs===0?0:Math.min(30,Math.max(0,number(piece.tabLength,thickness)));
-        const k=1280/Math.max(w,h+tab);
-        const full=canvas(w*k,(h+tab)*k,!art&&!layers.length?paper:null);
-        const rect=[id,[id],w,h+tab,0,0];
-        await draw(full,art,rect);
-        for(const l of layers)await draw(full,l,rect);
-        // Trim the tab from the print. Assembly uses a flat, uncut deck.
-        const face=canvas(w*k,h*k);
-        face.drawImage(full.canvas,0,0);
-        const image=face.canvas.toDataURL();
-        const x=number(piece.slotX)+number(piece.x), z=number(piece.slotZ)+number(piece.z);
-        const label=root.layerNames?.[id]||(base?'底座':index?'插板 '+index:'主板');
-        objects.push({shape:base?'block':'panel',name:'立牌 · '+label,product:true,
-          w,h:base?d:h,d:base?h:d,paper,image,brand:'',subtitle:'',finish:'亮膜',
-          x:x*Math.cos(a)+z*Math.sin(a),y:base?0:Math.max(0,thickness+number(piece.y)),
-          z:z*Math.cos(a)-x*Math.sin(a),rx:0,ry:yaw+number(piece.yaw),rz:0});
-      }
-      return objects;
+  // Separate printed ink from the carrier. Never fill clear pixels with paper.
+  async function paint(id,w,h,back=false,fill=null){
+    const sheetID=s.id==='hangShowcase'?(id.startsWith('cover')?'@B':'@A'):null;
+    const art=back?null:s.faces?.[id]||(sheetID&&s.faces?.[sheetID])||s.whole;
+    const list=layers.filter(l=>l&&l.visible!==false&&(l.side==='back')===back&&
+      ['print','text'].includes(l.type)&&[id,'all','*','whole',...(sheetID?[sheetID]:[])].includes(l.scope));
+    if(!art&&!list.length)return '';
+    const k=1280/Math.max(w,h),ctx=canvas(w*k,h*k,fill),rect=[id,[id],w,h,0,0];
+    await draw(ctx,art,rect);
+    for(const l of list)await draw(ctx,l,rect);
+    const saturation=s.partMaterials?.[id]?.clearCarton?.saturation??s.clearCarton?.saturation;
+    if(Number.isFinite(saturation)&&saturation!==100&&'filter' in ctx){
+      ctx.globalCompositeOperation='copy';ctx.filter='saturate('+Math.max(0,Math.min(300,saturation))+'%)';
+      ctx.drawImage(ctx.canvas,0,0);
     }
+    return ctx.canvas.toDataURL();
+  }
+  try {
+    if(isStand(s))return await standObjects(s,paint);
+    if(isClearCarton(s))return await clearCarton(s,o,paint);
     for(const panel of panels){
       const [face,keys,a,b]=panel, k=1280/Math.max(a,b);
       const base=keys.map(id=>s.faces?.[id]).find(Boolean);
@@ -285,19 +279,28 @@ async function readDesign(file,i,splitStand=false) {
 async function readShowroom(file){
   const [meta,start]=await manifest(file,[0x59515331],65528);
   valid(Array.isArray(meta.items)&&meta.items.length&&meta.items.length<=12);
-  const objects=[];let offset=start;
+  const groups=[];let offset=start,count=0;
   for(const {size} of meta.items){
     valid(Number.isSafeInteger(size)&&size>0&&offset+size<=file.size);
-    objects.push(await readDesign(file.slice(offset,offset+size),objects.length));
-    offset+=size;
+    const group=[await readDesign(file.slice(offset,offset+size),groups.length)].flat();
+    count+=group.length;valid(count<=24,'场景拆分后超过 24 件，请分次载入。');
+    groups.push(group);offset+=size;
   }
-  const scale=Math.min(...objects.map((o,i)=>2.62*number(meta.items[i].params?.scale,100)/Math.max(o.w,o.d,o.h)));
+  const scale=Math.min(...groups.map((g,i)=>2.62*number(meta.items[i].params?.scale,100)/
+    Math.max(...g.flatMap(o=>[o.w,o.d,o.h+number(o.y)]))));
   valid(scale>0);
-  objects.forEach((o,i)=>{
-    const p=meta.items[i].params||{};
-    Object.assign(o,{x:number(p.x)/scale,y:number(p.y)/scale,z:number(p.z)/scale,
-      rx:number(p.pitch),ry:number(p.yaw),rz:0,open:100-number(p.fold,100)});
+  groups.forEach((group,i)=>{
+    const p=meta.items[i].params||{},rot=new Euler(rad(number(p.pitch)),rad(number(p.yaw)),0,'YXZ');
+    const parent=new Matrix4().makeRotationFromEuler(rot);
+    for(const o of group){
+      const pos=new Vector3(number(o.x),number(o.y),number(o.z)).applyEuler(rot);
+      const local=new Matrix4().makeRotationY(rad(number(o.ry)));
+      const r=new Euler().setFromRotationMatrix(parent.clone().multiply(local),'YXZ');
+      Object.assign(o,{x:number(p.x)/scale+pos.x,y:number(p.y)/scale+pos.y,z:number(p.z)/scale+pos.z,
+        rx:deg(r.x),ry:deg(r.y),rz:deg(r.z),open:100-number(p.fold,100)});
+    }
   });
+  const objects=groups.flat();
   const v=meta.director?.view||{}, pitch=number(v.angle,number(meta.setup?.angle,8));
   const cam={yaw:number(v.yaw),pitch,focal:number(v.focal,56),x:number(v.x)/scale,z:0,
     y:(123*Math.cos(rad(pitch))+18*Math.sin(rad(pitch))+number(v.y))/scale,
@@ -358,9 +361,9 @@ export async function fromFile(file) {
   const ext=file.name.split('.').pop().toLowerCase();
   if(ext==='zip')return readPackage(file);
   valid(ext==='yqc'||ext==='yqcs','请选择 .yqc、.yqcs 或 ComfyUI 素材包 ZIP。');
-  const result=ext==='yqc'?{objects:[await readDesign(file,0,true)].flat()}:await readShowroom(file);
-  if(result.objects.some(o=>o.shape==='panel')){
-    result.note='立牌已按原尺寸和位置拆为独立插板与底座。各片采用平面近似，未恢复异形刀线、插脚及开槽。';
+  const result=ext==='yqc'?{objects:[await readDesign(file,0)].flat()}:await readShowroom(file);
+  if(result.objects.some(o=>o.plastic)){
+    result.note='已按工程读取透明件。属性可调透光、雾度与抛光。整版贴图、折片和反光为近似预览。';
     return result;
   }
   result.note='已读取设计尺寸与独立贴图。盒型和整版贴图按近似结构显示，未嵌入的素材使用纸色。';

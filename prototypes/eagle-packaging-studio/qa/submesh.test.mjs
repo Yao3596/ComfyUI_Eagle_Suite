@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import * as T from '../../eagle-pose-studio/vendor/three.module.js';
 import {primitiveDims} from '../primitives.js';
-import {geometry, parts, center, deform, overlay, pickPart} from '../submesh.js';
+import {geometry, parts, center, deform, overlay, pickPart, resegment, planeSampler} from '../submesh.js';
 
 const shape = (shape,[w,h,d]=primitiveDims[shape]) => ({shape,w,h,d});
 const cube = shape('cube',[80,90,60]);
@@ -67,4 +67,48 @@ test('projected picking handles model transforms, perspective, silhouettes and o
   assert.equal(pick('face',[0,45,30],320,0),null);
   assert.equal(scene(shape('cyl')).pick('face',[0,110,0]),25);
   assert.equal(scene(shape('disc')).pick('face',[0,0,0]),0);
+});
+
+test('cut cells, edges and points can each be picked and moved in isolation', () => {
+  const o={...cube,w:90,segments:[3,2,3]};
+  assert.deepEqual(['point','edge','face'].map(mode=>parts(o,mode).length),[44,84,42]);
+  assert.equal(parts(cube,'point').length,8);
+  assert.equal(geometry(o).userData.faceMap.length,84);
+  const {pick}=scene(o);
+  for(const [mode,p,count] of [['point',[15,45,30],1],['edge',[0,45,30],2],['face',[0,67.5,30],4]]){
+    const id=pick(mode,p);
+    assert.notEqual(id,null);
+    assert.ok(center(o,mode,[id]).every((v,i)=>Math.abs(v-p[i])<1e-9));
+    const vertices=deform(o,mode,[id],[0,0,6]);
+    assert.equal(vertices.filter(v=>v[2]>.5).length,count);
+    assert.ok(center({...o,vertices},mode,[id]).every((v,i)=>Math.abs(v-[p[0],p[1],36][i])<1e-9));
+  }
+});
+test('refining and coarsening a block preserves edited corners and interpolates new points', () => {
+  const o={...cube,shape:'block'};
+  const original=deform(o,'point',[6],[8,36,12]);
+  o.vertices=original;
+  assert.ok(resegment(o,[2,2,2]));
+  assert.equal(o.vertices.length,26);
+  assert.deepEqual(o.vertices.slice(0,8),original);
+  assert.ok(o.vertices.some(([x,y,z])=>Math.abs(x-.025)<1e-9&&Math.abs(y-1.1)<1e-9&&Math.abs(z-.05)<1e-9));
+  assert.ok(resegment(o,[1,1,1]));
+  assert.deepEqual(o.vertices,original);
+  assert.equal(resegment(o,[1,1,1]),false);
+});
+test('segmented planes keep local mm offsets for resampling and cloth', () => {
+  const o=shape('plane');
+  assert.ok(resegment(o,[2,12,2]));
+  assert.deepEqual(o.segments,[2,1,2]);
+  assert.equal(o.vertices,undefined);
+  assert.deepEqual(['point','edge','face'].map(mode=>parts(o,mode).length),[9,12,4]);
+  const middle=parts(o,'point').findIndex(([i])=>center(o,'point',[i]).every(v=>v===0));
+  o.vertices=deform(o,'point',[middle],[0,40,0]);
+  const sample=planeSampler(o);
+  assert.deepEqual(sample(0,0),[-.5,0,-.5]);
+  assert.deepEqual(sample(.25,.75),[-.25,10,.25]);
+  assert.deepEqual(sample(.5,.5),[0,40,0]);
+  assert.ok(resegment(o,[4,1,4]));
+  assert.ok(o.vertices.some(([x,y,z])=>x===-.25&&y===10&&z===.25));
+  assert.ok(o.vertices.some(([x,y,z])=>x===0&&y===40&&z===0));
 });

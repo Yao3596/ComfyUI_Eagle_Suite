@@ -4,6 +4,7 @@ import { createApp, h, ref, onMounted, onBeforeUnmount } from "../lib/vue.esm-br
 import { installHiddenWidgetInputCleanup } from "./hidden_widget_inputs.js";
 import "./eagle_vue_theme.js";
 import { openConnection, layoutPreference } from "../packaging/connection.js";
+import { openDesigner, disposeDesigner } from "../packaging/designer.js";
 import { connectChannels, migratePackaging } from "../packaging/graph.js";
 
 const ROOT = "/eagle_packaging";
@@ -43,7 +44,7 @@ function panel(node){
   const current=()=>widget()?.value||"";
   const frame=ref(null),error=ref(""),zoom=ref(1);
   let port,disposed=false,observer,applying=false,html;
-  let preparation, cancelPreparation;
+  let preparation, cancelPreparation, designerLoaded=false;
   function prepareExecution(){
     if(preparation)return preparation;
     if(disposed||!port)return Promise.resolve();
@@ -91,20 +92,31 @@ function panel(node){
   async function dispatch({op,id,role,zip,project,layout}){
     if(op==="layout")return {layout:layoutPreference(layout),channels:node.type==="EaglePackagingWorkbench"};
     if(op==="settings")return openConnection(request);
+    if(op==="designer"){
+      let source="";
+      if(!designerLoaded){
+        try{source=await (await request("/designer",null,true)).text()}
+        catch{ /* A missing local installation can be selected manually. */ }
+      }
+      if(disposed)return null;
+      designerLoaded=true;
+      return openDesigner(node,source);
+    }
     if(op==="channels")return connectChannels(node,window.LiteGraph,app.canvas);
     if(op==="status")return request("/status");
     if(op==="values"&&(id===""||valid(id)))return request("/values?id="+id);
     if(op==="connect")return request("/connect",new Blob([]));
     if(op==="follow")return pin("");
     if(op==="library")return request("/library");
-    if(op==="apply"){
-      if(applying||!(zip instanceof Blob)||zip.size>322*1024**2||!(project instanceof Blob)||project.size>48*1024**2)
+    if(op==="apply"||op==="effect"){
+      if(applying||!(zip instanceof Blob)||zip.size>322*1024**2||
+        (op==="apply"&&(!(project instanceof Blob)||project.size>48*1024**2)))
         throw Error("工程或机位素材超过限制，或已有应用正在执行。");
       applying=true;
       try {
         const {shot}=await request("/local",zip);
         if(!valid(shot.id))throw Error("服务未返回有效机位。");
-        await request("/project?id="+shot.id,project);
+        if(op==="apply")await request("/project?id="+shot.id,project);
         return pin(shot.id);
       }finally{applying=false}
     }
@@ -144,6 +156,7 @@ function panel(node){
   });
   onBeforeUnmount(()=>{
     disposed=true;cancelPreparation?.();observer?.disconnect();port?.close();
+    disposeDesigner(node);
     window.removeEventListener("message",receive);
   });
   const view=()=>h("div",{class:"eagle-pack-node-root",style:"width:100%;height:100%;overflow:hidden;background:#101219;border-radius:8px;position:relative;"},

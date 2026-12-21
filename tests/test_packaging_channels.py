@@ -33,9 +33,9 @@ def test_contract_and_inherited_cache_key(monkeypatch):
     assert split.INPUT_TYPES()["required"]["package"][0] == workbench.RETURN_TYPES[0]
     assert split.RETURN_NAMES[:11] == old.RETURN_NAMES
     assert split.RETURN_TYPES[:11] == old.RETURN_TYPES
-    assert len(split.RETURN_TYPES) == len(split.RETURN_NAMES) == len(split.OUTPUT_TOOLTIPS) == 30
-    assert split.RETURN_NAMES[26:] == ("物体分区图", "颜色对照 JSON", "颜色提示词", "含分区图")
-    assert split.RETURN_TYPES[26:] == ("IMAGE", "STRING", "STRING", "BOOLEAN")
+    assert len(split.RETURN_TYPES) == len(split.RETURN_NAMES) == len(split.OUTPUT_TOOLTIPS) == 31
+    assert split.RETURN_NAMES[26:] == ("物体分区图", "颜色对照 JSON", "颜色提示词", "含分区图", "色幕图")
+    assert split.RETURN_TYPES[26:] == ("IMAGE", "STRING", "STRING", "BOOLEAN", "IMAGE")
     monkeypatch.setattr(api, "Client", lambda: type("Local", (), {"health": lambda self: SHOT})())
     assert workbench.IS_CHANGED() == SHOT
     assert workbench.IS_CHANGED("9" * 32) == "9" * 32
@@ -95,6 +95,33 @@ def test_missing_optional_parameters_and_vertical_eagle_camera(monkeypatch):
     assert sparse[13:23] == (0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
 
+@pytest.mark.parametrize("fields, color", [
+    ({}, (0, 255, 0)),
+    ({"chroma": "#0000FF"}, (0, 0, 255)),
+    ({"eagle": {"chroma": "#fa395E"}}, (250, 57, 94)),
+    ({"chroma": "#000000", "eagle": {"chroma": "#ffffff"}}, (0, 0, 0)),
+    ({"chroma": ["invalid"], "eagle": {"chroma": "#123abc"}}, (18, 58, 188)),
+    ({"chroma": "#ff00ff80", "eagle": "invalid"}, (0, 255, 0)),
+    ({"chroma": "#ff", "eagle": {"chroma": 0}}, (0, 255, 0)),
+])
+def test_chroma_preserves_straight_alpha_and_ignores_mask_and_external_background(monkeypatch, fields, color):
+    bundle = read_bundle(monkeypatch, camera={"type": "perspective"}, **fields)
+    product, mask, _, alpha = bundle[:4]
+    mask.fill_(1)
+    alpha[0, 0] = torch.tensor([0.0, 0.5, 1.0])
+    original = product.clone()
+    chroma = split.unpack(bundle)[30]
+    assert chroma.shape == product.shape == (1, 2, 3, 3)
+    assert chroma.dtype == product.dtype
+    assert chroma.device == product.device
+    rgb = torch.tensor(color) / 255
+    torch.testing.assert_close(chroma[0, 0, 0], rgb)
+    torch.testing.assert_close(chroma[0, 0, 1], (rgb + original[0, 0, 1]) / 2)
+    torch.testing.assert_close(chroma[0, 0, 2], original[0, 0, 2])
+    assert torch.equal(product, original)
+    assert mask.eq(1).all()
+
+
 def map_url(mode="RGB", size=(3, 2)):
     image = Image.new(mode, size, "black")
     image.putpixel((0, 0), Image.new(mode, (1, 1), "#c0503a").getpixel((0, 0)))
@@ -118,7 +145,7 @@ def test_object_map_uses_same_shot_and_visible_objects(monkeypatch, mode):
         return json.dumps({"idMap": map_url(mode)}).encode()
 
     monkeypatch.setattr(channels.storage, "read_project", read_project)
-    image, legend, prompt, present = split.unpack(bundle)[26:]
+    image, legend, prompt, present = split.unpack(bundle)[26:30]
     assert calls == [SHOT] and present is True
     assert image.shape == (1, 2, 3, 3) and image.dtype == torch.float32
     assert torch.equal((image[0, 0] * 255).round().int(),
@@ -129,7 +156,7 @@ def test_object_map_uses_same_shot_and_visible_objects(monkeypatch, mode):
 
 
 def check_fallback(bundle):
-    image, legend, prompt, present = split.unpack(bundle)[26:]
+    image, legend, prompt, present = split.unpack(bundle)[26:30]
     assert present is False
     assert image.shape == (1, 2, 3, 3)
     assert all(torch.equal(image[..., i], bundle[1]) for i in range(3))
@@ -181,7 +208,7 @@ def test_display_values_match_execution_without_reading_images(monkeypatch, targ
     monkeypatch.setattr(channels.storage, "read_project", lambda _: json.dumps({"idMap": map_url()}).encode())
     result = split.execute(bundle)
     outputs = result["result"]
-    assert isinstance(outputs, tuple) and len(outputs) == 30
+    assert isinstance(outputs, tuple) and len(outputs) == 31
     assert all(a is b for a, b in zip(outputs, bundle))
     assert outputs[29] is has_map
     values = {i: outputs[i] for i in (7, 9, *range(11, 23), 29)}

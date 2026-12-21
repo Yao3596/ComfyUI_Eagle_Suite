@@ -32,11 +32,14 @@ class PackagingWorkflowTest(unittest.TestCase):
         self.assertEqual(self.node("EaglePackagingWorkbench")["widgets_values"], [""])
         self.assertEqual(self.upstream("EaglePackagingChannels", "package"), ("EaglePackagingWorkbench", 0))
         channels = self.node("EaglePackagingChannels")["outputs"]
-        self.assertEqual(len(channels), 30)
+        self.assertEqual(len(channels), 31)
+        self.assertGreaterEqual(self.node("EaglePackagingChannels")["size"][1], len(channels) * 20 + 10)
         self.assertEqual([(p["name"], p["type"]) for p in channels[26:]], [
             ("物体分区图", "IMAGE"), ("颜色对照 JSON", "STRING"),
             ("颜色提示词", "STRING"), ("含分区图", "BOOLEAN"),
+            ("色幕图", "IMAGE"),
         ])
+        self.assertEqual(channels[30]["links"], [])
         self.assertNotIn("ImageScaleToTotalPixels", {n["type"] for n in self.nodes.values()})
         for key, source, index, dest, slot, kind in self.links.values():
             output = self.nodes[source]["outputs"][index]

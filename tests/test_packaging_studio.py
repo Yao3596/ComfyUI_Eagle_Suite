@@ -428,6 +428,10 @@ def test_settings_reject_invalid_proposal_before_probe(patch, tmp_path, monkeypa
 
 
 def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_path, monkeypatch):
+    monkeypatch.setenv("YQC_ROOT", str(tmp_path))
+    (tmp_path / "releases").mkdir()
+    page = tmp_path / "releases" / "P9.html"
+    page.write_bytes(b'<div id="packApp">PackProject</div>')
     (tmp_path / "library").mkdir()
     (tmp_path / "library" / "example.yqcs").write_bytes(b"scene")
     monkeypatch.setattr(api.Client, "health", lambda self: FIRST)
@@ -443,8 +447,13 @@ def test_local_http_roundtrip_preserves_remote_latest_and_existing_ports(tmp_pat
         root = "/eagle_packaging"
         token = {"X-Eagle-Packaging": "1"}
         async with TestClient(TestServer(app, host="127.0.0.1")) as client:
-            for path in ("/library", "/library/invalid"):
+            for path in ("/library", "/library/invalid", "/designer"):
                 assert (await client.get(root+path)).status == 403
+            html = await client.get(root + "/designer", headers=token)
+            assert html.content_type == "text/plain" and html.headers["X-Content-Type-Options"] == "nosniff"
+            assert await html.read() == page.read_bytes()
+            page.write_bytes(b"<html>different application</html>")
+            assert (await client.get(root + "/designer", headers=token)).status == 404
             assert (await client.get(root+"/values")).status == 403
             assert (await client.post(root+"/project?id="+FIRST)).status == 403
             assert (await client.post(root+"/local")).status == 403

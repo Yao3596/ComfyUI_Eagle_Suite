@@ -108,6 +108,19 @@ def _regions(package, scene):
     return image, _json(rows), prompt, True
 
 
+def _chroma(product, alpha, scene):
+    # Original shots may omit the editor state. Prefer the shot's explicit
+    # screen color, then the editable scene's setting, then green.
+    for color in (scene.get("chroma"), _object(scene.get("eagle")).get("chroma")):
+        if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            break
+    else:
+        color = "#00ff00"
+    # Broadcast one RGB triplet instead of allocating a full background frame.
+    rgb = product.new_tensor(tuple(bytes.fromhex(color[1:]))) / 255
+    return rgb.lerp(product, alpha.unsqueeze(-1))
+
+
 def _parameters(scene):
     camera = _object(scene.get("camera"))
     controls = _object(_object(scene.get("eagle")).get("cam"))
@@ -149,13 +162,13 @@ class EaglePackagingChannels:
     RETURN_TYPES = EaglePackagingStudio.RETURN_TYPES + (
         "INT", "INT", "INT", "FLOAT", "FLOAT", "FLOAT",
         "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
-        "STRING", "STRING", "STRING", "IMAGE", "STRING", "STRING", "BOOLEAN",
+        "STRING", "STRING", "STRING", "IMAGE", "STRING", "STRING", "BOOLEAN", "IMAGE",
     )
     RETURN_NAMES = EaglePackagingStudio.RETURN_NAMES + (
         "画面宽度", "画面高度", "产品数量", "主产品长 mm", "主产品宽 mm", "主产品高 mm",
         "焦距 mm", "环绕角度", "俯拍角度", "缩放比例", "深度近端 mm", "深度远端 mm",
         "相机 JSON", "灯光 JSON", "产品 JSON",
-        "物体分区图", "颜色对照 JSON", "颜色提示词", "含分区图",
+        "物体分区图", "颜色对照 JSON", "颜色提示词", "含分区图", "色幕图",
     )
     OUTPUT_TOOLTIPS = EaglePackagingStudio.OUTPUT_TOOLTIPS + (
         "输出宽度，单位为像素。", "输出高度，单位为像素。", "当前机位的可见产品数量。",
@@ -166,6 +179,7 @@ class EaglePackagingChannels:
         "按颜色区分可见产品与摆件，黑色表示背景。旧机位回退到产品前景遮罩。",
         "分区颜色与物体名称、类型、ID 的对应表。", "描述分区颜色和物体对应关系的提示词。",
         "有本机工程分区图时为真，使用前景遮罩代替时为假。",
+        "将产品按原始 Alpha 叠在绿幕、蓝幕或自定义纯色上。未设置时使用绿幕。",
     )
 
     @classmethod
@@ -180,6 +194,7 @@ class EaglePackagingChannels:
         return package + numbers + (
             _json(camera), _json(scene.get("lights") or {}), _json(products),
             *_regions(package, scene),
+            _chroma(package[0], package[3], scene),
         )
 
     def execute(self, package):

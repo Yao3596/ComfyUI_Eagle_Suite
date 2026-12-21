@@ -107,6 +107,48 @@ test("order, custom properties and first visible anchor survive exact coincidenc
   assert.notEqual(result[1], objects[1]);
 });
 
+test("mounted tabs occupy their own slots without detaching during resolve or floor", async () => {
+  const {standObjects} = await import("./stand-import.js");
+  const insert = {shape:"rect", hole:false, legs:1, feet:[{x:3,width:12}], yaw:90,
+    slotAngle:90, roundEnds:true, tabRadius:.8, clearance:0, autoDepth:false, tabLength:3};
+  const detail = {...insert, slotX:-22, baseYaw:38, baseW:110, baseD:70, baseT:5,
+    inserts:[{...insert, id:"insert1", width:50, height:70, thickness:3, slotX:0},
+      {...insert, id:"insert2", width:60, height:80, thickness:3, slotX:22, autoDepth:true}]};
+  const parts = await standObjects({id:"stand",params:{l:50,h:60,thickness:3,detail}},async()=>"");
+  const scene = parts.map((o,i)=>({...o, id:String(i), x:o.x+7, z:o.z-13}));
+  const [panel,,other,base] = scene;
+  close(panel.plate.tab*panel.h,3);
+  close(other.plate.tab*other.h,5);
+  for (const order of [scene,scene.slice().reverse()]) {
+    assert.deepEqual(pairs(order),[]);
+    assert.deepEqual(resolve(order),order);
+  }
+  close(floor([base,{...panel,y:90}], panel.id)[1].y,2);
+  close(floor([base,other], base.id)[0].y,0);
+  close(floor([{...base,y:12},{...panel,y:90}],panel.id)[1].y,14);
+  for (const edit of [{x:panel.x+1},{ry:panel.ry+5},{rx:1},{y:1},{d:4}]) {
+    const moved = {...panel,...edit};
+    assert.equal(pairs([moved,base]).length,1);
+    assert.deepEqual(pairs(resolve([base,moved])),[]);
+  }
+  const solid = {...base,plate:{...base.plate,holes:[]}};
+  assert.equal(pairs([panel,solid]).length,1);
+  close(floor([solid,panel],panel.id)[1].y,5);
+  assert.equal(pairs([panel,box("other",{x:panel.x,z:panel.z,h:4})]).length,1);
+});
+
+test("all feet must fit matching holes and upright bodies still collide", async () => {
+  const {standObjects} = await import("./stand-import.js");
+  const parts = await standObjects({id:"stand",params:{l:80,h:55,thickness:3,detail:{legs:2}}},async()=>"");
+  const [panel,base] = parts.map((o,i)=>({...o,id:String(i)}));
+  assert.deepEqual(pairs([panel,base]),[]);
+  const oneHole = {...base,plate:{...base.plate,holes:base.plate.holes.slice(1)}};
+  assert.equal(pairs([panel,oneHole]).length,1);
+  assert.equal(pairs([panel,{...panel,id:"another"},base]).length,1);
+  assert.equal(pairs([{...panel,plate:{...panel.plate,tab:0}},base]).length,1);
+  assert.equal(pairs([panel,{...base,rz:1}]).length,1);
+});
+
 test("dense mixed clusters always resolve without moving clear layers", () => {
   let seed = 1581;
   const random = () => ((seed = (1664525 * seed + 1013904223) >>> 0) / 4294967296);

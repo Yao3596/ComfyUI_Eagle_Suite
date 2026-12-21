@@ -48,18 +48,19 @@ function paint(node) {
   return labels;
 }
 
-test("an old 26-port node fits all 30 rows after a late schema update, before execution", async () => {
+for (const count of [26, 30]) test(`an old ${count}-port node fits all 31 rows after a late schema update, before execution`, async () => {
   const {node, extension} = setup();
-  const extra = node.outputs.splice(26);
-  assert.equal(extra.length, 4);
+  const extra = node.outputs.splice(count);
+  assert.equal(extra.length, 31 - count);
+  assert.equal(extra.at(-1).name, "色幕图");
   node.outputs[9].links = [408];
-  node.size = [240, 530];
+  node.size = [240, count * 20 + 10];
   node.onConfigure();
   extension.loadedGraphNode(node);
   node.outputs.push(...extra);
   paint(node);
   await Promise.resolve();
-  assert.ok(node.size[1] >= 30 * 20);
+  assert.ok(node.size[1] >= 31 * 20 + 10);
   assert.deepEqual(node.outputs[9].links, [408]);
 });
 
@@ -67,9 +68,9 @@ test("loading or dragging cannot shrink a node below its ports, even with tall r
   const {node} = setup(26);
   node.size = [248, 510];
   node.onConfigure();
-  assert.ok(node.size[1] >= 30 * 26);
+  assert.ok(node.size[1] >= 31 * 26 + 10);
   node.setSize([180, 350]);
-  assert.ok(node.size[1] >= 30 * 26);
+  assert.ok(node.size[1] >= 31 * 26 + 10);
   node.setSize([350, 980]);
   node.onConfigure();
   assert.deepEqual(node.size, [350, 980], "keep the user's larger dimensions");

@@ -6,6 +6,9 @@ import {printFinish} from './finishes.js';
 import {buildModel} from './import3d.js';
 import {texture} from './textures.js';
 import {buildPackage} from './packages.js';
+import {buildPlate,plastic} from './transparent.js';
+import {buildClearCarton} from './clear-carton.js';
+import {positionPivot,orbitCamera} from './spatial.js';
 import {lightVector,makeLightGizmo} from './light-gizmo.js';
 import {makeLens,renderIDs} from './optics.js';
 import {drapeGeometry} from './physics.js';
@@ -74,7 +77,11 @@ function makeModel(o,invalidate){
     const m=mesh(root,new T.CylinderGeometry(width/2*rTop,width/2,height,96),mat,0,y,0);
     m.scale.z=depth/width;return m;
   }
-  if(['box','sleeve','lid','cylinder','bottle','pouch'].includes(shape)){
+  if(o.plate){
+    buildPlate(root,o,{mesh,art});
+  }else if(o.carton){
+    buildClearCarton(root,o,{mesh,art,plastic});
+  }else if(['box','sleeve','lid','cylinder','bottle','pouch'].includes(shape)){
     buildPackage(root,o,{mesh,base,trim,art});
   }else if(shape==='sphere'){
     const s=mesh(root,new T.SphereGeometry(1,64,40),base,0,h/2,0);s.scale.set(w/2,h/2,d/2);
@@ -105,7 +112,7 @@ function makeModel(o,invalidate){
     base.side=T.DoubleSide;
     mesh(root,o.shape==='plane'&&o.drape?.length===289?drapeGeometry(o):geometry(o),base);
   }else box(w,h,d,base,0,h/2,0);
-  if(!h)return root;
+  if(!h||o.plastic)return root;
   const shadow=mesh(root,new T.PlaneGeometry(w*1.56,d*1.56),new T.MeshBasicMaterial({map:shade,opacity:.66,transparent:true,depthWrite:false,polygonOffset:true,polygonOffsetFactor:-1}),0,.17,0);
   shadow.rotation.x=-Math.PI/2;shadow.receiveShadow=shadow.castShadow=false;shadow.userData.ao=true;
   return root;
@@ -192,7 +199,8 @@ export function makeWorld(canvas,notify,onLightChange){
   Object.assign(sun.shadow.camera,{left:-350,right:350,top:350,bottom:-350,near:1,far:1900});
   sun.shadow.bias=-.00018;sun.shadow.normalBias=.25;
   const models=new Map(),ray=new T.Raycaster(),cursor=new T.Vector2();
-  const gizmo=new TransformControls(camera,canvas),helper=gizmo.getHelper();scene.add(helper);gizmo.setSize(.76);
+  const gizmo=new TransformControls(camera,canvas),helper=gizmo.getHelper(),pivot=new T.Object3D();
+  scene.add(helper,pivot);
   const lamp=onLightChange?makeLightGizmo(canvas,onLightChange):null;
   let lightMode=false,lightId='';
   function setLightMode(enabled,id=''){
@@ -252,7 +260,8 @@ export function makeWorld(canvas,notify,onLightChange){
     }
     for(const o of s.objects){
       let model=models.get(o.id);
-      const key=[o.shape,o.w,o.h,o.d,o.paper,o.ink,o.brand,o.subtitle,o.open,o.finish,o.image,o.accent,o.craft,o.cover,o.power,o.craftMask,o.vertices,o.source,o.faces,o.drape];
+      const key=[o.shape,o.w,o.h,o.d,o.paper,o.ink,o.brand,o.subtitle,o.open,o.finish,o.image,o.accent,o.craft,o.cover,o.power,o.craftMask,o.vertices,o.source,o.faces,o.drape,
+        o.segments,o.plate,o.carton,o.plastic?.type,o.plastic?.light,o.plastic?.haze,o.plastic?.polish,o.plastic?.ink];
       if(!model||key.some((k,i)=>k!==model.userData.key[i])){
         if(model){if(gizmo.object===model)gizmo.detach();scene.remove(model);dispose(model)}
         model=makeModel(o,()=>notify('loaded'));model.userData.key=key;scene.add(model);models.set(o.id,model);
@@ -266,14 +275,15 @@ export function makeWorld(canvas,notify,onLightChange){
     if(!lightMode&&selected?.visible&&['move','rotate'].includes(mode)){
       const next=mode==='move'?'translate':'rotate';
       if(gizmo.mode!==next)gizmo.setMode(next);
-      if(gizmo.object!==selected)gizmo.attach(selected);
-      gizmo.showX=gizmo.showZ=next==='translate';
-      gizmo.showY=true;
+      const handle=next==='rotate'?pivot:selected;
+      if(handle===pivot&&!gizmo.dragging)positionPivot(pivot,s.objects.find(o=>o.id===aid));
+      if(gizmo.object!==handle)gizmo.attach(handle);
+      gizmo.setSize(next==='rotate'?1.2:.76);
+      gizmo.showX=gizmo.showY=gizmo.showZ=true;
     }else if(gizmo.object)gizmo.detach();
-    const c=s.cam,a=rad(c.yaw),b=rad(c.pitch),l=s.light;
+    const c=s.cam,l=s.light;
     camera.fov=T.MathUtils.radToDeg(2*Math.atan(12/c.focal));camera.zoom=c.zoom/100;
-    camera.position.set(Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)).multiplyScalar(c.distance||688).add(v(c.x,c.y,c.z));
-    camera.lookAt(c.x,c.y,c.z);camera.updateProjectionMatrix();camera.updateMatrixWorld();
+    orbitCamera(camera,c);
     target.position.set(l.x,l.y,l.z);
     const direction=lightVector(l);
     sun.position.set(direction.x,direction.y,direction.z).multiplyScalar(740/100).add(target.position);
@@ -307,10 +317,10 @@ export function makeWorld(canvas,notify,onLightChange){
     scene.background=stage?backdrop:(pass==='product'?null:new T.Color(0));
     renderer.setClearColor(0,0);
     scene.overrideMaterial=({depth,mask:white,clay})[pass]||null;
-    floor.visible=stage;grid.visible=pass==='edit'&&showGrid;helper.visible=pass==='edit'&&!!gizmo.object;
+    floor.visible=stage&&camera.position.y>0;grid.visible=pass==='edit'&&showGrid&&floor.visible;helper.visible=pass==='edit'&&!!gizmo.object;
     for(const o of state.objects){
       const m=models.get(o.id);m.visible=o.visible&&(stage||o.product||pass==='ids');
-      for(const ch of m.children)if(ch.userData.ao)ch.visible=stage&&state.light.shadows;
+      for(const ch of m.children)if(ch.userData.ao)ch.visible=floor.visible&&state.light.shadows;
       for(const ch of m.children)if(ch.userData.cutout)ch.material=cutoutMaterial(ch,pass);
     }
     if(pass==='depth'){
@@ -364,7 +374,7 @@ export function makeWorld(canvas,notify,onLightChange){
       if(o.source){delete o.source;o.externalMesh=true}
       if(o.craftMask){delete o.craftMask;o.externalMask=true}
     }
-    return {schema:'yqc.scene.v1',units:'mm',width,height,
+    return {schema:'yqc.scene.v1',units:'mm',width,height,chroma:state.chroma,
       coordinates:'right-handed, +Y up, camera looks along -Z, column-major matrices',
       camera:{type:'perspective',position:position.toArray(),target:[c.x,c.y,c.z],up:camera.up.toArray(),near,far,projectionMatrix:projectionMatrix.toArray(),viewMatrix:matrixWorldInverse.toArray(),fov:camera.fov,verticalFov:camera.getEffectiveFOV(),zoom,focalLength:c.focal,sensorHeight:24},
       depthRange:range(),lights:{...state.light,direction:sun.position.clone().sub(target.position).normalize().toArray()},

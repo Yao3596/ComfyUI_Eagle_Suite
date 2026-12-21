@@ -34,13 +34,13 @@ export function openConnection(request) {
     :focus-visible{outline:2px solid #599eff;outline-offset:2px}
   </style><dialog aria-labelledby="heading">
     <section><div><small>EAGLE SUITE　/　LOCAL API</small><h2 id="heading">印前尺 · API 设置</h2></div><button id="close" aria-label="关闭">×</button></section>
-    <p>在印前尺「展示 → 本地 API」启动服务，核对端口。默认端口可自动读取本机密钥。手动连接时，请填写服务提供的完整 API Key。</p>
+    <p>① 双击印前尺 comfy 目录里的「启动工作台API.cmd」，保持终端开启。<br>② 在「展示 → 本地 API · 节点读取」测试连接。首次显示「待配对」时，把终端配对码填到印前尺，点「启用本页密钥」。</p>
     <label for="port">本机地址与端口</label>
     <section><code>127.0.0.1</code><input id="port" type="number" min="1024" max="65535" required disabled></section>
     <label for="key">API Key<span id="source"></span></label>
     <input id="key" type="password" autocomplete="new-password" spellcheck="false" maxlength="96" placeholder="留空使用本机配置" disabled>
     <output id="status" role="status">正在读取本机设置…</output>
-    <p>测试成功后才能保存。密钥仅保存在这台电脑上，不写入工作流。发布机位后，点击工作台顶部「读取本机包装」。</p>
+    <p>③ 同一台电脑的默认端口可留空密钥测试。其他端口请从印前尺复制完整 API 密钥。密钥仅保存在本机。<br>④ 印前尺「发布当前机位」后，点「读取本机包装」。要编辑透明板和刀线，请用「导入包装 → 本机工程库」。</p>
     <nav><button id="test" disabled>测试连接</button><button id="save" disabled>测试并保存</button></nav>
   </dialog>`;
   const $=id=>root.getElementById(id);
@@ -72,7 +72,9 @@ export function openConnection(request) {
     try{
       const data=await request('/settings',JSON.stringify({port,key:$('key').value.trim(),save}));
       if(data.saved){config=data;$('key').value=''}
-      message((data.saved?'已保存 · ':'测试成功 · ')+(data.latest?'已发现已发布机位':'连接正常，请在印前尺发布机位'),'ok');
+      const unsaved=!data.saved&&(port!==config.port||$('key').value.trim());
+      message((data.saved?'已保存':'测试成功')+' · 印前尺 v1 · '+(data.latest?'已发布机位':'等待发布')+
+        (unsaved?'。点「测试并保存」启用此配置。':''),'ok');
     }catch(e){message(e.message,'error')}
     finally{update(false)}
   }
@@ -82,7 +84,7 @@ export function openConnection(request) {
     config=data;
     $('port').value=data.port;
     update(false);
-    message(data.locked?'当前由启动环境指定连接，可直接测试。':'可先留空测试。手填密钥应为 24–96 位字母、数字、下划线或短横线。');
+    message(data.locked?'当前由启动环境指定连接，可直接测试。':'此处只填 API 密钥，不能使用终端配对码。');
   }).catch(e=>message(e.message,'error'));
   return active;
 }

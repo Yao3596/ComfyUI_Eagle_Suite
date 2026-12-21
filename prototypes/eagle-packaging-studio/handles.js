@@ -17,7 +17,8 @@ export function handles(world,o,mode,chosen,tool){
   if(!o.visible||(edit&&!chosen.length)||(!edit&&!['select','size'].includes(tool)))return '';
   let svg='',html='';
   const used=[];
-  for(const i of [0,1,2])for(const sign of edit?[1]:[1,-1]){
+  // The Y handle always belongs to the top. The object's base is its pivot.
+  for(const i of [0,1,2])for(const sign of edit||i===1?[1]:[1,-1]){
     if(!edit&&!o[dim[i]])continue;
     const {a,u,edge}=frameOf(world,o,mode,chosen,i,sign);
     if(a[2]<-1||a[2]>1)continue;
@@ -42,8 +43,11 @@ export function startHandle(world,o,mode,chosen,value){
     }
     const min=['panel','model','block'].includes(o.shape)?.1:5;
     let size=Math.min(1200,Math.max(min,round(base[k]+delta*(alt?2:1))));
-    if(k==='h'&&sign<0&&!alt)size=Math.min(size,base.h+base.y);
     for(const d of dim)o[d]=d===k?size:shift&&base[d]?Math.min(1200,Math.max(min,round(base[d]*size/base[k]))):base[d];
+    if(k==='h'&&!alt){
+      Object.assign(o,{x:base.x,y:base.y,z:base.z});
+      return 'Y  '+round(size)+' mm';
+    }
     const offset=axis.clone().multiplyScalar(alt?0:(size-base[k])/2);
     offset.addScaledVector(new Vector3(0,1,0).applyQuaternion(world.model(o.id).quaternion),(base.h-o.h)/2);
     o.x=round(base.x+offset.x);o.z=round(base.z+offset.z);o.y=Math.max(0,round(base.y+offset.y));

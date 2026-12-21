@@ -12,6 +12,20 @@
     return length > EPS ? [x / length, z / length] : X;
   };
 
+  // Cut the upright contour just below the shoulder. Each pair of crossings
+  // gives the full width of one tab, even when its tip is chamfered.
+  function tabSpans(o) {
+    const {outer, tab} = o.plate;
+    if (!(tab > 0 && tab < 1) || !outer?.length) return;
+    const height = 1 - tab + tab * 1e-7, xs = [];
+    for (let i = 0; i < outer.length; i++) {
+      const [x,y] = outer[i], [u,v] = outer[(i+1) % outer.length];
+      if ((y > height) === (v > height)) continue;
+      xs.push((x + (u-x) * (height-y) / (v-y) - .5) * o.w);
+    }
+    if (xs.length && xs.length <= 16 && !(xs.length % 2)) return xs.sort((a,b) => a-b);
+  }
+
   function bounds(o) {
     const rad = Math.PI / 180;
     const angle = (o.ry || 0) * rad;
@@ -22,10 +36,16 @@
     const edited = Array.isArray(o.vertices) && o.vertices.length &&
       o.vertices.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite));
     if (!edited && !o.rx && !o.rz) {
-      return {
+      const body = {
         id: o.id, x: o.x, z: o.z, bottom: o.y, top: o.y + o.h, low: 0, w, d,
         axes: round.has(o.shape) ? [] : axes,
       };
+      if (o.shape === "panel" && o.plate?.tab) {
+        body.tabs = tabSpans(o);
+        body.tabHeight = o.plate.tab * o.h;
+      }
+      if (o.shape === "block" && o.plate?.holes?.length) body.slots = o.plate.holes;
+      return body;
     }
 
     // Three YXZ applies local Z, then X, then Y. Enclose the tilted points
@@ -91,6 +111,46 @@
   const sameLevel = (a, b) => Math.min(a.top, b.top) - Math.max(a.bottom, b.bottom) > EPS;
   const visible = o => o.visible !== false;
 
+  function inSlot(ring, [x,y]) {
+    let inside = false;
+    for (let i = 0; i < ring.length; i++) {
+      const [a,b] = ring[i], [u,v] = ring[(i+1) % ring.length];
+      const dx = u-a, dy = v-b;
+      // A zero-clearance slot may touch the tab exactly.
+      const t = Math.max(0, Math.min(1, ((x-a)*dx+(y-b)*dy)/(dx*dx+dy*dy || 1)));
+      if ((x-a-t*dx)**2 + (y-b-t*dy)**2 < EPS*EPS) return true;
+      if ((b > y) !== (v > y) && x < a + dx*(y-b)/dy) inside = !inside;
+    }
+    return inside;
+  }
+
+  // A hole only grants clearance to the tab that actually fits it. Project
+  // its four corners into the base's normalized XZ coordinates, respecting
+  // independent yaw, position and scale changes to both pieces.
+  function seatDepth(panel, base) {
+    if (!panel.tabs || !base.slots || panel.tabHeight > base.top-base.bottom+EPS) return 0;
+    const [u,v] = panel.axes, [dx,dz] = delta(base, panel);
+    function corner(x, z) {
+      const p = [dx + x*u[0] + z*v[0], dz + x*u[1] + z*v[1]];
+      return [.5 + dot(p,base.axes[0])/(2*base.w), .5 + dot(p,base.axes[1])/(2*base.d)];
+    }
+    const used = new Set();
+    for (let i = 0; i < panel.tabs.length; i += 2) {
+      const l = panel.tabs[i], r = panel.tabs[i+1];
+      const corners = [corner(l,-panel.d), corner(r,-panel.d), corner(r,panel.d), corner(l,panel.d)];
+      const slot = base.slots.find(ring => !used.has(ring) && corners.every(p => inSlot(ring,p)));
+      if (!slot) return 0;
+      used.add(slot);
+    }
+    return panel.tabHeight;
+  }
+  const seated = (panel,base) => panel.tabs && base.slots && panel.bottom >= base.bottom-EPS &&
+    panel.bottom+panel.tabHeight >= base.top-EPS && seatDepth(panel,base) > 0;
+  function contact(a,b) {
+    const hit = footprint(a,b);
+    return hit && (seated(a,b) || seated(b,a)) ? null : hit;
+  }
+
   function pairs(objects) {
     const bodies = objects.filter(visible).map(bounds), result = [];
     for (let i = 0; i < bodies.length; i++) {
@@ -98,7 +158,7 @@
       for (let j = i + 1; j < bodies.length; j++) {
         const b = bodies[j];
         if (!sameLevel(a, b)) continue;
-        const hit = footprint(a, b);
+        const hit = contact(a, b);
         if (!hit) continue;
         const { depth, direction: [x, z] } = hit;
         result.push({ a: a.id, b: b.id, depth, dx: x * depth, dz: z * depth });
@@ -119,7 +179,7 @@
         b.bottom = 0;
       }
       const neighbours = fixed.filter(a => sameLevel(a, b));
-      const hits = neighbours.map(a => footprint(a, b)).filter(Boolean);
+      const hits = neighbours.map(a => contact(a, b)).filter(Boolean);
       if (hits.length) {
         // Walk along each candidate direction in order of farthest edge.
         // Each step clears every previous edge, so tight clusters cannot cycle.
@@ -132,7 +192,7 @@
           })).sort((l, r) => l.distance - r.distance);
           let distance = 0;
           for (const edge of edges) {
-            if (edge.distance <= distance || !footprint(edge.a, trial)) continue;
+            if (edge.distance <= distance || !contact(edge.a, trial)) continue;
             distance = edge.distance;
             trial.x = b.x + dir[0] * distance;
             trial.z = b.z + dir[1] * distance;
@@ -159,7 +219,7 @@
         if (other.id === id || !visible(other)) continue;
         const a = bounds(other);
         if (a.bottom > Math.max(0, b.bottom) + EPS) continue;
-        if (a.top > y && footprint(a, b)) y = a.top;
+        if (a.top > y && footprint(a, b) && !seated(a,b)) y = Math.max(y, a.top - seatDepth(b,a));
       }
       return { ...o, y: y - b.low };
     });

@@ -44,29 +44,56 @@ function lathe(profile, segments, closedProfile = false) {
   return {vertices, faces};
 }
 
-function squareBase(shape) {
-  const vertices = [[-.5, 0, -.5], [-.5, 0, .5], [.5, 0, .5], [.5, 0, -.5]];
-  const base = [0, 1, 2, 3];
-  if (shape === "plane") return {vertices, faces: [base]};
-  const faces = [base.slice().reverse()];
-  if (shape === "cube") {
-    vertices.push(...vertices.map(([x, , z]) => [x, 1, z]));
-    const top = [4, 5, 6, 7];
-    connect(faces, base, top);
-    faces.push(top);
-  } else {
-    vertices.push([0, 1, 0]);
-    connect(faces, base, [4]);
+export const MAX_SEGMENTS = 12;
+export function segmentsFor(shape, segments) {
+  if (!["cube", "block", "plane"].includes(shape)) return [1, 1, 1];
+  const count = n => Number.isFinite(n) ? Math.min(MAX_SEGMENTS, Math.max(1, Math.round(n))) : 1;
+  return [count(segments?.[0]), shape === "plane" ? 1 : count(segments?.[1]), count(segments?.[2])];
+}
+
+// Integer grid coordinates weld the seams without floating-point comparisons.
+// Seed the original corners first so old projects retain their vertex IDs.
+function squareGrid(shape, [nx, ny, nz]) {
+  const vertices = [], faces = [], ids = new Map();
+  function point(x, y, z) {
+    const key = x + (nx+1) * (y + (ny+1) * z);
+    if (!ids.has(key)) ids.set(key, vertices.push([x/nx-.5, y/ny, z/nz-.5]) - 1);
+    return ids.get(key);
   }
+  function corners(y) {
+    point(0,y,0); point(0,y,nz); point(nx,y,nz); point(nx,y,0);
+  }
+  function grid(cols, rows, at) {
+    for (let j=0; j<rows; j++) for (let i=0; i<cols; i++) {
+      faces.push([at(i,j), at(i+1,j), at(i+1,j+1), at(i,j+1)]);
+    }
+  }
+  corners(0);
+  if (shape !== "plane") {
+    corners(ny);
+    grid(nz, nx, (z,x) => point(nx-x,0,z));
+    grid(nz, ny, (z,y) => point(0,y,z));
+    grid(nx, ny, (x,y) => point(x,y,nz));
+    grid(nz, ny, (z,y) => point(nx,y,nz-z));
+    grid(nx, ny, (x,y) => point(nx-x,y,0));
+  }
+  grid(nz, nx, (z,x) => point(x,shape === "plane" ? 0 : ny,z));
   return {vertices, faces};
 }
 
 // Each call creates independent, editable vertex and face arrays.
-export function topology(shape) {
+export function topology(shape, segments) {
   switch (shape) {
+    case "block":
     case "cube":
-    case "plane":
-    case "pyramid": return squareBase(shape);
+    case "plane": return squareGrid(shape, segmentsFor(shape, segments));
+    case "pyramid": {
+      const {vertices, faces} = squareGrid("plane", [1, 1, 1]);
+      vertices.push([0, 1, 0]);
+      faces[0].reverse();
+      connect(faces, [0, 1, 2, 3], [4]);
+      return {vertices, faces};
+    }
     case "prism": {
       const vertices = [-.5, .5].flatMap(z => [[-.5, 0, z], [.5, 0, z], [0, 1, z]]);
       const faces = [[2, 1, 0], [3, 4, 5]];

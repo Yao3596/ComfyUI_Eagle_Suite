@@ -31,3 +31,9 @@ html[data-eagle] footer #info{display:none}
 @media(max-width:990px){footer #bound{font-size:10px}footer{gap:4px}}
 header [data-act=publish].pending:before{content:"";width:7px;height:7px;background:#ffce74;border-radius:50%;flex:none}
 @media(max-height:735px){.left #tree{min-height:72px}}
+#original:not([hidden]){display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:16px;background:var(--bg)}
+#originalImage{width:100%;height:100%;object-fit:contain;border-radius:8px;background:repeating-conic-gradient(#262934 0 25%,#1b1e26 0 50%) 0 0/18px 18px}
+body.show-original main,body.show-original header>:is(button,.vline),body.show-original #info,body.show-original #api{display:none}
+header [data-act=designer][hidden]{display:none}
+@media(max-width:1040px){header{padding-inline:8px;gap:4px}header button:not(.icon){padding-inline:7px}header [data-act=designer] .ic,header [data-act=readLocal] .ic{display:none}}
+@media(max-width:890px){html[data-eagle] header .brand i{display:none}html[data-eagle] header button:not(.icon){padding-inline:6px}}

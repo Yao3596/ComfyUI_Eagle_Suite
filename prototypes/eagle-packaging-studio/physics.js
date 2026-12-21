@@ -1,11 +1,11 @@
 import * as T from '../eagle-pose-studio/vendor/three.module.js';
+import {surface,hitSurface,shapedSupport,rotation} from './slope.js';
+import {planeSampler} from './submesh.js';
 import './collision.js';
 
 const N=16, stride=N+1, dt=1/120, gravity=9810; // seconds, mm, +Y up
 const vec=(...args)=>new T.Vector3(...args);
 const unit=(value,fallback)=>Number.isFinite(value)?T.MathUtils.clamp(value,0,1):fallback;
-const rotation=o=>new T.Quaternion().setFromEuler(new T.Euler(
-  ...[o.rx,o.ry,o.rz].map(a=>T.MathUtils.degToRad(a||0)),'YXZ'));
 
 export function drapeGeometry(o){
   const geometry=new T.PlaneGeometry(1,1,N,N);
@@ -15,37 +15,100 @@ export function drapeGeometry(o){
   return geometry;
 }
 
-// Gravity has only one moving axis. Reuse the editor's oriented footprint
-// tests once, then update contacts from the bottom of each stack upwards.
+const up=vec(0,1,0);
+function align(o,normal){
+  // Undo yaw before solving YXZ for the normal of the local base. Preserve
+  // the printed front's heading, even when the ramp has its own yaw.
+  const n=normal.clone().applyAxisAngle(up,-T.MathUtils.degToRad(o.ry||0));
+  const rx=T.MathUtils.radToDeg(Math.atan2(n.z,n.y));
+  const rz=T.MathUtils.radToDeg(Math.asin(T.MathUtils.clamp(-n.x,-1,1)));
+  // Tip around the contact edge over several fixed steps, keeping the
+  // lowest point in contact throughout the turn.
+  const dx=rx-(o.rx||0),dz=rz-(o.rz||0);
+  const step=Math.min(1,360*dt/Math.hypot(dx,dz));
+  o.rx=rx-dx*(1-step);o.rz=rz-dz*(1-step);
+  return step<1;
+}
+
+function slide(body,n){
+  // Resolve gravity along the plane. Static friction holds small inclines;
+  // kinetic friction slows sliding objects after they reach the floor.
+  const sin=Math.hypot(n.x,n.z),cos=n.y;
+  if(sin>.55*cos){
+    const impulse=gravity*dt*cos*(sin-.4*cos)/sin;
+    body.vx+=impulse*n.x;body.vz+=impulse*n.z;
+  }else{
+    const speed=Math.hypot(body.vx,body.vz);
+    const drag=speed?Math.max(0,1-.4*gravity*dt/speed):0;
+    body.vx*=drag;body.vz*=drag;
+  }
+  body.v=-(n.x*body.vx+n.z*body.vz)/cos;
+}
+
 function rigidBodies(objects){
   const fixed=objects.filter(o=>o.physics!=='rigid');
+  const flat=fixed.filter(o=>!shapedSupport(o));
   const floor=(o,others)=>EagleCollision.floor([...others,o],o.id).at(-1).y;
   const bodies=objects.filter(o=>o.physics==='rigid').map(o=>({
-    o,v:0,baseline:floor(o,[]),floor:floor(o,fixed),supports:[],bounce:unit(o.bounce,.15),
+    o,v:0,vx:0,vz:0,baseline:floor(o,[]),start:o.y,bounce:unit(o.bounce,.15),
   }));
+  if(!bodies.length)return ()=>true;
+  const ramps=fixed.filter(shapedSupport).map(o=>surface(o)());
   bodies.sort((a,b)=>(a.o.y-a.baseline)-(b.o.y-b.baseline));
   for(const [i,body] of bodies.entries()){
-    for(const lower of bodies.slice(0,i)){
-      // Probe at a common positive height, including zero-thickness objects.
-      const y=lower.baseline+100;
-      const level=floor({...body.o,y:body.baseline+100},[{...lower.o,y}]);
-      if(level>body.baseline)body.supports.push({lower,offset:level-y});
+    body.lower=bodies.slice(0,i);
+    body.ramps=ramps.filter(r=>r.low+r.o.y<=body.start-body.baseline+1e-6);
+    body.project=surface(body.o);
+  }
+  function contact(body){
+    const {o}=body,platforms=body.ramps.slice(),others=flat.slice();
+    for(const lower of body.lower){
+      if(lower.aligned||lower.o.vertices?.length)platforms.push(lower.project());
+      else others.push(lower.o);
     }
+    // Retain oriented footprints and fitted tabs on ordinary level supports.
+    let hit={y:floor({...o,y:Math.max(body.start,o.y)},others),normal:up};
+    for(const platform of platforms){
+      const candidate=hitSurface(platform,body.project());
+      if(candidate.y>hit.y+1e-6)hit=candidate;
+    }
+    return hit;
   }
   return function fall(time){
     let resting=true;
     for(const body of bodies){
-      let level=body.floor;
-      for(const {lower,offset} of body.supports)level=Math.max(level,lower.o.y+offset);
-      const next=body.o.y+body.v*dt-.5*gravity*dt*dt;
+      const {o}=body;
+      o.x+=body.vx*dt;o.z+=body.vz*dt;
+      let hit=contact(body);
+      const next=o.y+body.v*dt-.5*gravity*dt*dt;
       body.v-=gravity*dt;
-      body.o.y=Math.max(next,level);
-      if(next<=level){
-        // Fade even a fully elastic bounce so a one-shot bake always ends.
-        const rebound=-body.v*body.bounce*T.MathUtils.clamp(5-time,0,1);
-        body.v=rebound>100?rebound:0;
+      if(next>hit.y){
+        o.y=next;resting=false;continue;
       }
-      if(body.v!==0||body.o.y>level)resting=false;
+      // Bounce off the first corner that touches. Once the rebound dies
+      // away, tip onto the supporting face and solve the new clearance.
+      const rebound=-body.v*body.bounce*T.MathUtils.clamp(5-time,0,1);
+      if(rebound>100&&!body.vx&&!body.vz){
+        o.y=hit.y;body.v=rebound;resting=false;continue;
+      }
+      let turning=false;
+      if(body.aligned||hit.normal.y<1-1e-10){
+        body.aligned=true;
+        turning=align(o,hit.normal);
+        hit=contact(body);
+      }
+      o.y=hit.y;
+      body.touchdown??=time;
+      if(time-body.touchdown>=3&&hit.normal!==up){
+        // Bound the one-shot bake between opposing steep faces. Give the
+        // final slide its own time even after several seconds of bouncing.
+        body.v=body.vx=body.vz=0;
+      }else if(turning){
+        body.v=0;resting=false;
+      }else{
+        slide(body,hit.normal);
+        if(body.vx||body.vz)resting=false;
+      }
     }
     return resting;
   };
@@ -73,10 +136,14 @@ function collider(o,world){
     }
   }
   if(!bounds.isEmpty()){bounds.getSize(half).multiplyScalar(.5);bounds.getCenter(center)}
-  center.applyQuaternion(q);
   const radius=half.length(),p=vec(),old=vec();
   return {
-    update(){origin.set(o.x,o.y,o.z).add(center)},
+    update(){
+      if(o.physics==='rigid'){
+        q.copy(rotation(o));inverse.copy(q).invert();
+      }
+      origin.copy(center).applyQuaternion(q).add(o);
+    },
     project(pos,previous,skin){
       const r=radius+2*skin;
       if(Math.abs(pos.x-origin.x)>r||Math.abs(pos.z-origin.z)>r||pos.y>origin.y+r||previous.y<origin.y-r)return false;
@@ -110,8 +177,7 @@ function collider(o,world){
 
 function cloth(o,obstacles){
   const q=rotation(o),inverse=q.clone().invert(),origin=vec(o.x,o.y,o.z);
-  const corners=(o.vertices?.length===4?o.vertices:[[-.5,0,-.5],[-.5,0,.5],[.5,0,.5],[.5,0,-.5]])
-    .map(([x,y,z])=>vec(x*o.w,y,z*o.d));
+  const sample=planeSampler(o);
   const points=[],links=[],delta=vec();
   const soft=unit(o.softness,.65),skin=T.MathUtils.clamp(Math.min(o.w,o.d)/N*.08,.3,1.6);
   const structural=.98-soft*.1,shear=.89-soft*.35,bend=.01+.72*(1-soft)**2;
@@ -120,8 +186,8 @@ function cloth(o,obstacles){
   }
   for(let row=0;row<=N;row++)for(let col=0;col<=N;col++){
     const index=points.length,u=col/N,v=row/N;
-    const a=corners[0].clone().lerp(corners[3],u),b=corners[1].clone().lerp(corners[2],u);
-    points.push(a.lerp(b,v).applyQuaternion(q).add(origin));
+    const [x,y,z]=sample(u,v);
+    points.push(vec(x*o.w,y,z*o.d).applyQuaternion(q).add(origin));
     if(col)link(index,index-1,structural);
     if(row)link(index,index-stride,structural);
     if(row&&col){

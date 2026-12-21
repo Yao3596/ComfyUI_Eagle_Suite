@@ -1,12 +1,13 @@
 import * as T from '../eagle-pose-studio/vendor/three.module.js';
-import {topology} from './primitives.js';
+import {segmentsFor,topology} from './primitives.js';
 
 // The IDs used by the editor are polygon IDs, independent of GPU triangulation.
 const layouts = new Map();
 function layout(o) {
   const shape = o.shape === 'block' ? 'cube' : o.shape;
-  if (!layouts.has(shape)) {
-    const {vertices, faces} = topology(shape);
+  const segments = segmentsFor(shape,o.segments), key = shape + ':' + segments.join();
+  if (!layouts.has(key)) {
+    const {vertices, faces} = topology(shape,segments);
     const edges = new Map();
     for (const face of faces) face.forEach((a,i) => {
       const b = face[(i+1) % face.length];
@@ -15,9 +16,11 @@ function layout(o) {
     });
     const smooth = faces.map(face => ['ball','torus','capsule'].includes(shape) ||
       (['cyl','cone','tube'].includes(shape) && face.some(i => vertices[i][1] !== vertices[face[0]][1])));
-    layouts.set(shape, {vertices, point:vertices.map((_,i) => [i]), edge:[...edges.values()], face:faces, smooth});
+    // Do not retain every intermediate grid from dragging the segment controls.
+    if (layouts.size >= 64) layouts.delete(layouts.keys().next().value);
+    layouts.set(key, {vertices, point:vertices.map((_,i) => [i]), edge:[...edges.values()], face:faces, smooth});
   }
-  return layouts.get(shape);
+  return layouts.get(key);
 }
 
 export const parts = (o,mode) => layout(o)[mode] || [];
@@ -25,6 +28,44 @@ function coordinates(o) {
   const {vertices} = layout(o);
   return Array.isArray(o.vertices) && o.vertices.length === vertices.length &&
     o.vertices.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite)) ? o.vertices : vertices;
+}
+
+// Sample the edited surface in the original grid's coordinate system. At least
+// one axis is on the boundary, so only four corners of one quad contribute.
+function gridSampler(o) {
+  const [nx,ny,nz] = segmentsFor(o.shape,o.segments), edited = coordinates(o);
+  const grid = ([x,y,z]) => [(x+.5)*nx,y*ny,(z+.5)*nz];
+  const points = new Map(layout(o).vertices.map((p,i) => [grid(p).map(Math.round).join(),edited[i]]));
+  function weights(t) {
+    const nearest = Math.round(t);
+    if (Math.abs(t-nearest) < 1e-9) return [[nearest,1]];
+    const lo = Math.floor(t);
+    return [[lo,lo+1-t],[lo+1,t-lo]];
+  }
+  return p => {
+    const [xs,ys,zs] = grid(p).map(weights), result = [0,0,0];
+    for (const [x,a] of xs) for (const [y,b] of ys) for (const [z,c] of zs) {
+      const corner = points.get([x,y,z].join());
+      for (let i=0;i<3;i++) result[i] += corner[i]*a*b*c;
+    }
+    return result;
+  };
+}
+
+export function planeSampler(o) {
+  const sample = gridSampler(o);
+  return (u,v) => sample([u-.5,0,v-.5]);
+}
+
+export function resegment(o,segments) {
+  const current = segmentsFor(o.shape,o.segments), next = segmentsFor(o.shape,segments);
+  if (current.every((n,i) => n === next[i])) return false;
+  if (o.vertices) {
+    const grid = layout({shape:o.shape,segments:next});
+    o.vertices = grid.vertices.map(gridSampler(o));
+  }
+  o.segments = next;
+  return true;
 }
 // A flat sheet has h=0. Store any out-of-plane displacement directly in mm.
 const scale = o => [o.w||1, o.h||1, o.d||1];

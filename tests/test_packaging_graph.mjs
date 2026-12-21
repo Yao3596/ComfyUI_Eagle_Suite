@@ -3,7 +3,7 @@ import test from "node:test";
 import { migratePackaging } from "../web/packaging/graph.js";
 
 const output=["IMAGE","MASK","MASK","MASK","IMAGE","IMAGE","IMAGE","BOOLEAN","STRING","STRING","IMAGE",
-  "INT","INT","INT",...Array(9).fill("FLOAT"),"STRING","STRING","STRING","IMAGE","STRING","STRING","BOOLEAN"];
+  "INT","INT","INT",...Array(9).fill("FLOAT"),"STRING","STRING","STRING","IMAGE","STRING","STRING","BOOLEAN","IMAGE"];
 const definition={output,output_name:output.map((_,i)=>"port"+i)};
 
 function graph(version) {
@@ -29,7 +29,9 @@ for (const version of [0.4,1]) test("Migrate "+version+" without losing fan-out,
   assert.equal(channels.type,"EaglePackagingChannels");
   assert.equal(channels.inputs[0].link,7);
   assert.ok(channels.pos[1]>300);
-  assert.equal(channels.outputs.length,30);
+  assert.equal(channels.outputs.length,31);
+  assert.deepEqual(channels.outputs[30],{name:"port30",type:"IMAGE",links:[]});
+  assert.ok(channels.size[1]>=channels.outputs.length*20+10);
   assert.deepEqual(channels.outputs[0].links,[2,3]);
   assert.deepEqual(channels.outputs[3].links,[4]);
   assert.deepEqual(data.links.map(link=>version===1?link.origin_id:link[1]),[5,5,5,2,1]);

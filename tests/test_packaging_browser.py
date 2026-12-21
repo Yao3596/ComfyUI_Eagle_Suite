@@ -91,6 +91,7 @@ def packaging(tmp_path, monkeypatch):
     if not os.getenv("YQC_TEST_ROOT"):
         pytest.skip("Set YQC_TEST_ROOT to run the P9 integration test")
     platform = Path(os.environ["YQC_TEST_ROOT"]).resolve()
+    monkeypatch.setenv("YQC_ROOT", str(platform))
     monkeypatch.setenv("EAGLE_PACKAGING_HOME", str(tmp_path / "packaging"))
     monkeypatch.setenv("YQC_WORKBENCH_KEY", secrets.token_urlsafe(32))
     # Import the workbench without invoking its CLI, which would print the key.
@@ -257,6 +258,20 @@ async def exercise(node, channels, routes, port):
             await number(editor.locator("input[type=number][data-field=focal]"), 55)
             await tab("object")
             await number(width, 85)
+            await browser_api.expect(editor.locator("#strip canvas")).to_have_count(6)
+            await editor.locator("#strip [data-pass=chroma]").click()
+            await browser_api.expect(editor.locator("#keyHex")).to_have_value("#00FF00")
+            await editor.locator('[data-key="#0000ff"]').click()
+            await browser_api.expect(editor.locator("#keyHex")).to_have_value("#0000FF")
+            await editor.locator("#keyHex").fill("invalid")
+            await browser_api.expect(editor.locator("#confirmKey")).to_be_disabled()
+            await editor.locator("#keyHex").fill("#1268FA")
+            async with page.expect_download() as saved_key:
+                await editor.locator("#saveKey").click()
+            with Image.open(await (await saved_key.value).path()) as key_image:
+                assert key_image.size == (864, 648)
+                assert key_image.getpixel((0, 0))[:3] == (18, 104, 250)
+            await editor.locator("#confirmKey").click()
             await tab("motion")
             await number(editor.locator("[data-motion-field=frames]"), 4)
             await editor.locator("[data-motion=orbit]").click()
@@ -288,6 +303,9 @@ async def exercise(node, channels, routes, port):
             restored = await saved.value
             assert restored.request.method == "GET" and restored.ok
             await browser_api.expect(width).to_have_value("85")
+            await editor.locator("#strip [data-pass=chroma]").click()
+            await browser_api.expect(editor.locator("#keyHex")).to_have_value("#1268FA")
+            await editor.locator("#confirmKey").click()
             assert await page.evaluate("window.shot()") == first
             # Restoring an untouched project must keep its original pixels.
             assert await page.evaluate("window.queueShot()") == first
@@ -314,6 +332,14 @@ async def exercise(node, channels, routes, port):
                         assert image.size == (864, 648) and image.mode == "RGBA"
                         assert image.getchannel("A").getextrema() == (0, 255)
             assert await page.evaluate("window.shot()") == first
+            await editor.locator("#motion-pass").select_option("chroma")
+            async with page.expect_download(timeout=120000) as keyed:
+                await editor.locator("[data-motion=export]").click()
+            with ZipFile(await (await keyed.value).path()) as archive:
+                assert archive.namelist() == [f"chroma_{i:04d}.png" for i in range(1, 5)]
+                with Image.open(BytesIO(archive.read("chroma_0001.png"))) as image:
+                    assert image.size == (864, 648)
+                    assert image.getpixel((0, 0))[:3] == (18, 104, 250)
             await tab("object")
             await editor.locator('#asset-tabs [data-lib="2"]').click()
             await browser_api.expect(editor.locator("#assets [data-shape]")).to_have_count(12)
@@ -333,6 +359,36 @@ async def exercise(node, channels, routes, port):
             assert "capture rejected" in error
             assert await page.evaluate("window.shot()") == first
             await browser_api.expect(apply).to_have_class(re.compile(r"\bpending\b"))
+            await page.unroute(base + "local", reject_render)
+
+            # The design page runs as a separate sandbox. Sending the current
+            # render pins pixels, while editable mode imports a real YQC file.
+            await editor.locator("header [data-act=designer]").click()
+            dialog = page.locator(".eagle-pack-designer dialog")
+            designer = dialog.frame_locator("iframe")
+            send = designer.locator("#eagleSendComfy")
+            await browser_api.expect(send).to_be_visible()
+            assert await send.evaluate("() => window.origin") == "null"
+            await number(designer.locator("#d-l"), 115)
+            await designer.locator("#pImageFrame").evaluate("input => input.checked = true")
+            await send.click()
+            await browser_api.expect(editor.locator("#originalImage")).to_be_visible(timeout=60000)
+            original = await page.evaluate("window.shot()")
+            assert original != first and await page.evaluate("window.queueShot()") == original
+            await editor.locator("[data-original=chroma]").click()
+            await editor.locator('[data-key="#0000ff"]').click()
+            await editor.locator("#confirmKey").click()
+            await browser_api.expect(editor.locator("#modal")).to_be_hidden(timeout=30000)
+            keyed_shot = await page.evaluate("window.shot()")
+            assert keyed_shot != original
+            await editor.locator("#original [data-act=designer]").click()
+            await browser_api.expect(designer.locator("#d-l")).to_have_value("115")
+            await dialog.locator("#designerEdit").check()
+            await send.click()
+            await browser_api.expect(editor.locator("#status")).to_contain_text("已应用到节点", timeout=60000)
+            await browser_api.expect(width).to_have_value("115")
+            assert await page.evaluate("window.shot()") != keyed_shot
+            await check_workbench_unchanged()
             assert not any(url == base + "publish" for _, url, _ in calls)
             assert not errors
             await browser.close()
@@ -344,6 +400,12 @@ async def exercise(node, channels, routes, port):
 
     old = unpack(first)
     new = unpack(second)
+    rendered = unpack(original)
+    recolored = unpack(keyed_shot)
+    assert rendered[14] == pytest.approx(115)
+    assert rendered[0].equal(recolored[0]) and rendered[3].equal(recolored[3])
+    assert recolored[30][0, 0, 0].tolist() == [0, 0, 1]
+    assert rendered[4].max() > 0 and rendered[5].max() > 0
     assert new[18:20] == pytest.approx((16.5, 23.7), abs=0.01)
     for result, shot_id, focal, length in ((old, first, 55, 85), (new, second, 60, 110)):
         assert len(result) == len(channels.RETURN_TYPES)
@@ -351,8 +413,9 @@ async def exercise(node, channels, routes, port):
         assert result[7] is True
         assert result[29] is True
         assert len(json.loads(result[27])) > 0
-        for index in (0, 4, 5, 6, 10, 26):
+        for index in (0, 4, 5, 6, 10, 26, 30):
             assert result[index].shape == (1, 648, 864, 3)
+        assert result[30][0, 0, 0].tolist() == pytest.approx([18 / 255, 104 / 255, 250 / 255])
         for index in (1, 2, 3):
             assert result[index].shape == (1, 648, 864)
         assert result[2].equal(1 - result[1])

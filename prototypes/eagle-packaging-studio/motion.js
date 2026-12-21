@@ -1,10 +1,10 @@
 import {icon} from "./icons.js";
 import {zipFiles} from "./pack.js";
 
-const channels = {stage:"展台效果", product:"产品彩图", mask:"前景遮罩", depth:"深度图", clay:"白模图"};
+const channels = {stage:"展台效果", product:"产品彩图", mask:"前景遮罩", depth:"深度图", clay:"白模图", chroma:"色幕图"};
 const xyz = {x:[-1200,1200,0], y:[0,1200,0], z:[-1200,1200,0]};
 const camera = {
-  ...xyz, y:[-1200,1200], yaw:[-1200,1200], pitch:[0,89], focal:[24,110], zoom:[35,200],
+  ...xyz, y:[-1200,1200], yaw:[-1200,1200], pitch:[-180,180], roll:[-180,180], focal:[24,110], zoom:[35,200],
   distance:[100,4000], focus:[10,8000], aperture:[1,22], dof:"boolean",
 };
 const transform = {
@@ -24,7 +24,7 @@ const lamp = {
   power:[0,200], color:"color", angle:[1,89], width:[10,2000], height:[10,2000],
   type:["point","area","spot","directional"], enabled:"boolean", name:"label",
 };
-const angles = new Set(["yaw","rx","ry","rz","az"]);
+const angles = new Set(["yaw","pitch","roll","rx","ry","rz","az"]);
 const wrap = n => ((n + 180) % 360 + 360) % 360 - 180;
 const clamp = (n, lo, hi, fallback) => Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : fallback;
 const integer = (...args) => Math.round(clamp(...args));

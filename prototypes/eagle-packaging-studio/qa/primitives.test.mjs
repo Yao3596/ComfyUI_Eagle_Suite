@@ -57,6 +57,35 @@ for (const shape of Object.keys(counts)) {
     assert.notEqual(fresh.faces[0][0],-1);
   });
 }
+test("XYZ cuts share vertices across six outward-facing quad grids",()=>{
+  const {vertices,faces}=topology("cube",[3,2,3]);
+  assert.equal(vertices.length,44);
+  assert.equal(faces.length,42);
+  assert.equal(new Set(vertices.map(p=>p.join())).size,44);
+  assert.deepEqual(vertices.slice(0,8),topology("cube").vertices);
+  assert.deepEqual(topology("block",[3,2,3]),{vertices,faces});
+  const directed=new Set();
+  for(const face of faces){
+    assert.equal(face.length,4);
+    const [a,b,c]=face.map(i=>vertices[i]);
+    assert.ok(dot(cross(sub(b,a),sub(c,a)),sub(a,[0,.5,0]))>eps);
+    face.forEach((i,k)=>directed.add(i+','+face[(k+1)%4]));
+  }
+  assert.equal(directed.size,168);
+  for(const edge of directed)assert.ok(directed.has(edge.split(',').reverse().join()));
+});
+test("sheet cuts use X and Z, keep upward winding and cap segment counts",()=>{
+  const {vertices,faces}=topology("plane",[3,9,2]);
+  assert.equal(vertices.length,12);
+  assert.equal(faces.length,6);
+  for(const face of faces){
+    const [a,b,c]=face.map(i=>vertices[i]);
+    assert.ok(cross(sub(b,a),sub(c,a))[1]>eps);
+  }
+  assert.equal(topology("plane",[-5,3,1000]).faces.length,12);
+  assert.deepEqual(topology("cube",[1,1,1]).faces,
+    [[3,2,1,0],[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7],[4,5,6,7]]);
+});
 test("all 12 icons have independent SVG paint definitions",()=>{
   assert.deepEqual(Object.keys(primitiveNames),Object.keys(counts));
   assert.deepEqual(Object.keys(primitiveDims),Object.keys(counts));

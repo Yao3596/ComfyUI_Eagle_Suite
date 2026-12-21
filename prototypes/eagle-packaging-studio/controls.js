@@ -3,10 +3,10 @@ import {lightVector,setLightAxis} from './light-gizmo.js';
 const $=s=>document.querySelector(s);
 const axis=['x','y','z'], round=n=>Math.round(n*10)/10;
 export const lampTypes={point:'点光',area:'面光',spot:'聚光',directional:'平行射光'};
-export const baseOptics={distance:688,focus:688,aperture:4,dof:false};
+export const baseOptics={distance:688,focus:688,aperture:4,dof:false,roll:0};
 const limited=(n,a,b,d)=>Number.isFinite(n)?Math.max(a,Math.min(b,n)):d;
 export function optics(c){
-  return {distance:limited(c?.distance,100,4000,688),focus:limited(c?.focus,10,8000,688),
+  return {roll:limited(c?.roll,-180,180,0),distance:limited(c?.distance,100,4000,688),focus:limited(c?.focus,10,8000,688),
     aperture:limited(c?.aperture,1,22,4),dof:c?.dof===true};
 }
 export function cleanLamps(raw){

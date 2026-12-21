@@ -213,7 +213,7 @@ def test_connection(payload):
         if save:
             if options != _load_options(for_write=True):
                 raise WorkbenchError("配置在测试期间已变更，请重新测试后保存。")
-            if key or options.get("port") != port or source == "saved":
+            if key or options.get("port") != port or source == "saved" or _saved_key(options, port):
                 _store_options(options, port, client._key if source == "saved" else None)
         return {"port": port, "hasKey": True, "source": source, "locked": locked,
                 "latest": latest, "saved": save}
@@ -320,10 +320,15 @@ class Client:
             script = Path(self._root) / "comfy" / "workbench.py"
             if not script.is_file():
                 raise WorkbenchError("找不到已配对的印前尺目录，请重新配对。")
+            # The default service owns its rotating key. Supplying the same
+            # key via the environment would silently disable browser pairing.
+            env = {**os.environ, "PYTHONUTF8": "1"}
+            if self.port != _DEFAULT_PORT or self._key != platform_key():
+                env["YQC_WORKBENCH_KEY"] = self._key
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-B", str(script), "--port", str(self.port)],
-                    cwd=home(), env={**os.environ, "YQC_WORKBENCH_KEY": self._key, "PYTHONUTF8": "1"},
+                    cwd=home(), env=env,
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except OSError:
